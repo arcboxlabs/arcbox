@@ -23,7 +23,7 @@ pub use exit::{ExceptionClass, MmioInfo, VcpuExit};
 pub use gic::{Gic, GicConfig};
 pub use memory::MemoryPermission;
 pub use vcpu::HvVcpu;
-pub use vm::HvVm;
+pub use vm::{HvVm, IpaGranule};
 
 /// ARM64 general-purpose and special register IDs.
 ///

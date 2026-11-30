@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use arcbox_hv::{HvVm, MemoryPermission};
+use arcbox_hv::{HvVm, IpaGranule, MemoryPermission};
 use linux_loader::loader::{KernelLoader as LinuxKernelLoader, pe::PE};
 use vm_fdt::FdtWriter;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryRegion};
@@ -69,8 +69,30 @@ impl HvMachine {
         // --- 2. Create Hypervisor.framework VM ---
         // Use 40-bit IPA for up to ~1 TB guest physical address space,
         // which accommodates RAM + MMIO + GIC regions.
-        let vm = HvVm::with_ipa_size(40)
+        //
+        // Guest kernels use 4 KiB pages, but the framework maps guest memory
+        // with a 16 KiB stage-2 granule by default, so one host page backs
+        // four guest pages. In that configuration 4 KiB guests have read
+        // whole 16 KiB host pages of kernel memory back as zeros after macOS
+        // compressed the VM's memory under pressure (arcbox#723,
+        // onexay/msl#42). A 4 KiB granule translates at the guest's own page
+        // size. `ARCBOX_IPA_GRANULE=16k` or `default` selects the old
+        // granule, for comparison.
+        let granule = match std::env::var("ARCBOX_IPA_GRANULE").as_deref() {
+            Ok("16k") => Some(IpaGranule::Size16KiB),
+            Ok("default") => None,
+            _ => Some(IpaGranule::Size4KiB),
+        };
+        let (vm, granule) = HvVm::with_ipa_size_and_granule(40, granule)
             .map_err(|e| VmmError::Device(format!("hv_vm_create failed: {e}")))?;
+        tracing::info!(
+            granule = match granule {
+                Some(IpaGranule::Size4KiB) => "4 KiB",
+                Some(IpaGranule::Size16KiB) => "16 KiB",
+                None => "framework default (macOS before 26)",
+            },
+            "hypervisor VM stage-2 granule"
+        );
 
         // --- 3. Map guest RAM into HV IPA space ---
         // Get the host virtual address for the mmap'd region and map it
