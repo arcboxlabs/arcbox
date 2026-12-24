@@ -30,7 +30,7 @@ impl VsockHostConnections for VsockConnectionManager {
             // socketpair while the handshake was in flight; wake the
             // injection driver so it starts watching this fd now.
             self.ring_doorbell();
-            tracing::info!("VsockConnectionManager: connection {:?} now Connected", id,);
+            tracing::debug!("VsockConnectionManager: connection {:?} now Connected", id,);
         } else {
             tracing::warn!(
                 "VsockConnectionManager: mark_connected for unknown connection \

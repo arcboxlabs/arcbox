@@ -137,7 +137,7 @@ impl VsockConnectionManager {
         // Signal that this connection has a pending RX op (OP_REQUEST).
         self.backend_rxq.push_back(id);
         self.ring_doorbell();
-        tracing::info!(
+        tracing::debug!(
             "VsockConnectionManager: allocated connection guest_port={} host_port={} — \
              OP_REQUEST enqueued",
             guest_port,
@@ -195,7 +195,7 @@ impl VsockConnectionManager {
             // OwnedFd dropped here, closing the socketpair.
             // Remove from backend_rxq too.
             self.backend_rxq.retain(|qid| qid != id);
-            tracing::info!(
+            tracing::debug!(
                 "VsockConnectionManager: removed connection guest_port={} host_port={} — fd closed",
                 id.guest_port,
                 id.host_port,
