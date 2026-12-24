@@ -129,34 +129,66 @@ mod platform {
         tracing::info!("PID 1 system initialization complete");
     }
 
-    /// Raises process file descriptor limits so that containerd, dockerd, and
-    /// all containers inherit a sufficiently high ceiling.
+    /// Raises process file descriptor limits so that the agent, `containerd`,
+    /// `dockerd`, BuildKit workers, and containers inherit a high ceiling.
     ///
-    /// Without this, PID 1 inherits the kernel default (soft=1024, hard=4096)
-    /// and containers that need `ulimit -n` > 4096 fail with EINVAL.
-    fn raise_fd_limits() {
+    /// Under BusyBox `init`, `arcbox-agent init` runs as a short-lived child of
+    /// `/etc/init.d/rcS` and exits, while the long-running `arcbox-agent`
+    /// (`serve`) is spawned separately by PID 1 (which still holds the kernel
+    /// default `soft=1024, hard=4096`). Both [`init_system`] and the System VM
+    /// `serve` startup path must therefore call this before spawning children.
+    pub fn raise_fd_limits() {
+        const NR_OPEN_PATH: &str = "/proc/sys/fs/nr_open";
+        let target = crate::docker_config::NOFILE_LIMIT;
+
         // Ensure the kernel ceiling (fs.nr_open) is at least the target.
         // The default is already 1048576, but guard against custom kernels.
-        ensure_sysctl_at_least("/proc/sys/fs/nr_open", crate::docker_config::NOFILE_LIMIT);
+        ensure_sysctl_at_least(NR_OPEN_PATH, target);
+        let nr_open = read_sysctl_u64(NR_OPEN_PATH);
 
-        // Only raise — never lower a previously higher inherited limit.
-        let target = crate::docker_config::NOFILE_LIMIT;
-        match nix::sys::resource::getrlimit(Resource::RLIMIT_NOFILE) {
-            Ok((soft, hard)) if soft >= target && hard >= target => {}
-            _ => {
-                if let Err(e) = setrlimit(Resource::RLIMIT_NOFILE, target, target) {
-                    tracing::warn!(error = %e, "failed to raise RLIMIT_NOFILE");
-                }
+        let current = match nix::sys::resource::getrlimit(Resource::RLIMIT_NOFILE) {
+            Ok(limits) => limits,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to read RLIMIT_NOFILE");
+                return;
             }
+        };
+
+        let Some((desired_soft, desired_hard)) = super::plan_nofile_limit(current, target, nr_open)
+        else {
+            return;
+        };
+
+        if let Err(e) = setrlimit(Resource::RLIMIT_NOFILE, desired_soft, desired_hard) {
+            // Unprivileged environments (such as non-root test runners lacking
+            // CAP_SYS_RESOURCE) cannot raise the hard ceiling; still lift soft
+            // as far as the inherited hard limit permits.
+            if let Some(fallback_soft) =
+                super::plan_unprivileged_soft_limit(current, target, nr_open)
+            {
+                let _ = setrlimit(Resource::RLIMIT_NOFILE, fallback_soft, current.1);
+            }
+            tracing::warn!(
+                current_soft = current.0,
+                current_hard = current.1,
+                desired_soft,
+                desired_hard,
+                error = %e,
+                "failed to raise RLIMIT_NOFILE"
+            );
         }
     }
 
-    /// Writes `value` to a sysctl path only if the current value is lower.
-    fn ensure_sysctl_at_least(path: &str, target: u64) {
-        let current = fs::read_to_string(path)
+    pub(super) fn read_sysctl_u64(path: &str) -> Option<u64> {
+        fs::read_to_string(path)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+            .filter(|&v| v > 0)
+    }
+
+    /// Writes `target` to a sysctl path only if the current value is lower.
+    fn ensure_sysctl_at_least(path: &str, target: u64) {
+        let current = read_sysctl_u64(path).unwrap_or(0);
         if current < target {
             if let Err(e) = fs::write(path, format!("{target}\n")) {
                 tracing::warn!(path, error = %e, "failed to raise sysctl");
@@ -1015,7 +1047,7 @@ exit 0
 #[cfg(target_os = "linux")]
 pub use platform::{detect_bridge_interface, detect_primary_interface};
 #[cfg(target_os = "linux")]
-pub use platform::{init_recovery_system, init_system, machine_init};
+pub use platform::{init_recovery_system, init_system, machine_init, raise_fd_limits};
 
 #[cfg(not(target_os = "linux"))]
 pub fn init_recovery_system() {
@@ -1030,6 +1062,47 @@ pub fn init_system() {
 #[cfg(not(target_os = "linux"))]
 pub fn machine_init() {
     tracing::warn!("machine_init is only functional on Linux");
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn raise_fd_limits() {
+    tracing::warn!("raise_fd_limits is only functional on Linux");
+}
+
+/// Computes the `(soft, hard)` `RLIMIT_NOFILE` target to apply, or `None` when
+/// `current` already meets or exceeds the effective ceiling.
+///
+/// Never lowers either `soft` or `hard`. When the kernel's `fs.nr_open` ceiling
+/// is known, the requested limit is bounded by it so `setrlimit` does not fail
+/// with `EPERM` on custom kernels whose `fs.nr_open` could not be raised.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_nofile_limit(current: (u64, u64), target: u64, nr_open: Option<u64>) -> Option<(u64, u64)> {
+    let (current_soft, current_hard) = current;
+    let effective_target = nr_open.map_or(target, |ceiling| target.min(ceiling));
+    let desired_hard = match nr_open {
+        Some(ceiling) => current_hard.max(effective_target).min(ceiling),
+        None => current_hard.max(effective_target),
+    };
+    let desired_soft = current_soft.max(effective_target).min(desired_hard);
+
+    if desired_soft > current_soft || desired_hard > current_hard {
+        Some((desired_soft, desired_hard))
+    } else {
+        None
+    }
+}
+
+/// Fallback soft limit when raising `hard` fails without `CAP_SYS_RESOURCE`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_unprivileged_soft_limit(
+    current: (u64, u64),
+    target: u64,
+    nr_open: Option<u64>,
+) -> Option<u64> {
+    let (current_soft, current_hard) = current;
+    let effective_target = nr_open.map_or(target, |ceiling| target.min(ceiling));
+    let desired_soft = current_soft.max(effective_target.min(current_hard));
+    (desired_soft > current_soft).then_some(desired_soft)
 }
 
 /// The writable tmpfs layers the long-running agent cannot function without:
@@ -1079,6 +1152,8 @@ fn report_missing_mounts(
 
 #[cfg(test)]
 mod tests {
+    use crate::docker_config::NOFILE_LIMIT;
+
     #[test]
     fn report_missing_mounts_flags_only_unmounted() {
         // All mounted → Ok.
@@ -1088,5 +1163,83 @@ mod tests {
         let err = super::report_missing_mounts(&["/etc", "/run"], |t| t == "/etc").unwrap_err();
         assert!(err.contains("/run"));
         assert!(!err.contains("/etc"));
+    }
+
+    #[test]
+    fn plan_nofile_limit_raises_kernel_default_to_target() {
+        assert_eq!(
+            super::plan_nofile_limit((1024, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            Some((NOFILE_LIMIT, NOFILE_LIMIT))
+        );
+        // Go runtime soft-bumped (4095:4096) still needs hard + soft raised.
+        assert_eq!(
+            super::plan_nofile_limit((4095, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            Some((NOFILE_LIMIT, NOFILE_LIMIT))
+        );
+    }
+
+    #[test]
+    fn plan_nofile_limit_never_lowers_higher_inherited_limits() {
+        assert_eq!(
+            super::plan_nofile_limit(
+                (NOFILE_LIMIT, NOFILE_LIMIT),
+                NOFILE_LIMIT,
+                Some(NOFILE_LIMIT)
+            ),
+            None
+        );
+        assert_eq!(
+            super::plan_nofile_limit((2_097_152, 2_097_152), NOFILE_LIMIT, Some(2_097_152)),
+            None
+        );
+        // Inherited higher hard ceiling with low soft limit: raise soft, keep hard.
+        assert_eq!(
+            super::plan_nofile_limit((1024, 2_097_152), NOFILE_LIMIT, Some(2_097_152)),
+            Some((NOFILE_LIMIT, 2_097_152))
+        );
+    }
+
+    #[test]
+    fn plan_nofile_limit_clamps_to_kernel_nr_open_ceiling() {
+        assert_eq!(
+            super::plan_nofile_limit((1024, 4096), NOFILE_LIMIT, Some(524_288)),
+            Some((524_288, 524_288))
+        );
+        assert_eq!(
+            super::plan_nofile_limit((1024, 4096), NOFILE_LIMIT, None),
+            Some((NOFILE_LIMIT, NOFILE_LIMIT))
+        );
+    }
+
+    #[test]
+    fn plan_unprivileged_soft_limit_lifts_soft_to_current_hard() {
+        assert_eq!(
+            super::plan_unprivileged_soft_limit((1024, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            Some(4096)
+        );
+        assert_eq!(
+            super::plan_unprivileged_soft_limit((4096, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_fd_limits_is_idempotent_and_never_lowers_process_limits() {
+        use nix::sys::resource::{Resource, getrlimit};
+
+        let before = getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit before");
+        super::raise_fd_limits();
+        let after_first = getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit after first raise");
+        super::raise_fd_limits();
+        let after_second =
+            getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit after second raise");
+
+        assert!(after_first.0 >= before.0);
+        assert!(after_first.1 >= before.1);
+        let ceiling = super::platform::read_sysctl_u64("/proc/sys/fs/nr_open")
+            .map_or(NOFILE_LIMIT, |max| NOFILE_LIMIT.min(max));
+        assert!(after_first.0 >= before.0.max(before.1.min(ceiling)));
+        assert_eq!(after_second, after_first);
     }
 }

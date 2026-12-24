@@ -291,6 +291,12 @@ async fn main() -> Result<()> {
         return agent::run(guest, services).await;
     }
 
+    // Under BusyBox init, `arcbox-agent init` ran in a short-lived rcS child,
+    // so this long-running `serve` process inherited PID 1's kernel-default
+    // RLIMIT_NOFILE (1024:4096). Raise it before starting services or spawning
+    // containerd and dockerd so BuildKit RUN steps inherit 1048576.
+    init::raise_fd_limits();
+
     let cmdline = std::fs::read_to_string("/proc/cmdline")
         .context("reading the System VM kernel command line")?;
     let domain = arcbox_constants::dns::Domain::from_kernel_cmdline(&cmdline)

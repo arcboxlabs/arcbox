@@ -570,6 +570,12 @@ pub(super) fn missing_binaries_at(dir: &Path, required: &[&'static str]) -> Vec<
 pub(super) fn ensure_runtime_prerequisites() -> Vec<String> {
     let mut notes = Vec::new();
 
+    // Ensure RLIMIT_NOFILE is raised before spawning containerd and dockerd.
+    // Go's runtime saves the inherited rlimit at startup and restores it across
+    // child execs (containerd-shim-runc-v2 -> runc), which is what BuildKit RUN
+    // steps inherit because BuildKit does not apply daemon.json default-ulimits.
+    crate::init::raise_fd_limits();
+
     // Use /bin/busybox <applet> directly — always present on EROFS rootfs.
     let busybox = "/bin/busybox";
 
