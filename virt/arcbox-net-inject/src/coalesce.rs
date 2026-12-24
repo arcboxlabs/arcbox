@@ -18,6 +18,8 @@
 //!   multi-flow (so single-stream after a burst can decay).
 //! - **Hold** for cold single-stream GSO near the default window.
 
+use std::time::Duration;
+
 /// Max frames per outer inject loop (shared with `inject`).
 pub const BATCH_SIZE: usize = 256;
 
@@ -128,6 +130,26 @@ impl CoalescePolicy {
             self.window_us = next;
         }
         // else hold (cold single-stream near default)
+    }
+
+    /// Decays the gather window across an event-driven idle sleep of `slept`,
+    /// matching the decay that empty gather timeouts would have produced
+    /// without waking the CPU during silence.
+    pub fn observe_idle_sleep(&mut self, slept: Duration) {
+        let mut remaining_us = slept.as_micros();
+        while self.window_us > WINDOW_MIN_US {
+            let step_us = u128::from(self.window_us);
+            if remaining_us < step_us {
+                break;
+            }
+            remaining_us -= step_us;
+            let next = ((u64::from(self.window_us) * 3) / 4) as u32;
+            let next = next.clamp(WINDOW_MIN_US, WINDOW_MAX_US);
+            if next < self.window_us {
+                self.shrink_events += 1;
+            }
+            self.window_us = next;
+        }
     }
 }
 
