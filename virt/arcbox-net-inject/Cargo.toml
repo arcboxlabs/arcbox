@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 arcbox-virtio-core = { workspace = true }
 crossbeam-channel = "0.5"
+libc.workspace = true
 tracing = "0.1"
 
 [lints]

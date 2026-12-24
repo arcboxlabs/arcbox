@@ -44,6 +44,7 @@ fn publisher() -> Publisher {
         },
         authorities: Vec::new(),
         helper_revision: None,
+        retry: RetryState::new(),
     }
 }
 

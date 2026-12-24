@@ -1184,3 +1184,179 @@ fn load_config_resumes_host_ports_where_the_checkpoint_left_off() {
     );
     assert!(after.load_config(&[0; 3]).is_err());
 }
+
+/// Steady-state HV vsock RPCs (such as the 2-second agent `PingRequest`
+/// heartbeat) must emit zero `INFO`+ log events across connection allocation,
+/// handshake, payload exchange, and teardown, while malformed packets continue
+/// to surface at `WARN`.
+#[test]
+fn steady_state_rpc_round_trip_emits_no_info_logs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    #[derive(Default)]
+    struct LevelCounts {
+        error: AtomicUsize,
+        warn: AtomicUsize,
+        info: AtomicUsize,
+        debug: AtomicUsize,
+        trace: AtomicUsize,
+    }
+
+    struct CountingSubscriber(Arc<LevelCounts>);
+
+    impl Subscriber for CountingSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            match *event.metadata().level() {
+                Level::ERROR => self.0.error.fetch_add(1, Ordering::Relaxed),
+                Level::WARN => self.0.warn.fetch_add(1, Ordering::Relaxed),
+                Level::INFO => self.0.info.fetch_add(1, Ordering::Relaxed),
+                Level::DEBUG => self.0.debug.fetch_add(1, Ordering::Relaxed),
+                Level::TRACE => self.0.trace.fetch_add(1, Ordering::Relaxed),
+            };
+        }
+
+        fn enter(&self, _span: &span::Id) {}
+
+        fn exit(&self, _span: &span::Id) {}
+    }
+
+    let counts = Arc::new(LevelCounts::default());
+    let subscriber = CountingSubscriber(Arc::clone(&counts));
+
+    tracing::subscriber::with_default(subscriber, || {
+        let mut memory = vec![0u8; 0x40000];
+        let mut rx_ring = RxRing::layout(&mut memory);
+        rx_ring.post(&mut memory, RX_Q_SIZE);
+
+        let tx_q_size = 16usize;
+        let (tx_desc, tx_avail, tx_used) = setup_virtqueue_layout(&mut memory, 0x6000, tx_q_size);
+        let tx_cfg = QueueConfig {
+            desc_addr: tx_desc as u64,
+            avail_addr: tx_avail as u64,
+            used_addr: tx_used as u64,
+            size: tx_q_size as u16,
+            ready: true,
+            gpa_base: 0,
+        };
+
+        let mut vsock = VirtioVsock::new(VsockConfig::default());
+        // SAFETY: `memory` outlives `vsock` within this closure and is only
+        // accessed between device calls when staging guest TX descriptors.
+        let mem = unsafe {
+            arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0)
+        };
+        vsock.bind_ctx(arcbox_virtio_core::DeviceCtx {
+            mem: Arc::new(mem),
+            raise_irq: Arc::new(|_| {}),
+        });
+        let mgr = Arc::new(Mutex::new(manager::VsockConnectionManager::new()));
+        vsock.bind_connection_manager(Arc::clone(&mgr));
+
+        // 1. Host allocates connection and injects OP_REQUEST.
+        let (host_fd, internal_fd) = manager::host_socketpair().unwrap();
+        let (conn_id, _rx) = mgr.lock().unwrap().allocate(1024, 3, internal_fd);
+        let rx_cfg = rx_ring.config();
+        assert!(vsock.poll_rx_injection(&rx_cfg, Some(&tx_cfg), false).wrote);
+
+        // 2. Guest replies with OP_RESPONSE on TX queue.
+        let mut resp = VsockHeader::new(
+            VsockAddr::new(3, conn_id.guest_port),
+            VsockAddr::host(conn_id.host_port),
+            VsockOp::Response,
+        );
+        resp.buf_alloc = 64 * 1024;
+        let tx_buf_0 = 0x20000usize;
+        memory[tx_buf_0..tx_buf_0 + VsockHeader::SIZE].copy_from_slice(&resp.to_bytes());
+        write_descriptor(
+            &mut memory,
+            tx_desc,
+            0,
+            tx_buf_0 as u64,
+            VsockHeader::SIZE as u32,
+            0,
+            0,
+        );
+        avail_ring_push(&mut memory, tx_avail, tx_q_size, 0);
+        let _ = vsock.poll_rx_injection(&rx_cfg, Some(&tx_cfg), false);
+
+        // 3. Host writes request bytes; poll_rx_injection forwards OP_RW.
+        write_all(&host_fd, b'p', 32);
+        assert!(vsock.poll_rx_injection(&rx_cfg, Some(&tx_cfg), false).wrote);
+
+        // 4. Guest sends OP_RW reply + OP_RST teardown on TX queue.
+        let reply_payload = b"pong";
+        let mut rw = VsockHeader::new(
+            VsockAddr::new(3, conn_id.guest_port),
+            VsockAddr::host(conn_id.host_port),
+            VsockOp::Rw,
+        );
+        rw.len = reply_payload.len() as u32;
+        rw.buf_alloc = 64 * 1024;
+        rw.fwd_cnt = 32;
+        let tx_buf_1 = 0x21000usize;
+        memory[tx_buf_1..tx_buf_1 + VsockHeader::SIZE].copy_from_slice(&rw.to_bytes());
+        memory[tx_buf_1 + VsockHeader::SIZE..tx_buf_1 + VsockHeader::SIZE + reply_payload.len()]
+            .copy_from_slice(reply_payload);
+        write_descriptor(
+            &mut memory,
+            tx_desc,
+            1,
+            tx_buf_1 as u64,
+            (VsockHeader::SIZE + reply_payload.len()) as u32,
+            0,
+            0,
+        );
+        avail_ring_push(&mut memory, tx_avail, tx_q_size, 1);
+
+        let rst = VsockHeader::new(
+            VsockAddr::new(3, conn_id.guest_port),
+            VsockAddr::host(conn_id.host_port),
+            VsockOp::Rst,
+        );
+        let tx_buf_2 = 0x22000usize;
+        memory[tx_buf_2..tx_buf_2 + VsockHeader::SIZE].copy_from_slice(&rst.to_bytes());
+        write_descriptor(
+            &mut memory,
+            tx_desc,
+            2,
+            tx_buf_2 as u64,
+            VsockHeader::SIZE as u32,
+            0,
+            0,
+        );
+        avail_ring_push(&mut memory, tx_avail, tx_q_size, 2);
+
+        let _ = vsock.poll_rx_injection(&rx_cfg, Some(&tx_cfg), false);
+        assert!(mgr.lock().unwrap().is_empty());
+
+        assert_eq!(counts.error.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.warn.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            counts.info.load(Ordering::Relaxed),
+            0,
+            "steady-state vsock RPC round-trip must not emit INFO logs"
+        );
+        assert!(counts.debug.load(Ordering::Relaxed) > 0);
+        assert!(counts.trace.load(Ordering::Relaxed) > 0);
+
+        // 5. Genuine malformed TX packet still emits WARN.
+        let tx_buf_3 = 0x23000usize;
+        write_descriptor(&mut memory, tx_desc, 3, tx_buf_3 as u64, 12, 0, 0);
+        avail_ring_push(&mut memory, tx_avail, tx_q_size, 3);
+        let _ = vsock.poll_rx_injection(&rx_cfg, Some(&tx_cfg), false);
+        assert_eq!(counts.warn.load(Ordering::Relaxed), 1);
+    });
+}

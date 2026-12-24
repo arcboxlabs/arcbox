@@ -8,7 +8,7 @@
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::HvMachine;
-use super::inline_sink::InlineConnSinkAdapter;
+use super::inline_sink::{InjectFrameSink, InlineConnSinkAdapter};
 use crate::error::{Result, VmmError};
 
 impl HvMachine {
@@ -145,22 +145,22 @@ impl HvMachine {
         self.net_control = Some(datapath.control());
         self.inbound_listener_manager = Some(inbound);
 
-        // Create bounded channel for RX frame injection. The datapath loop
-        // sends frames through the FrameSink; the RxInjectThread (spawned at
-        // DRIVER_OK) receives them and writes directly to guest memory.
-        let (frame_tx, frame_rx) = crossbeam_channel::bounded::<Vec<u8>>(4096);
-        let sink = std::sync::Arc::new(arcbox_net::direct_rx::ChannelFrameSink::new(frame_tx));
+        // Create bounded waking channels for RX frame injection and promoted
+        // inline TCP connections so `rx-inject` can sleep at 0% CPU when idle
+        // and wake immediately when frames or sockets arrive.
+        let (inject_waker, inject_waiter) = arcbox_net_inject::wake::pair()
+            .map_err(|e| VmmError::Device(format!("rx-inject wake pipe failed: {e}")))?;
+        let (frame_tx, frame_rx) =
+            arcbox_net_inject::wake::WakeSender::bounded(4096, inject_waker.clone());
+        let sink = std::sync::Arc::new(InjectFrameSink { tx: frame_tx });
         datapath.set_frame_sink(sink);
 
-        // Store the receiving half so DeviceManager can hand it to the
-        // RxInjectThread at DRIVER_OK time.
+        // Store the receiving half and wake pair so DeviceManager can hand
+        // them to the RxInjectThread at DRIVER_OK time.
         device_manager.set_rx_inject_channel(frame_rx);
+        device_manager.set_rx_inject_wake(inject_waker.clone(), inject_waiter);
 
-        // Create bounded channel for promoted inline TCP connections.
-        // The datapath sends PromotedConn via the ConnSink trait; the
-        // adapter converts to InlineConn and forwards to the inject thread.
-        let (conn_tx, conn_rx) =
-            crossbeam_channel::bounded::<arcbox_net_inject::inline_conn::InlineConn>(256);
+        let (conn_tx, conn_rx) = arcbox_net_inject::wake::WakeSender::bounded(256, inject_waker);
 
         let conn_sink: std::sync::Arc<dyn arcbox_net::direct_rx::ConnSink> =
             std::sync::Arc::new(InlineConnSinkAdapter { tx: conn_tx });

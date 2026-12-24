@@ -12,20 +12,38 @@
 //! holds across both input paths.
 
 use std::io::{IoSliceMut, Read};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arcbox_virtio_core::{GuestMemWriter, QueueConfig, SplitQueue};
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 
 use crate::coalesce::{BATCH_SIZE, CoalescePolicy};
 use crate::inline_conn::{self, InlineConn};
 use crate::queue;
 use crate::stats::InjectStats;
+use crate::wake::{FdWatch, InjectWaiter};
 
 /// Backoff duration when RX descriptors are exhausted.
 const DESCRIPTOR_BACKOFF: Duration = Duration::from_micros(100);
+
+/// Safety backstop timeout while parked idle with no backpressured sockets.
+const IDLE_SAFETY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Initial backoff (microseconds) when an inline socket has buffered bytes
+/// gated on guest TCP window or RX descriptor availability.
+const BACKPRESSURE_MIN_US: u32 = 100;
+
+/// Maximum backoff (microseconds) under sustained inline backpressure.
+const BACKPRESSURE_MAX_US: u32 = 20_000;
+
+enum ParkOutcome {
+    Woke,
+    Shutdown,
+    Disconnected,
+}
 
 /// Arguments for [`RxInjectThread::finish_batch`].
 struct FinishBatch<'a> {
@@ -70,12 +88,15 @@ pub struct RxInjectThread {
     /// pthread wakeup chain when the driver isn't waiting. Profiling
     /// showed this path dominating rx-inject CPU under multi-flow load.
     pub event_idx_enabled: bool,
+    /// Event-driven idle park waiter woken by channel senders, inline TCP
+    /// socket readiness, or VM shutdown.
+    pub waiter: InjectWaiter,
 }
 
 impl RxInjectThread {
     /// Runs the injection loop until `running` is set to false or
     /// the channel is disconnected.
-    pub fn run(self) {
+    pub fn run(mut self) {
         tracing::info!(
             "rx-inject thread started (queue_size={}, event_idx={})",
             self.queue.size,
@@ -93,6 +114,9 @@ impl RxInjectThread {
         queue.set_last_avail_idx(self.guest_mem.read_u16(self.queue.used_addr as usize + 2));
 
         let mut inline_conns: Vec<InlineConn> = Vec::new();
+        let mut watches: Vec<FdWatch> = Vec::new();
+        let mut pending_frame: Option<Vec<u8>> = None;
+        let mut backpressure_backoff_us = BACKPRESSURE_MIN_US;
         // Whether any push since the last flush requested an interrupt.
         let mut fire = false;
         let mut policy = CoalescePolicy::new();
@@ -102,7 +126,7 @@ impl RxInjectThread {
         let mut skip_idle_adapt = false;
 
         loop {
-            if !self.running.load(Ordering::Relaxed) {
+            if !self.running.load(Ordering::Acquire) {
                 break;
             }
 
@@ -119,41 +143,34 @@ impl RxInjectThread {
             }
 
             let mut batch = 0u16;
-
             let mut packets = 0u16;
             let loop_start = Instant::now();
             let window_budget_us = policy.window_us();
             let window = Duration::from_micros(u64::from(window_budget_us));
 
             // Phase 2: Poll inline connections (direct socket -> guest buffer).
-            if !inline_conns.is_empty() {
+            let all_would_block = if inline_conns.is_empty() {
+                true
+            } else {
                 self.poll_inline_conns(
                     &mut queue,
                     &mut inline_conns,
                     &mut batch,
                     &mut packets,
                     &mut fire,
-                );
-            }
+                )
+            };
 
             // Phase 3: Drain channel frames (classifier / DHCP / DNS / ARP).
             // Recompute remaining each iteration so the window is a real deadline.
             while (batch as usize) < BATCH_SIZE {
-                let remaining = window.saturating_sub(loop_start.elapsed());
-                // Use the remaining timeout for the first recv, then zero
-                // for subsequent ones to drain without blocking.
-                let timeout = if batch == 0 && inline_conns.is_empty() {
-                    // No inline conns and nothing batched yet — block for
-                    // the full coalescing window (or what's left of it).
-                    remaining
-                } else if remaining.is_zero() {
-                    // Timeout already consumed by inline polling — try_recv only.
-                    Duration::ZERO
-                } else {
-                    remaining
+                let recv = match pending_frame.take() {
+                    Some(f) => Ok(f),
+                    None => self
+                        .rx
+                        .recv_timeout(window.saturating_sub(loop_start.elapsed())),
                 };
-
-                let frame = match self.rx.recv_timeout(timeout) {
+                let frame = match recv {
                     Ok(f) => f,
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => {
@@ -244,6 +261,45 @@ impl RxInjectThread {
                 stats: &mut stats,
             });
             fire = false;
+
+            if batch > 0 || packets > 0 {
+                backpressure_backoff_us = BACKPRESSURE_MIN_US;
+                continue;
+            }
+
+            // Entire gather round produced no work: block in the OS event
+            // multiplexer until a channel frame, new inline conn, readable
+            // inline socket, or shutdown event arrives.
+            let park_start = Instant::now();
+            match park_idle(
+                &self.rx,
+                &self.conn_rx,
+                &self.running,
+                &mut self.waiter,
+                &mut inline_conns,
+                &mut watches,
+                &mut pending_frame,
+                all_would_block,
+                &mut backpressure_backoff_us,
+            ) {
+                ParkOutcome::Woke => {
+                    policy.observe_idle_sleep(park_start.elapsed());
+                    stats.sync_from_policy(&policy, policy.window_us());
+                }
+                ParkOutcome::Shutdown => break,
+                ParkOutcome::Disconnected => {
+                    tracing::info!("rx-inject: channel disconnected, shutting down");
+                    tracing::info!(
+                        frames = stats.frames_injected(),
+                        flushes = stats.flushes(),
+                        irqs_fired = stats.irqs_fired(),
+                        window_us_max = stats.window_us_max(),
+                        "rx-inject thread stopped (channel disconnected, {} inline conns)",
+                        inline_conns.len(),
+                    );
+                    return;
+                }
+            }
         }
 
         // Every loop iteration ends in finish_batch (which flushes when
@@ -293,6 +349,9 @@ impl RxInjectThread {
     /// and the avail cursor is rewound to `gather_start + consumed` after each
     /// `readv`, so a short read, `WouldBlock`, or EOF never strands an avail
     /// entry the guest still owns.
+    /// Returns `true` when every remaining live connection was drained to
+    /// `WouldBlock` during this pass (safe to watch directly in `kqueue`/`poll`
+    /// without probing).
     fn poll_inline_conns(
         &self,
         queue: &mut SplitQueue,
@@ -300,18 +359,12 @@ impl RxInjectThread {
         batch: &mut u16,
         packets: &mut u16,
         fire: &mut bool,
-    ) {
-        if queue.size() == 0 {
-            return;
-        }
+    ) -> bool {
+        inline_conns.retain(|c| !c.host_eof && !c.dead.load(std::sync::atomic::Ordering::Acquire));
 
-        // Prune connections closed on the previous iteration (clean host EOF)
-        // and any the bridge cancelled by setting `dead` — a guest FIN/RST tears
-        // the bridge entry down and signals here so this reader drops the conn
-        // (and its cloned fd) instead of holding it once its window freezes.
-        // A clean EOF does NOT set `dead`: the bridge entry must survive for the
-        // guest's close handshake (parity with the non-inline path).
-        inline_conns.retain(|c| !c.host_eof && !c.dead.load(std::sync::atomic::Ordering::Relaxed));
+        if queue.size() == 0 {
+            return inline_conns.is_empty();
+        }
 
         // Fair-share pass: each conn gets at most PER_CONN_READS `readv`
         // calls per outer iteration. Each call can span up to MAX_MERGE
@@ -344,8 +397,11 @@ impl RxInjectThread {
         let mut desc_lens: [usize; MAX_MERGE] = [0; MAX_MERGE];
         let mut completions: [(u16, u32); MAX_MERGE] = [(0, 0); MAX_MERGE];
 
+        let mut all_would_block = true;
+
         for conn in inline_conns.iter_mut() {
             let mut per_conn = 0u16;
+            let mut conn_would_block = false;
             loop {
                 if (*batch as usize) >= inline_cap {
                     break;
@@ -431,7 +487,7 @@ impl RxInjectThread {
                 if count == 0 {
                     if !queue.has_avail() {
                         // Ring fully drained — nothing for any conn.
-                        return;
+                        return false;
                     }
                     // Head entry unusable; try the next conn.
                     break;
@@ -593,6 +649,7 @@ impl RxInjectThread {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         queue.set_last_avail_idx(gather_start);
+                        conn_would_block = true;
                         break;
                     }
                     Err(e) => {
@@ -630,7 +687,11 @@ impl RxInjectThread {
                     }
                 }
             }
+            if !conn.host_eof && !conn_would_block {
+                all_would_block = false;
+            }
         }
+        all_would_block
     }
 
     /// Fires the coalesced interrupt for a batch of injections.
@@ -654,6 +715,106 @@ impl RxInjectThread {
 
         if fire {
             (self.complete_io)();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn park_idle(
+    rx: &Receiver<Vec<u8>>,
+    conn_rx: &Receiver<InlineConn>,
+    running: &AtomicBool,
+    waiter: &mut InjectWaiter,
+    inline_conns: &mut Vec<InlineConn>,
+    watches: &mut Vec<FdWatch>,
+    pending_frame: &mut Option<Vec<u8>>,
+    all_would_block: bool,
+    backpressure_backoff_us: &mut u32,
+) -> ParkOutcome {
+    loop {
+        waiter.arm_park();
+
+        if !running.load(Ordering::SeqCst) {
+            waiter.disarm_and_drain();
+            return ParkOutcome::Shutdown;
+        }
+
+        let mut got_conn = false;
+        while let Ok(conn) = conn_rx.try_recv() {
+            tracing::info!(
+                "inline conn added: {}:{} -> {}:{}",
+                conn.remote_ip,
+                conn.remote_port,
+                conn.guest_ip,
+                conn.guest_port,
+            );
+            inline_conns.push(conn);
+            got_conn = true;
+        }
+        if got_conn {
+            waiter.disarm_and_drain();
+            return ParkOutcome::Woke;
+        }
+
+        match rx.try_recv() {
+            Ok(frame) => {
+                *pending_frame = Some(frame);
+                waiter.disarm_and_drain();
+                return ParkOutcome::Woke;
+            }
+            Err(TryRecvError::Disconnected) => {
+                waiter.disarm_and_drain();
+                return ParkOutcome::Disconnected;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        inline_conns.retain(|c| !c.host_eof && !c.dead.load(Ordering::Acquire));
+
+        watches.clear();
+        watches.reserve(inline_conns.len());
+        let mut has_backpressure = false;
+        for conn in inline_conns.iter() {
+            let enabled = if all_would_block {
+                true
+            } else {
+                let mut probe = [0u8; 1];
+                matches!(
+                    conn.stream.peek(&mut probe),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                )
+            };
+            if !enabled {
+                has_backpressure = true;
+            }
+            watches.push(FdWatch {
+                fd: conn.stream.as_raw_fd(),
+                enabled,
+            });
+        }
+
+        let timeout = if has_backpressure {
+            let wait_us = *backpressure_backoff_us;
+            *backpressure_backoff_us = (*backpressure_backoff_us)
+                .saturating_mul(2)
+                .min(BACKPRESSURE_MAX_US);
+            Some(Duration::from_micros(u64::from(wait_us)))
+        } else {
+            *backpressure_backoff_us = BACKPRESSURE_MIN_US;
+            Some(IDLE_SAFETY_TIMEOUT)
+        };
+
+        match waiter.wait(watches, timeout) {
+            Ok(true) => return ParkOutcome::Woke,
+            Ok(false) => {
+                if has_backpressure {
+                    return ParkOutcome::Woke;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("rx-inject idle wait failed: {e}");
+                return ParkOutcome::Woke;
+            }
         }
     }
 }
@@ -779,6 +940,7 @@ mod tests {
     fn inject_thread(ram: &mut TestRam, event_idx: bool) -> RxInjectThread {
         let (_frame_tx, frame_rx) = crossbeam_channel::unbounded();
         let (_conn_tx, conn_rx) = crossbeam_channel::unbounded();
+        let (_waker, waiter) = crate::wake::pair().unwrap();
         RxInjectThread {
             rx: frame_rx,
             conn_rx,
@@ -787,6 +949,7 @@ mod tests {
             complete_io: Arc::new(|| {}),
             running: Arc::new(AtomicBool::new(true)),
             event_idx_enabled: event_idx,
+            waiter,
         }
     }
 
@@ -1052,5 +1215,241 @@ mod tests {
             &mut fire2,
         );
         assert!(conns.is_empty(), "errored conn must be pruned");
+    }
+
+    struct LiveHarness {
+        mem: Arc<GuestMemWriter>,
+        frame_tx: Option<crate::wake::WakeSender<Vec<u8>>>,
+        conn_tx: crate::wake::WakeSender<InlineConn>,
+        waker: crate::wake::InjectWaker,
+        running: Arc<AtomicBool>,
+        irq_rx: Receiver<()>,
+        irqs_fired: Arc<AtomicU32>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LiveHarness {
+        fn spawn(ring_size: u16, buf_len: u32) -> Self {
+            let mut backing = vec![0u8; RAM].into_boxed_slice();
+            for pos in 0..ring_size {
+                let data_gpa = (DATA_OFF + pos as usize * 0x800) as u64;
+                let base = DESC_OFF + pos as usize * 16;
+                backing[base..base + 8].copy_from_slice(&data_gpa.to_le_bytes());
+                backing[base + 8..base + 12].copy_from_slice(&buf_len.to_le_bytes());
+                backing[base + 12..base + 14].copy_from_slice(&2u16.to_le_bytes());
+                let slot = AVAIL_OFF + 4 + pos as usize * 2;
+                backing[slot..slot + 2].copy_from_slice(&pos.to_le_bytes());
+            }
+            backing[AVAIL_OFF + 2..AVAIL_OFF + 4].copy_from_slice(&ring_size.to_le_bytes());
+
+            let ptr = backing.as_mut_ptr();
+            let len = backing.len();
+            // SAFETY: `backing` is a heap allocation whose address and length
+            // remain fixed until `GuestMemWriter` drops its `_owner`.
+            let mem = unsafe { Arc::new(GuestMemWriter::with_owner(ptr, len, 0, backing)) };
+            let (waker, waiter) = crate::wake::pair().unwrap();
+            let (frame_tx, frame_rx) = crate::wake::WakeSender::bounded(256, waker.clone());
+            let (conn_tx, conn_rx) = crate::wake::WakeSender::bounded(32, waker.clone());
+            let (irq_tx, irq_rx) = crossbeam_channel::unbounded();
+            let irqs_fired = Arc::new(AtomicU32::new(0));
+            let irqs_cb = Arc::clone(&irqs_fired);
+            let running = Arc::new(AtomicBool::new(true));
+
+            let thread = RxInjectThread {
+                rx: frame_rx,
+                conn_rx,
+                guest_mem: Arc::clone(&mem),
+                queue: QueueConfig {
+                    desc_addr: DESC_OFF as u64,
+                    avail_addr: AVAIL_OFF as u64,
+                    used_addr: USED_OFF as u64,
+                    size: ring_size,
+                    ready: true,
+                    gpa_base: 0,
+                },
+                complete_io: Arc::new(move || {
+                    irqs_cb.fetch_add(1, Ordering::SeqCst);
+                    let _ = irq_tx.send(());
+                }),
+                running: Arc::clone(&running),
+                event_idx_enabled: false,
+                waiter,
+            };
+            let handle = std::thread::spawn(move || thread.run());
+            Self {
+                mem,
+                frame_tx: Some(frame_tx),
+                conn_tx,
+                waker,
+                running,
+                irq_rx,
+                irqs_fired,
+                handle: Some(handle),
+            }
+        }
+
+        fn wait_parked(&self, min_count: u64) {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if self.waker.is_parked() && self.waker.park_count() >= min_count {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("rx-inject did not enter idle park within 500ms");
+        }
+
+        fn used_idx(&self) -> u16 {
+            self.mem.read_u16(USED_OFF + 2)
+        }
+
+        fn slot_bytes(&self, pos: u16, len: usize) -> Vec<u8> {
+            let off = DATA_OFF + pos as usize * 0x800;
+            self.mem.slice(off, len).unwrap().to_vec()
+        }
+
+        fn stop_and_join(&mut self) -> Duration {
+            let start = Instant::now();
+            self.running.store(false, Ordering::SeqCst);
+            self.waker.wake();
+            if let Some(h) = self.handle.take() {
+                h.join().unwrap();
+            }
+            start.elapsed()
+        }
+    }
+
+    impl Drop for LiveHarness {
+        fn drop(&mut self) {
+            self.running.store(false, Ordering::SeqCst);
+            self.waker.wake();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn idle_park_without_inline_conns_wakes_on_frame_and_shutdown() {
+        let mut h = LiveHarness::spawn(8, 2048);
+        h.wait_parked(1);
+        let parks_before = h.waker.park_count();
+
+        // Remain completely idle for 40ms (400 old 100us poll intervals).
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(h.waker.is_parked(), "must remain parked while idle");
+        assert_eq!(h.waker.park_count(), parks_before, "zero idle wakeups");
+
+        // Frame send wakes parked thread immediately.
+        let send_at = Instant::now();
+        h.frame_tx
+            .as_ref()
+            .unwrap()
+            .try_send(vec![0x5Au8; 64])
+            .unwrap();
+        h.irq_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert!(send_at.elapsed() < Duration::from_millis(100));
+        assert_eq!(h.used_idx(), 1);
+        assert_eq!(&h.slot_bytes(0, 12 + 64)[12..], &[0x5Au8; 64]);
+
+        // Re-parks after quiet drain, then wakes immediately on shutdown.
+        h.wait_parked(parks_before + 1);
+        assert!(h.stop_and_join() < Duration::from_millis(100));
+
+        // Channel disconnect while parked also wakes and exits immediately.
+        let mut h2 = LiveHarness::spawn(8, 2048);
+        h2.wait_parked(1);
+        let drop_at = Instant::now();
+        drop(h2.frame_tx.take());
+        h2.handle.take().unwrap().join().unwrap();
+        assert!(drop_at.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn idle_park_with_open_inline_sockets_does_not_spin_and_wakes_promptly() {
+        let mut h = LiveHarness::spawn(16, 2048);
+        let (mut writer1, reader1) = tcp_pair();
+        let (writer2, reader2) = tcp_pair();
+        h.conn_tx.try_send(inline_conn(reader1)).unwrap();
+        h.conn_tx.try_send(inline_conn(reader2)).unwrap();
+
+        h.wait_parked(1);
+        // Settle once both promoted sockets have been accepted and parked.
+        std::thread::sleep(Duration::from_millis(5));
+        h.wait_parked(1);
+        let parks_before = h.waker.park_count();
+
+        // 50ms with two open idle TCP sockets must produce zero poll wakeups.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(h.waker.is_parked(), "open idle sockets must stay parked");
+        assert_eq!(
+            h.waker.park_count(),
+            parks_before,
+            "open idle inline TCP sockets must not cause 100us polling"
+        );
+
+        // Socket data wakes OS kqueue/poll directly without ringing `waker`.
+        let write_at = Instant::now();
+        writer1.write_all(b"hello-inline").unwrap();
+        writer1.flush().unwrap();
+        h.irq_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert!(write_at.elapsed() < Duration::from_millis(100));
+        assert_eq!(h.used_idx(), 1);
+        assert_eq!(
+            &h.slot_bytes(0, inline_conn::TOTAL_HDR_LEN + 12)[inline_conn::TOTAL_HDR_LEN..],
+            b"hello-inline"
+        );
+
+        // Re-park with sockets still open, then wake via channel frame.
+        let parks_after_sock = h.waker.park_count();
+        h.wait_parked(parks_after_sock + 1);
+        h.frame_tx
+            .as_ref()
+            .unwrap()
+            .try_send(vec![0xCCu8; 60])
+            .unwrap();
+        h.irq_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert_eq!(h.used_idx(), 2);
+        assert_eq!(&h.slot_bytes(1, 12 + 60)[12..], &[0xCCu8; 60]);
+
+        // Re-park, then close remote peer2 -> EOF wakes and injects FIN|ACK.
+        let parks_after_chan = h.waker.park_count();
+        h.wait_parked(parks_after_chan + 1);
+        drop(writer2);
+        h.irq_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert_eq!(h.used_idx(), 3);
+        assert_eq!(h.slot_bytes(2, inline_conn::TOTAL_HDR_LEN)[46 + 13], 0x11);
+
+        assert!(h.stop_and_join() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn coalesce_batching_remains_intact_under_burst_load() {
+        let mut h = LiveHarness::spawn(64, 2048);
+        h.wait_parked(1);
+
+        let tx = h.frame_tx.as_ref().unwrap();
+        for seq in 0..48u8 {
+            tx.try_send(vec![seq; 64]).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while h.used_idx() < 48 && Instant::now() < deadline {
+            let _ = h.irq_rx.recv_timeout(Duration::from_millis(10));
+        }
+        assert_eq!(h.used_idx(), 48, "all burst frames delivered");
+        for seq in 0..48u16 {
+            assert_eq!(h.slot_bytes(seq, 13)[12], seq as u8);
+        }
+        let irqs = h.irqs_fired.load(Ordering::SeqCst);
+        assert!(
+            (1..24).contains(&irqs),
+            "expected coalesced batching across 48-frame burst, got {irqs} IRQs"
+        );
+
+        // Returns cleanly to event-driven idle park after burst drains.
+        let parks_now = h.waker.park_count();
+        h.wait_parked(parks_now);
+        assert!(h.stop_and_join() < Duration::from_millis(100));
     }
 }

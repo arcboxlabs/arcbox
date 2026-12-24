@@ -511,6 +511,15 @@ impl DeviceManager {
         self.net_rx_worker.set_rx_inject_channel(rx);
     }
 
+    /// Stores the event-driven idle waker/waiter pair for `RxInjectThread`.
+    pub fn set_rx_inject_wake(
+        &mut self,
+        waker: arcbox_net_inject::wake::InjectWaker,
+        waiter: arcbox_net_inject::wake::InjectWaiter,
+    ) {
+        self.net_rx_worker.set_rx_inject_wake(waker, waiter);
+    }
+
     /// Stores the inline connection channel so the DRIVER_OK handler can
     /// pass it to the `RxInjectThread`.
     pub fn set_inline_conn_channel(

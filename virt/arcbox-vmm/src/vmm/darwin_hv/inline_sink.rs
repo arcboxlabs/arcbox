@@ -1,13 +1,25 @@
-//! Bridges the net-direct `ConnSink` trait (no inject dep) to the
-//! inject crate's `InlineConn` crossbeam channel.
+//! Bridges the net-direct `FrameSink` and `ConnSink` traits (no inject dep)
+//! to `arcbox-net-inject`'s waking channels.
 //!
 //! The VMM layer depends on both `arcbox_net` and `arcbox_net_inject`,
-//! so the adapter lives here to avoid pulling inject into `arcbox_net`.
+//! so the adapters live here to avoid pulling inject into `arcbox_net`.
+
+/// Bridges `arcbox_net::direct_rx::FrameSink` to `arcbox-net-inject`'s frame
+/// channel and wakes a parked `rx-inject` thread on arrival.
+pub(super) struct InjectFrameSink {
+    pub(super) tx: arcbox_net_inject::wake::WakeSender<Vec<u8>>,
+}
+
+impl arcbox_net::direct_rx::FrameSink for InjectFrameSink {
+    fn send(&self, frame: Vec<u8>) -> bool {
+        self.tx.try_send(frame).is_ok()
+    }
+}
 
 /// Bridges `arcbox_net::direct_rx::ConnSink` (type-erased, no inject dep)
-/// to the `arcbox_net_inject::InlineConn` crossbeam channel.
+/// to the `arcbox_net_inject::InlineConn` waking channel.
 pub(super) struct InlineConnSinkAdapter {
-    pub(super) tx: crossbeam_channel::Sender<arcbox_net_inject::inline_conn::InlineConn>,
+    pub(super) tx: arcbox_net_inject::wake::WakeSender<arcbox_net_inject::inline_conn::InlineConn>,
 }
 
 impl arcbox_net::direct_rx::ConnSink for InlineConnSinkAdapter {

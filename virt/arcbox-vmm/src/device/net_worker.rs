@@ -37,6 +37,10 @@ pub struct NetRxWorkerSlot {
     /// Channel for promoted inline (vhost-style) TCP connections.
     inline_conn_channel:
         Mutex<Option<crossbeam_channel::Receiver<arcbox_net_inject::inline_conn::InlineConn>>>,
+    /// Waker rung on shutdown/checkpoint before joining `rx-inject`.
+    inject_waker: Mutex<Option<arcbox_net_inject::wake::InjectWaker>>,
+    /// Idle event waiter handed to `RxInjectThread` at spawn time.
+    inject_waiter: Mutex<Option<arcbox_net_inject::wake::InjectWaiter>>,
 }
 
 impl NetRxWorkerSlot {
@@ -48,6 +52,8 @@ impl NetRxWorkerSlot {
             host_fd: Mutex::new(None),
             rx_inject_channel: Mutex::new(None),
             inline_conn_channel: Mutex::new(None),
+            inject_waker: Mutex::new(None),
+            inject_waiter: Mutex::new(None),
         }
     }
 
@@ -89,6 +95,22 @@ impl NetRxWorkerSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
     }
 
+    /// Stores the `rx-inject` idle waker and waiter pair.
+    pub fn set_rx_inject_wake(
+        &self,
+        waker: arcbox_net_inject::wake::InjectWaker,
+        waiter: arcbox_net_inject::wake::InjectWaiter,
+    ) {
+        *self
+            .inject_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+        *self
+            .inject_waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waiter);
+    }
+
     /// Stores the inline connection channel.
     pub fn set_inline_conn_channel(
         &self,
@@ -100,8 +122,16 @@ impl NetRxWorkerSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
     }
 
-    /// Takes the thread handle for join on shutdown.
+    /// Wakes any parked `rx-inject` thread and takes the handle for join.
     pub fn take_handle(&self) -> Option<std::thread::JoinHandle<()>> {
+        let waker = self
+            .inject_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         self.handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -202,6 +232,28 @@ impl NetRxWorkerSlot {
                     rx
                 });
 
+            let stored_waiter = self
+                .inject_waiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let waiter = match stored_waiter {
+                Some(waiter) => waiter,
+                None => match arcbox_net_inject::wake::pair() {
+                    Ok((waker, waiter)) => {
+                        *self
+                            .inject_waker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+                        waiter
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to create rx-inject wake pipe: {e}");
+                        return;
+                    }
+                },
+            };
+
             let inject_thread = arcbox_net_inject::inject::RxInjectThread {
                 rx: rx_channel,
                 conn_rx,
@@ -210,6 +262,7 @@ impl NetRxWorkerSlot {
                 complete_io,
                 running,
                 event_idx_enabled,
+                waiter,
             };
 
             match std::thread::Builder::new()
@@ -270,5 +323,18 @@ impl NetRxWorkerSlot {
 
         #[cfg(not(target_os = "macos"))]
         tracing::warn!("net-io: rx_inject_channel unset and no legacy RX worker on this platform");
+    }
+}
+
+impl Drop for NetRxWorkerSlot {
+    fn drop(&mut self) {
+        let waker = self
+            .inject_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }

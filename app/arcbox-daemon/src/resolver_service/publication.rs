@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use arcbox_constants::dns::Domain;
@@ -19,6 +19,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::DaemonContext;
+
+use super::retry::RetryState;
 
 pub async fn start(
     ctx: &DaemonContext,
@@ -43,6 +45,7 @@ pub async fn start(
         },
         authorities: Vec::new(),
         helper_revision: None,
+        retry: RetryState::new(),
     };
     let required = ctx.install_dns_resolver;
     let shutdown = ctx.shutdown.clone();
@@ -80,6 +83,7 @@ struct Publisher {
     request: ResolverLease,
     authorities: Vec<InstanceAuthority>,
     helper_revision: Option<u64>,
+    retry: RetryState,
 }
 
 impl Publisher {
@@ -94,19 +98,33 @@ impl Publisher {
             self.unavailable();
             self.helper_revision = None;
             self.request.revision = 0;
-            match self.connection(&mut ready, &mut run_mirror).await {
+            let delay = match self.connection(&mut ready, &mut run_mirror).await {
                 Ok(()) => return Ok(()),
                 Err(error) if required && ready.is_some() => {
                     let _ = ready.take().unwrap().send(Err(error));
                     return Ok(());
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "resolver connection failed; retrying with a new connection");
+                    let decision = self.retry.record_failure(&error);
+                    if decision.should_warn {
+                        tracing::warn!(
+                            %error,
+                            retry_secs = decision.delay.as_secs(),
+                            "resolver connection failed; retrying with a new connection"
+                        );
+                    } else {
+                        tracing::debug!(
+                            %error,
+                            retry_secs = decision.delay.as_secs(),
+                            "resolver connection failed; retrying with a new connection"
+                        );
+                    }
+                    decision.delay
                 }
-            }
+            };
             tokio::select! {
                 () = self.shutdown.cancelled() => return Ok(()),
-                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                () = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -209,6 +227,9 @@ impl Publisher {
             }
             if let Some(start) = start.take() {
                 self.setup.set_dns_installed(true);
+                if self.retry.record_success() {
+                    tracing::info!("resolver connection recovered");
+                }
                 let _ = start.send(());
             }
             if let Some(ready) = ready.take() {
