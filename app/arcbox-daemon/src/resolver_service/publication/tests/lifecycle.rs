@@ -1,5 +1,7 @@
 //! Exercises resolver connection ownership through a temporary helper transport.
 
+use std::time::Duration;
+
 use super::*;
 use arcbox_helper::{HelperError, HelperServiceRequest, HelperServiceResponse};
 use futures::{SinkExt, StreamExt};
@@ -281,4 +283,129 @@ async fn failed_setup(required: bool) {
         shutdown.cancel();
     }
     running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn missing_helper_warns_once_backs_off_and_recovers_when_socket_appears() {
+    use std::sync::Mutex;
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    struct LevelRecorder(Arc<Mutex<Vec<Level>>>);
+
+    impl Subscriber for LevelRecorder {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata
+                .target()
+                .starts_with("arcbox_daemon::resolver_service")
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if self.enabled(event.metadata()) {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    // Virtual time advances ~30s during paused backoff checks, so budget 60s.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(LevelRecorder(Arc::clone(&events)));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("helper.sock");
+        let mut publisher = publisher();
+        publisher.socket = path.to_str().unwrap().into();
+        publisher.request.revision = 0;
+
+        let setup = Arc::clone(&publisher.setup);
+        let shutdown = publisher.shutdown.clone();
+        let (ready, started) = oneshot::channel();
+
+        // Pause virtual time while the socket is absent: attempts fail at
+        // t = 0s (delay 2s), t = 2s (delay 4s), t = 6s (delay 8s), and
+        // t = 14s (delay 16s → next attempt at t = 30s).
+        tokio::time::pause();
+        let running = tokio::spawn(publisher.run(ready, false, |stop| async move {
+            stop.cancelled().await;
+            Ok(())
+        }));
+
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        {
+            let recorded = events.lock().unwrap();
+            let count = |lvl| recorded.iter().filter(|&&l| l == lvl).count();
+            assert_eq!(count(Level::WARN), 1, "expected 1 WARN: {recorded:?}");
+            assert_eq!(count(Level::DEBUG), 3, "expected 3 DEBUGs: {recorded:?}");
+        }
+
+        // Bind the helper socket right before the t = 30s retry fires, then
+        // resume real time so tarpc RPC deadlines operate normally.
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::time::advance(Duration::from_secs(14) + Duration::from_millis(990)).await;
+        tokio::time::resume();
+
+        let mut transport = connect(&listener).await;
+        let lease = request(&mut transport).await;
+        let HelperServiceRequest::ResolverLease { update } = lease.message else {
+            panic!("expected initial complete lease");
+        };
+        reply(
+            &mut transport,
+            lease.id,
+            HelperServiceResponse::ResolverLease(Ok(())),
+        )
+        .await;
+        let watch = request(&mut transport).await;
+        reply(
+            &mut transport,
+            watch.id,
+            HelperServiceResponse::ResolverWatch(Ok(accepted(&update))),
+        )
+        .await;
+        started.await.unwrap().unwrap();
+        assert!(setup.current().dns_resolver_installed);
+
+        // Drain the follow-up watch request, then simulate helper crash (EOF).
+        let _next_watch = request(&mut transport).await;
+        drop(transport);
+
+        while setup.current().dns_resolver_installed {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..16 {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&l| l == Level::WARN)
+                .count()
+                == 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        {
+            let recorded = events.lock().unwrap();
+            let count = |lvl| recorded.iter().filter(|&&l| l == lvl).count();
+            assert_eq!(
+                count(Level::INFO),
+                1,
+                "expected recovery INFO: {recorded:?}"
+            );
+            assert_eq!(count(Level::WARN), 2, "expected fresh WARN: {recorded:?}");
+        }
+
+        shutdown.cancel();
+        running.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
