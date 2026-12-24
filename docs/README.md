@@ -128,6 +128,7 @@ from memory. Every new file is added to the index below.
 
 ### Logs
 
+- [2026-12-24 — HV `rx-inject` parks on idle in `kqueue`/`poll`, and steady-state vsock and resolver log noise is silenced](logs/2026-12-24-hv-rx-inject-idle-park.md) — Probes: [`rpcping.py`](../tests/bench/hv-wake/rpcping.py), `xtask idle`
 - [2026-11-03 — The QEMU System VM gets a vmnet bridge NIC, and the host reaches containers by IP](logs/2026-11-03-qemu-bridge-nic.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
 - [2026-11-03 — A Mac without hardware virtualization runs dockerd in the System VM on QEMU TCG](logs/2026-11-03-qemu-tcg-system-vm-to-dockerd.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
 - [2026-11-03 — Every daemon stop waited 5 s for the Kubernetes API proxy](logs/2026-11-03-kubernetes-proxy-drain.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
