@@ -164,3 +164,67 @@ fn set_cloexec_nonblock(fd: RawFd) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn sender_drop_orders_disconnect_before_wake() {
+        let (waker, mut waiter) = pair().unwrap();
+        let (tx, rx) = WakeSender::<u8>::bounded(4, waker);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(tx);
+        });
+
+        waiter.arm_park();
+        assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
+        let fired = waiter.wait(&[], Some(Duration::from_secs(2))).unwrap();
+        assert!(fired);
+        assert_eq!(
+            rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn disabled_watch_suppresses_level_triggered_spin() {
+        let (_waker, mut waiter) = pair().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let fd = reader.as_raw_fd();
+
+        writer.write_all(b"buffered").unwrap();
+        writer.flush().unwrap();
+
+        waiter.arm_park();
+        assert!(
+            waiter
+                .wait(
+                    &[FdWatch { fd, enabled: true }],
+                    Some(Duration::from_secs(1))
+                )
+                .unwrap()
+        );
+
+        // Unread bytes remain in `reader`, so disabling the watch must block.
+        waiter.arm_park();
+        let start = Instant::now();
+        let fired = waiter
+            .wait(
+                &[FdWatch { fd, enabled: false }],
+                Some(Duration::from_millis(20)),
+            )
+            .unwrap();
+        assert!(!fired);
+        assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+}

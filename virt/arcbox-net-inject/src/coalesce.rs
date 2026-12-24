@@ -262,4 +262,22 @@ mod tests {
         }
         assert!(p.window_us() >= WINDOW_MIN_US);
     }
+
+    #[test]
+    fn idle_sleep_decays_elevated_window_without_polling() {
+        let mut p = CoalescePolicy::new();
+        for _ in 0..8 {
+            p.observe(256, WINDOW_DEFAULT_US, true, true);
+        }
+        assert_eq!(p.window_us(), WINDOW_MAX_US);
+
+        // Sub-window microsecond lull preserves the elevated coalescing window.
+        p.observe_idle_sleep(Duration::from_micros(50));
+        assert_eq!(p.window_us(), WINDOW_MAX_US);
+
+        // Sustained silence decays all the way back to the quiet floor.
+        p.observe_idle_sleep(Duration::from_millis(10));
+        assert_eq!(p.window_us(), WINDOW_MIN_US);
+        assert!(p.shrink_events() >= 1);
+    }
 }
