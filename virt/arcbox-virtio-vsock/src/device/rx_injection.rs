@@ -79,12 +79,12 @@ impl VirtioVsock {
                 .map(|mgr| mgr.connected_fds())
                 .unwrap_or_default();
 
-            // Log at INFO once per unique count change to avoid spam.
+            // Log at DEBUG once per unique count change to avoid per-poll spam.
             static LAST_COUNT: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
             let count = connected_fds.len();
             if count != LAST_COUNT.swap(count, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!("vsock Phase 1: {} connected fds", count);
+                tracing::debug!("vsock Phase 1: {} connected fds", count);
             }
 
             for (conn_id, fd) in &connected_fds {
@@ -385,7 +385,7 @@ impl VirtioVsock {
                                         pkt.extend_from_slice(&hdr_bytes[..VsockHeader::SIZE]);
                                         pkt.extend_from_slice(data);
 
-                                        tracing::debug!(
+                                        tracing::trace!(
                                             "Vsock RX: OP_RW {} bytes guest_port={} host_port={} fwd_cnt={}",
                                             data.len(),
                                             conn_id.guest_port,
@@ -420,7 +420,7 @@ impl VirtioVsock {
                             );
                             hdr.buf_alloc = TX_BUFFER_SIZE;
                             hdr.fwd_cnt = conn.fwd_cnt.0;
-                            tracing::debug!(
+                            tracing::trace!(
                                 "Vsock RX: OP_CREDIT_REQUEST guest_port={} host_port={}",
                                 conn_id.guest_port,
                                 conn_id.host_port,

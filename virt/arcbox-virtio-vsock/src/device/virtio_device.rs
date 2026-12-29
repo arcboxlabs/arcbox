@@ -148,7 +148,7 @@ impl VirtioDevice for VirtioVsock {
                     let dst_cid = { hdr.dst_cid };
                     let src_port = { hdr.src_port };
                     let dst_port = { hdr.dst_port };
-                    tracing::info!(
+                    tracing::trace!(
                         "Vsock TX: op={} src={}:{} dst={}:{} len={} (packet_data={} bytes)",
                         op_val,
                         src_cid,

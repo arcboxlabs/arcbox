@@ -141,7 +141,7 @@ impl HvMachine {
                 }
             })?;
 
-        tracing::info!(
+        tracing::debug!(
             "HV vsock connect: guest_port={}, host_port={}, host_fd={}",
             port,
             conn_id.host_port,

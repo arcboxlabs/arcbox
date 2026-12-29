@@ -525,10 +525,10 @@ impl HvMachine {
         }
 
         // Join the net RX worker (rx-inject or legacy net-io) for the same
-        // reason: it also holds GuestMemWriter. The thread polls `running`
-        // every POLL_TIMEOUT (1 ms) so it will observe the store above and
-        // exit promptly, but we must still wait for it before unmapping
-        // guest memory.
+        // reason: it also holds GuestMemWriter. `take_net_rx_worker_handle`
+        // wakes a parked `rx-inject` thread immediately (and legacy `net-io`
+        // polls `running` every 1 ms), so it observes `io_running = false` and
+        // exits promptly before guest memory is unmapped.
         if let Some(ref dm) = self.hv_device_manager {
             if let Some(t) = dm.take_net_rx_worker_handle() {
                 if let Err(e) = t.join() {

@@ -382,7 +382,7 @@ impl VirtioVsock {
             Some(VsockOp::Response) => {
                 // Guest accepted a host-initiated connection.
                 // src_port = guest port, dst_port = host ephemeral port.
-                tracing::info!(
+                tracing::debug!(
                     "Vsock TX: OP_RESPONSE — connection established (guest_port={}, host_port={})",
                     src_port,
                     dst_port,
@@ -401,7 +401,7 @@ impl VirtioVsock {
                             let total = payload.len();
                             let forwarded = write_all_with_backoff(fd, payload);
                             if forwarded > 0 {
-                                tracing::debug!(
+                                tracing::trace!(
                                     "Vsock TX: OP_RW guest_port={} host_port={} -> fd {fd}, {}/{} bytes",
                                     src_port,
                                     dst_port,
@@ -493,7 +493,7 @@ impl VirtioVsock {
     /// When the guest sends data to this port, it will be written to the fd.
     /// When the fd has data, it will be injected into the guest RX queue.
     pub fn add_host_connection(&mut self, guest_port: u32, fd: std::os::unix::io::RawFd) {
-        tracing::info!("Vsock: host connection for guest port {guest_port} -> fd {fd}");
+        tracing::debug!("Vsock: host connection for guest port {guest_port} -> fd {fd}");
         self.host_connections.insert(guest_port, fd);
     }
 

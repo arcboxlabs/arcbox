@@ -1083,6 +1083,7 @@ version = "0.11.3"
 dependencies = [
  "arcbox-virtio-core",
  "crossbeam-channel",
+ "libc",
  "socket2 0.6.4",
  "tracing",
 ]
