@@ -123,7 +123,7 @@ impl TcpBridge {
                         reader_guard = Some(reader_cancel.drop_guard());
                         dead = Some(dead_flag);
                         retx = Some(retx_ring);
-                        tracing::info!(
+                        tracing::debug!(
                             "Fast path: promoted INLINE {}:{} → {}:{} (seq={our_seq}, ack={last_ack})",
                             key.src_ip,
                             key.src_port,
@@ -141,7 +141,7 @@ impl TcpBridge {
                 }
             }
         } else {
-            tracing::info!(
+            tracing::debug!(
                 "Fast path: promoted {}:{} → {}:{} (seq={our_seq}, ack={last_ack})",
                 key.src_ip,
                 key.src_port,

@@ -721,14 +721,17 @@ impl MessageType {
         )
     }
 
-    /// Returns true for requests the host sends on a timer rather than on
-    /// someone's behalf. The agent logs them at debug level: at the host's
-    /// poll rate an info line per request would drown `agent.log`.
+    /// Returns true for requests the host sends on a timer (including the
+    /// per-connection `PingRequest` protocol handshake that precedes timer
+    /// RPCs) rather than on someone's behalf. The agent logs them at debug
+    /// level: at the host's poll rate an info line per request would drown
+    /// `agent.log` and `guest_console`.
     #[must_use]
     pub const fn is_periodic_poll(self) -> bool {
         matches!(
             self,
-            Self::KubernetesLoadBalancersRequest
+            Self::PingRequest
+                | Self::KubernetesLoadBalancersRequest
                 | Self::ListGuestWebServicesRequest
                 | Self::ReconcileHttpsAccessRequest
         )
@@ -974,5 +977,15 @@ mod tests {
         assert!(MessageType::KubernetesLoadBalancersRequest.is_kubernetes_request());
         assert!(!MessageType::PingRequest.is_kubernetes_request());
         assert!(!MessageType::KubernetesStatusResponse.is_kubernetes_request());
+    }
+
+    #[test]
+    fn is_periodic_poll_includes_timer_requests_and_ping_handshake() {
+        assert!(MessageType::PingRequest.is_periodic_poll());
+        assert!(MessageType::KubernetesLoadBalancersRequest.is_periodic_poll());
+        assert!(MessageType::ListGuestWebServicesRequest.is_periodic_poll());
+        assert!(MessageType::ReconcileHttpsAccessRequest.is_periodic_poll());
+        assert!(!MessageType::EnsureRuntimeRequest.is_periodic_poll());
+        assert!(!MessageType::ShutdownRequest.is_periodic_poll());
     }
 }

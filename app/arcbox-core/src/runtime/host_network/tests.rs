@@ -578,3 +578,94 @@ async fn canceled_retirement_retains_ownership_and_preserves_a_new_shared_listen
     );
     assert!(runtime.inbound_listeners.read().await.is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn underscore_container_names_demote_to_debug_and_unchanged_snapshots_do_not_rewarn() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (runtime, _dir) = runtime().await;
+    let runtime = runtime.with_network_fixture(NetworkFixture::default());
+
+    let auto_named = ContainerNetwork {
+        metadata: ContainerMetadata::from_inspect(&serde_json::json!({
+            "Id": "auto-id-1",
+            "Name": "/sad_engelbart",
+            "NetworkSettings": { "Networks": { "bridge": { "IPAddress": "172.17.0.2" } } }
+        }))
+        .unwrap(),
+        bindings: Vec::new(),
+    };
+    let bad_custom_domain = ContainerNetwork {
+        metadata: ContainerMetadata::from_inspect(&serde_json::json!({
+            "Id": "custom-id-2",
+            "Name": "/web",
+            "Config": { "Labels": { "dev.arcbox.domains": "bad_domain.local" } },
+            "NetworkSettings": { "Networks": { "bridge": { "IPAddress": "172.17.0.3" } } }
+        }))
+        .unwrap(),
+        bindings: Vec::new(),
+    };
+
+    let logs = SharedBuf::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // First snapshot commit: underscore container name emits zero WARN lines,
+    // while invalid `dev.arcbox.domains` emits exactly one WARN line.
+    let snap1 = runtime.capture_container_snapshot().await.unwrap().unwrap();
+    assert!(
+        snap1
+            .commit(&[auto_named.clone(), bad_custom_domain.clone()])
+            .await
+            .unwrap()
+    );
+
+    let first_output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !first_output.contains("sad_engelbart"),
+        "underscore auto-generated container name must not emit WARN: {first_output}"
+    );
+    assert_eq!(
+        first_output.matches("container DNS claim rejected").count(),
+        1,
+        "invalid custom domain label must still emit one WARN: {first_output}"
+    );
+
+    // Second snapshot commit with identical containers must not re-emit WARN.
+    let snap2 = runtime.capture_container_snapshot().await.unwrap().unwrap();
+    assert!(
+        snap2
+            .commit(&[auto_named, bad_custom_domain])
+            .await
+            .unwrap()
+    );
+    let second_output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        second_output
+            .matches("container DNS claim rejected")
+            .count(),
+        1,
+        "unchanged periodic snapshot commit must not duplicate DNS warnings: {second_output}"
+    );
+}
