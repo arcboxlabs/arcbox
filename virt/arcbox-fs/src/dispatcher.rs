@@ -169,6 +169,16 @@ impl FuseDispatcher {
             FuseOpcode::Fallocate => self.handle_fallocate(&ctx, body, &mut response),
             FuseOpcode::SetupMapping => self.handle_setup_mapping(&ctx, body, &mut response),
             FuseOpcode::RemoveMapping => self.handle_remove_mapping(&ctx, body, &mut response),
+            FuseOpcode::Ioctl => {
+                // Linux FUSE probes ioctl support and caches `no_ioctl` on
+                // ENOSYS; routine userland `isatty`/ioctl probes are expected.
+                tracing::debug!(
+                    "FUSE: unsupported opcode {:?} ({}), returning ENOSYS",
+                    opcode,
+                    header.opcode
+                );
+                response.write_error(ctx.unique, libc::ENOSYS);
+            }
             _ => {
                 tracing::warn!(
                     "FUSE: unsupported opcode {:?} ({}), returning ENOSYS",

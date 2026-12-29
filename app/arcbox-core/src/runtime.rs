@@ -2041,10 +2041,30 @@ impl Runtime {
 
     fn container_dns_claims(&self, container: &ContainerMetadata) -> Vec<Claim> {
         let claims = container.claims(&self.config.network.dns_domain, "container");
-        for warning in claims.warnings {
-            tracing::warn!(container_id = %container.id, %warning, "container DNS claim rejected");
-        }
+        Self::log_container_dns_warnings(container, &claims.warnings);
         claims.claims
+    }
+
+    pub(crate) fn log_container_dns_warnings(container: &ContainerMetadata, warnings: &[String]) {
+        for warning in warnings {
+            // Docker's auto-generated `adjective_surname` names and Kubernetes
+            // pod container names routinely contain underscores, which are not
+            // valid RFC 1123 host labels; demote those to debug while keeping
+            // custom `dev.arcbox.domains` and Compose service errors at warn.
+            if warning.starts_with("container name ") && container.name.contains('_') {
+                tracing::debug!(
+                    container_id = %container.id,
+                    %warning,
+                    "container DNS claim rejected"
+                );
+            } else {
+                tracing::warn!(
+                    container_id = %container.id,
+                    %warning,
+                    "container DNS claim rejected"
+                );
+            }
+        }
     }
 
     /// Registers exact resource names; bare labels also receive the configured domain suffix.
