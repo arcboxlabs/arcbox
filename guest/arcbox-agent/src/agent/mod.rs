@@ -124,6 +124,14 @@ impl Services {
     }
 }
 
+/// Returns `true` when the guest wall-clock second `current_secs` is already
+/// within the 1-second resolution of `host_secs` and `clock_settime` should be
+/// skipped.
+#[cfg(any(target_os = "linux", test))]
+pub const fn clock_within_host_tolerance(current_secs: i64, host_secs: i64) -> bool {
+    current_secs.abs_diff(host_secs) <= 1
+}
+
 /// Runs the agent for `guest`.
 pub async fn run(guest: Guest, services: Services) -> Result<()> {
     let agent = Agent::new();
@@ -263,5 +271,16 @@ mod tests {
         let system_vm = "console=hvc0 root=/dev/vda ro arcbox.guest_docker_vsock_port=2375 \
                          arcbox.container_network=172.16.0.0/12";
         assert_eq!(Guest::from_cmdline(system_vm), Guest::SystemVm);
+    }
+
+    #[test]
+    fn clock_tolerance_skips_one_second_truncation_band_without_overflow() {
+        assert!(clock_within_host_tolerance(1_700_000_100, 1_700_000_100));
+        assert!(clock_within_host_tolerance(1_700_000_101, 1_700_000_100));
+        assert!(clock_within_host_tolerance(1_700_000_099, 1_700_000_100));
+        assert!(!clock_within_host_tolerance(1_700_000_102, 1_700_000_100));
+        assert!(!clock_within_host_tolerance(1_700_000_098, 1_700_000_100));
+        assert!(!clock_within_host_tolerance(0, 1_700_000_100));
+        assert!(!clock_within_host_tolerance(i64::MIN, i64::MAX));
     }
 }
