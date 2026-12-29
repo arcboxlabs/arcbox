@@ -40,10 +40,23 @@ At the same time, two steady-state log sources filled `daemon.log` on HV:
     `FD_CLOEXEC` pipe only on the `true -> false` transition, and
     `WakeSender::drop` drops its inner `Sender` before ringing `wake()` so the
     worker observes channel disconnection without a race).
-  - `InjectWaiter::wait` multiplexes the wakeup pipe alongside all active
-    `InlineConn` TCP sockets using `kqueue` (`EVFILT_READ` with
-    `EV_ADD | EV_ENABLE` / `EV_DISABLE`) on macOS and `libc::poll` (`POLLIN`)
-    on Linux, with a 5 s safety backstop.
+  - `InjectWaiter` multiplexes the wakeup pipe alongside all active
+    `InlineConn` TCP sockets using persistent `kqueue` registrations
+    (`fd -> (token, enabled)` cached on macOS so steady-state `wait_ready` /
+    `poll_ready` calls pass `nchanges = 0`, with monotonic per-connection tokens
+    and `unregister_fd` / `EV_DELETE` on prune and close to avoid recycled-fd
+    collisions) and `libc::poll` (`POLLIN`) on Linux, with a 5 s safety
+    backstop.
+  - Each promoted socket is wrapped in `TrackedConn { conn, token, readable }`.
+    Once `read_vectored` (or `park_idle`'s backpressure `MSG_PEEK`) observes
+    `WouldBlock`, `readable` clears to `false` and `poll_inline_conns` skips
+    that socket (`0` `readv` syscalls) until `wait_ready` or non-blocking
+    `poll_ready` reports it readable, closed, or errored (`EV_ERROR`). This
+    prevents background channel-frame wakeups (e.g. `k3s` / container traffic
+    at 300–550 Hz) from sweeping idle `InlineConn` descriptors with redundant
+    `readv -> EAGAIN` syscalls (previously measured at `~14,765/s` across 17
+    idle port-forwarded connections, ~8.6% CPU on `rx-inject`). Also demoted
+    routine `inline conn added` logs from `INFO` to `DEBUG`.
   - Whenever an outer gather round completes with `batch == 0 && packets == 0`
     — both when `inline_conns.is_empty()` and when open `InlineConn` sockets
     are idle — `RxInjectThread` enters `park_idle`. If an `InlineConn` has
@@ -99,9 +112,12 @@ packet/connection `INFO` log volume dropped from 3,791 lines to 0.
 
 Validation gates and E2E coverage:
 
-- Unit tests: `arcbox-net-inject` (24 passed, covering 0-conn and idle
-  `InlineConn` zero-wakeup park, frame/socket/EOF/shutdown wakeups,
-  level-triggered backpressure suppression, and burst coalescing),
+- Unit tests: `arcbox-net-inject` (31 passed, covering 0-conn and idle
+  `InlineConn` zero-wakeup park, zero `readv` scans across 17 idle promoted
+  sockets during 40 channel-frame wakeup cycles, mid-stream readiness discovery
+  under continuous channel traffic via `poll_ready`, deterministic `dup2`
+  recycled-fd re-registration, `EV_ERROR`/bad-fd surfacing, frame/socket/EOF/shutdown
+  wakeups, level-triggered backpressure suppression, and burst coalescing),
   `arcbox-virtio-vsock` (`steady_state_rpc_round_trip_emits_no_info_logs`),
   and `arcbox-daemon` (`resolver_service::retry` +
   `missing_helper_warns_once_backs_off_and_recovers_when_socket_appears`).
