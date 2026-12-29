@@ -7,8 +7,9 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Type};
 use tokio::io::unix::AsyncFd;
@@ -16,6 +17,124 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use arcbox_packet::ethernet::ETH_HEADER_LEN;
+
+/// Minimum interval between identical `sendto` failure `WARN` logs.
+const SEND_WARN_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct SendWarnThrottle {
+    last: Mutex<Option<(Option<i32>, Instant)>>,
+}
+
+impl SendWarnThrottle {
+    fn should_warn(&self, raw_os_error: Option<i32>, now: Instant) -> bool {
+        let mut guard = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            Some((prev_code, prev_at))
+                if prev_code == raw_os_error
+                    && now.saturating_duration_since(prev_at) < SEND_WARN_COOLDOWN =>
+            {
+                false
+            }
+            _ => {
+                *guard = Some((raw_os_error, now));
+                true
+            }
+        }
+    }
+}
+
+/// Validated guest IPv4 ICMP Echo Request fields extracted from an L2 frame.
+struct ParsedEchoRequest<'a> {
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    icmp_payload: &'a [u8],
+    orig_icmp_id: [u8; 2],
+}
+
+/// Parses and validates an IPv4 ICMP Echo Request (`type == 8, code == 0`),
+/// trimming any Ethernet trailer padding beyond `ip.total_length`.
+///
+/// Unprivileged macOS `SOCK_DGRAM` + `IPPROTO_ICMP` sockets only permit
+/// `ICMP_ECHO` requests and fail `sendto` with `EINVAL` on other ICMP types
+/// (such as Destination Unreachable emitted by the guest kernel when a local
+/// UDP port closes).
+fn parse_echo_request(frame: &[u8]) -> Option<ParsedEchoRequest<'_>> {
+    let min_ip_end = ETH_HEADER_LEN.checked_add(20)?;
+    if frame.len() < min_ip_end || frame[12..14] != [0x08, 0x00] {
+        return None;
+    }
+
+    let ip_start = ETH_HEADER_LEN;
+    if (frame[ip_start] >> 4) != 4 || frame[ip_start + 9] != 1 {
+        return None;
+    }
+    let ihl = ((frame[ip_start] & 0x0F) as usize).checked_mul(4)?;
+    if ihl < 20 {
+        return None;
+    }
+
+    // Stateless single-frame ICMP egress does not reassemble IPv4 fragments:
+    // reject both More Fragments (`0x2000`, initial fragments whose checksum
+    // spans later fragments) and non-zero fragment offsets (`0x1FFF`).
+    let frag_field = u16::from_be_bytes([frame[ip_start + 6], frame[ip_start + 7]]);
+    if (frag_field & 0x3FFF) != 0 {
+        return None;
+    }
+
+    let ip_total_len = u16::from_be_bytes([frame[ip_start + 2], frame[ip_start + 3]]) as usize;
+    let min_total_len = ihl.checked_add(8)?;
+    if ip_total_len < min_total_len {
+        return None;
+    }
+    let ip_end = ip_start.checked_add(ip_total_len)?;
+    if frame.len() < ip_end {
+        return None;
+    }
+
+    let icmp_start = ip_start.checked_add(ihl)?;
+    let icmp_payload = &frame[icmp_start..ip_end];
+    let icmp_type = icmp_payload[0];
+    let icmp_code = icmp_payload[1];
+
+    let src_ip = Ipv4Addr::new(
+        frame[ip_start + 12],
+        frame[ip_start + 13],
+        frame[ip_start + 14],
+        frame[ip_start + 15],
+    );
+    let dst_ip = Ipv4Addr::new(
+        frame[ip_start + 16],
+        frame[ip_start + 17],
+        frame[ip_start + 18],
+        frame[ip_start + 19],
+    );
+    if dst_ip.is_unspecified() {
+        return None;
+    }
+
+    if icmp_type != 8 || icmp_code != 0 {
+        tracing::trace!(
+            icmp_type,
+            icmp_code,
+            %src_ip,
+            %dst_ip,
+            "ICMP proxy: ignoring non-echo-request packet"
+        );
+        return None;
+    }
+
+    let orig_icmp_id = [icmp_payload[4], icmp_payload[5]];
+    Some(ParsedEchoRequest {
+        src_ip,
+        dst_ip,
+        icmp_payload,
+        orig_icmp_id,
+    })
+}
 
 /// ICMP proxy: ICMP socket per echo.
 pub(super) struct IcmpProxy {
@@ -25,6 +144,8 @@ pub(super) struct IcmpProxy {
     disabled: Arc<AtomicBool>,
     /// Ensures permission-denied warning is emitted only once.
     permission_warned: Arc<AtomicBool>,
+    /// Cooldown throttle for `sendto` failure warnings.
+    send_warn_throttle: Arc<SendWarnThrottle>,
 }
 
 impl IcmpProxy {
@@ -34,10 +155,11 @@ impl IcmpProxy {
             gateway_mac,
             disabled: Arc::new(AtomicBool::new(false)),
             permission_warned: Arc::new(AtomicBool::new(false)),
+            send_warn_throttle: Arc::new(SendWarnThrottle::default()),
         }
     }
 
-    /// Proxies an ICMP packet from the guest to the host.
+    /// Proxies an ICMP Echo Request from the guest to the host.
     pub(super) fn proxy_icmp(&self, frame: &[u8], guest_mac: [u8; 6], cancel: CancellationToken) {
         if self.disabled.load(Ordering::Relaxed) {
             tracing::trace!("ICMP proxy: disabled, dropping frame");
@@ -45,40 +167,21 @@ impl IcmpProxy {
         }
         tracing::trace!("ICMP proxy: received frame ({} bytes)", frame.len());
 
-        let ip_start = ETH_HEADER_LEN;
-        let ihl = ((frame[ip_start] & 0x0F) as usize) * 4;
-        let icmp_start = ip_start + ihl;
-
-        if frame.len() < icmp_start + 8 {
+        let Some(parsed) = parse_echo_request(frame) else {
             return;
-        }
-
-        let src_ip = Ipv4Addr::new(
-            frame[ip_start + 12],
-            frame[ip_start + 13],
-            frame[ip_start + 14],
-            frame[ip_start + 15],
-        );
-        let dst_ip = Ipv4Addr::new(
-            frame[ip_start + 16],
-            frame[ip_start + 17],
-            frame[ip_start + 18],
-            frame[ip_start + 19],
-        );
-
-        let icmp_payload = frame[icmp_start..].to_vec();
+        };
+        let src_ip = parsed.src_ip;
+        let dst_ip = parsed.dst_ip;
+        let icmp_payload = parsed.icmp_payload.to_vec();
         // Save the guest's original ICMP identifier (bytes 4-5). macOS DGRAM
         // ICMP sockets rewrite this with a kernel-internal socket ID, so the
         // reply will carry the wrong value. We patch it back before forwarding.
-        let orig_icmp_id: [u8; 2] = if icmp_payload.len() >= 6 {
-            [icmp_payload[4], icmp_payload[5]]
-        } else {
-            [0, 0]
-        };
+        let orig_icmp_id = parsed.orig_icmp_id;
         let reply_tx = self.reply_tx.clone();
         let gateway_mac = self.gateway_mac;
         let disabled = Arc::clone(&self.disabled);
         let permission_warned = Arc::clone(&self.permission_warned);
+        let send_warn_throttle = Arc::clone(&self.send_warn_throttle);
 
         tokio::spawn(async move {
             // On modern macOS, SOCK_RAW for ICMP requires elevated privileges.
@@ -114,7 +217,16 @@ impl IcmpProxy {
             match icmp_socket.send_to(&icmp_payload, &dst_addr.into()) {
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!("ICMP proxy: sendto {} -> {} failed: {}", src_ip, dst_ip, e);
+                    if send_warn_throttle.should_warn(e.raw_os_error(), Instant::now()) {
+                        tracing::warn!("ICMP proxy: sendto {} -> {} failed: {}", src_ip, dst_ip, e);
+                    } else {
+                        tracing::debug!(
+                            "ICMP proxy: sendto {} -> {} failed (throttled): {}",
+                            src_ip,
+                            dst_ip,
+                            e
+                        );
+                    }
                     return;
                 }
             }
@@ -176,12 +288,9 @@ impl IcmpProxy {
                     // is the *host's* real address — not the guest's. Always
                     // rebuild the frame with the correct src/dst so the guest
                     // network stack accepts it.
-                    let mut icmp_data = if looks_like_ipv4_icmp(reply_packet) {
-                        let ihl = ((reply_packet[0] & 0x0F) as usize) * 4;
-                        reply_packet[ihl..].to_vec()
-                    } else {
-                        reply_packet.to_vec()
-                    };
+                    let mut icmp_data = extract_ipv4_icmp_payload(reply_packet)
+                        .unwrap_or(reply_packet)
+                        .to_vec();
                     // Restore the guest's original ICMP identifier that macOS
                     // replaced with its kernel-internal socket ID. Only patch
                     // Echo Reply (type 0) — bytes 4-5 are the identifier field
@@ -191,13 +300,19 @@ impl IcmpProxy {
                         icmp_data[4] = orig_icmp_id[0];
                         icmp_data[5] = orig_icmp_id[1];
                     }
-                    let reply_frame = build_icmp_ipv4_ethernet(
+                    let Some(reply_frame) = build_icmp_ipv4_ethernet(
                         dst_ip, // original dst becomes reply src
                         src_ip, // original src (guest) becomes reply dst
                         &icmp_data,
                         gateway_mac,
                         guest_mac,
-                    );
+                    ) else {
+                        tracing::debug!(
+                            len = icmp_data.len(),
+                            "ICMP proxy: dropping oversized reply payload"
+                        );
+                        return;
+                    };
                     if reply_tx.send(reply_frame).await.is_err() {
                         tracing::warn!("ICMP proxy: reply_tx channel closed");
                     }
@@ -214,26 +329,37 @@ impl IcmpProxy {
     }
 }
 
-/// Returns true when the payload appears to be a complete IPv4 ICMP packet.
-fn looks_like_ipv4_icmp(packet: &[u8]) -> bool {
+/// Extracts the inner ICMP slice when `packet` carries an outer IPv4 ICMP header.
+fn extract_ipv4_icmp_payload(packet: &[u8]) -> Option<&[u8]> {
     if packet.len() < 20 {
-        return false;
+        return None;
     }
     let version = packet[0] >> 4;
-    let ihl = (packet[0] & 0x0F) as usize * 4;
-    version == 4 && ihl >= 20 && packet.len() >= ihl && packet[9] == 1
+    let ihl = ((packet[0] & 0x0F) as usize).checked_mul(4)?;
+    if version != 4 || ihl < 20 || packet.len() < ihl || packet[9] != 1 {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let end = if total_len >= ihl && total_len <= packet.len() {
+        total_len
+    } else {
+        packet.len()
+    };
+    Some(&packet[ihl..end])
 }
 
-/// Builds an Ethernet frame containing an IPv4 ICMP packet.
+/// Builds an Ethernet frame containing an IPv4 ICMP packet, returning `None`
+/// if `icmp_payload` exceeds the IPv4 16-bit `total_length` ceiling.
 fn build_icmp_ipv4_ethernet(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     icmp_payload: &[u8],
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
-) -> Vec<u8> {
-    let ip_total_len = 20 + icmp_payload.len();
-    let frame_len = ETH_HEADER_LEN + ip_total_len;
+) -> Option<Vec<u8>> {
+    let ip_total_len = 20usize.checked_add(icmp_payload.len())?;
+    let ip_total_len_u16 = u16::try_from(ip_total_len).ok()?;
+    let frame_len = ETH_HEADER_LEN.checked_add(ip_total_len)?;
     let mut frame = vec![0u8; frame_len];
 
     // Ethernet header
@@ -245,7 +371,7 @@ fn build_icmp_ipv4_ethernet(
     let ip_start = ETH_HEADER_LEN;
     let ip = &mut frame[ip_start..ip_start + 20];
     ip[0] = 0x45; // Version 4, IHL 5
-    ip[2..4].copy_from_slice(&(ip_total_len as u16).to_be_bytes());
+    ip[2..4].copy_from_slice(&ip_total_len_u16.to_be_bytes());
     ip[8] = 64; // TTL
     ip[9] = 1; // Protocol: ICMP
     ip[12..16].copy_from_slice(&src_ip.octets());
@@ -265,7 +391,7 @@ fn build_icmp_ipv4_ethernet(
         frame[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_cksum.to_be_bytes());
     }
 
-    frame
+    Some(frame)
 }
 
 /// Computes RFC 1071 checksum over bytes.
@@ -458,6 +584,112 @@ mod tests {
             [icmp_unreach[4], icmp_unreach[5]],
             before,
             "Non-Echo ICMP types must not have their identifier bytes patched"
+        );
+    }
+
+    #[test]
+    fn parse_echo_request_rejects_non_echo_malformed_and_strips_eth_padding() {
+        // Empty / truncated below Ethernet + IPv4 header must never panic.
+        assert!(super::parse_echo_request(&[]).is_none());
+        assert!(super::parse_echo_request(&[0u8; ETH_HEADER_LEN]).is_none());
+        assert!(super::parse_echo_request(&[0u8; ETH_HEADER_LEN + 19]).is_none());
+
+        // Valid Echo Request with 18 bytes of Ethernet trailer padding: payload
+        // slice must exclude padding bytes past IPv4 total_length.
+        let mut padded = echo_request_frame(Ipv4Addr::new(142, 251, 41, 10));
+        let expected_icmp_len = padded.len() - (ETH_HEADER_LEN + 20);
+        padded.extend_from_slice(&[0xEE; 18]);
+        let parsed = super::parse_echo_request(&padded).expect("padded echo request is valid");
+        assert_eq!(parsed.src_ip, GUEST_IP);
+        assert_eq!(parsed.dst_ip, Ipv4Addr::new(142, 251, 41, 10));
+        assert_eq!(parsed.orig_icmp_id, ECHO_ID);
+        assert_eq!(parsed.icmp_payload.len(), expected_icmp_len);
+
+        // ICMP Destination Unreachable (Type 3, Code 3: Port Unreachable) —
+        // triggers EINVAL on macOS DGRAM ICMP sockets if not filtered out.
+        let mut port_unreach = echo_request_frame(Ipv4Addr::new(142, 251, 41, 10));
+        port_unreach[ETH_HEADER_LEN + 20] = 3;
+        port_unreach[ETH_HEADER_LEN + 21] = 3;
+        assert!(super::parse_echo_request(&port_unreach).is_none());
+
+        // Echo Request with non-zero code, or Echo Reply (Type 0).
+        let mut bad_code = echo_request_frame(Ipv4Addr::LOCALHOST);
+        bad_code[ETH_HEADER_LEN + 21] = 1;
+        assert!(super::parse_echo_request(&bad_code).is_none());
+
+        let mut echo_reply = echo_request_frame(Ipv4Addr::LOCALHOST);
+        echo_reply[ETH_HEADER_LEN + 20] = 0;
+        assert!(super::parse_echo_request(&echo_reply).is_none());
+
+        // Malformed IHL < 20 and oversized IPv4 total_length > frame.len().
+        let mut bad_ihl = echo_request_frame(Ipv4Addr::LOCALHOST);
+        bad_ihl[ETH_HEADER_LEN] = 0x44; // IHL = 16 bytes
+        assert!(super::parse_echo_request(&bad_ihl).is_none());
+
+        let mut oversized_total = echo_request_frame(Ipv4Addr::LOCALHOST);
+        oversized_total[ETH_HEADER_LEN + 2..ETH_HEADER_LEN + 4]
+            .copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(super::parse_echo_request(&oversized_total).is_none());
+
+        // Non-initial IPv4 fragment (offset != 0) and initial fragment with
+        // More Fragments (`MF = 0x2000`, offset == 0) must both be rejected.
+        let mut fragment = echo_request_frame(Ipv4Addr::LOCALHOST);
+        fragment[ETH_HEADER_LEN + 6..ETH_HEADER_LEN + 8].copy_from_slice(&0x0001u16.to_be_bytes());
+        assert!(super::parse_echo_request(&fragment).is_none());
+
+        let mut initial_mf_fragment = echo_request_frame(Ipv4Addr::LOCALHOST);
+        initial_mf_fragment[ETH_HEADER_LEN + 6..ETH_HEADER_LEN + 8]
+            .copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(
+            super::parse_echo_request(&initial_mf_fragment).is_none(),
+            "initial fragment with MF=1 must not be proxied as a truncated whole Echo"
+        );
+
+        // Non-IPv4 EtherType, non-ICMP protocol, and unspecified 0.0.0.0 dst.
+        let mut non_ipv4_eth = echo_request_frame(Ipv4Addr::LOCALHOST);
+        non_ipv4_eth[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+        assert!(super::parse_echo_request(&non_ipv4_eth).is_none());
+
+        let mut non_icmp_proto = echo_request_frame(Ipv4Addr::LOCALHOST);
+        non_icmp_proto[ETH_HEADER_LEN + 9] = 17;
+        assert!(super::parse_echo_request(&non_icmp_proto).is_none());
+
+        let unspecified_dst = echo_request_frame(Ipv4Addr::UNSPECIFIED);
+        assert!(super::parse_echo_request(&unspecified_dst).is_none());
+
+        // Oversized reply payload (> 65515 bytes) returns None instead of wrapping u16.
+        assert!(
+            super::build_icmp_ipv4_ethernet(
+                Ipv4Addr::LOCALHOST,
+                GUEST_IP,
+                &vec![0u8; 65_516],
+                GW_MAC,
+                GUEST_MAC,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn send_warn_throttle_suppresses_duplicates_until_cooldown_or_new_errno() {
+        let throttle = super::SendWarnThrottle::default();
+        let t0 = std::time::Instant::now();
+
+        assert!(throttle.should_warn(Some(libc::ENETUNREACH), t0));
+        assert!(
+            !throttle.should_warn(Some(libc::ENETUNREACH), t0 + Duration::from_secs(10)),
+            "same errno within cooldown must be suppressed"
+        );
+        assert!(
+            throttle.should_warn(Some(libc::EHOSTUNREACH), t0 + Duration::from_secs(10)),
+            "different errno must warn immediately"
+        );
+        assert!(
+            throttle.should_warn(
+                Some(libc::EHOSTUNREACH),
+                t0 + Duration::from_secs(10) + super::SEND_WARN_COOLDOWN
+            ),
+            "same errno after cooldown elapses must warn again"
         );
     }
 }
