@@ -20,6 +20,8 @@ pub use waiter::{FdWatch, InjectWaiter};
 pub(super) struct WakerInner {
     pub(super) parked: AtomicBool,
     pub(super) park_count: AtomicU64,
+    #[cfg(test)]
+    pub(crate) readv_count: AtomicU64,
     pipe_wr: OwnedFd,
 }
 
@@ -58,6 +60,11 @@ impl InjectWaker {
     #[must_use]
     pub fn park_count(&self) -> u64 {
         self.inner.park_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readv_count(&self) -> u64 {
+        self.inner.readv_count.load(Ordering::Acquire)
     }
 }
 
@@ -137,6 +144,8 @@ pub fn pair() -> io::Result<(InjectWaker, InjectWaiter)> {
     let inner = Arc::new(WakerInner {
         parked: AtomicBool::new(false),
         park_count: AtomicU64::new(0),
+        #[cfg(test)]
+        readv_count: AtomicU64::new(0),
         pipe_wr,
     });
     let waiter = InjectWaiter::new(Arc::clone(&inner), pipe_rd)?;
@@ -209,7 +218,11 @@ mod tests {
         assert!(
             waiter
                 .wait(
-                    &[FdWatch { fd, enabled: true }],
+                    &[FdWatch {
+                        fd,
+                        token: 1,
+                        enabled: true,
+                    }],
                     Some(Duration::from_secs(1))
                 )
                 .unwrap()
@@ -220,11 +233,263 @@ mod tests {
         let start = Instant::now();
         let fired = waiter
             .wait(
-                &[FdWatch { fd, enabled: false }],
+                &[FdWatch {
+                    fd,
+                    token: 1,
+                    enabled: false,
+                }],
                 Some(Duration::from_millis(20)),
             )
             .unwrap();
         assert!(!fired);
         assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[test]
+    fn wait_ready_isolates_ready_sockets_and_handles_unregister_reuse() {
+        let (waker, mut waiter) = pair().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _idle_writer = TcpStream::connect(addr).unwrap();
+        let (idle_reader, _) = listener.accept().unwrap();
+        idle_reader.set_nonblocking(true).unwrap();
+        let idle_fd = idle_reader.as_raw_fd();
+
+        let mut active_writer = TcpStream::connect(addr).unwrap();
+        let (active_reader, _) = listener.accept().unwrap();
+        active_reader.set_nonblocking(true).unwrap();
+        let active_fd = active_reader.as_raw_fd();
+
+        let watches = [
+            FdWatch {
+                fd: idle_fd,
+                token: 1,
+                enabled: true,
+            },
+            FdWatch {
+                fd: active_fd,
+                token: 2,
+                enabled: true,
+            },
+        ];
+
+        // Pipe-only wake must report zero ready socket fds.
+        waiter.arm_park();
+        waker.wake();
+        let mut ready = Vec::new();
+        assert!(
+            waiter
+                .wait_ready(&watches, Some(Duration::from_secs(1)), &mut ready)
+                .unwrap()
+        );
+        assert_eq!(
+            ready,
+            Vec::<RawFd>::new(),
+            "pipe wakeup must not mark idle sockets"
+        );
+
+        // Writing to active_writer must report only active_fd.
+        active_writer.write_all(b"ping").unwrap();
+        active_writer.flush().unwrap();
+        waiter.arm_park();
+        assert!(
+            waiter
+                .wait_ready(&watches, Some(Duration::from_secs(1)), &mut ready)
+                .unwrap()
+        );
+        assert_eq!(ready, vec![active_fd]);
+
+        // Unregister and close active_reader, then open a replacement socket
+        // and verify fresh registration still wakes even if fd numbers recycle.
+        waiter.unregister_fd(active_fd);
+        drop(active_reader);
+        drop(active_writer);
+
+        let mut replacement_writer = TcpStream::connect(addr).unwrap();
+        let (replacement_reader, _) = listener.accept().unwrap();
+        replacement_reader.set_nonblocking(true).unwrap();
+        let replacement_fd = replacement_reader.as_raw_fd();
+        replacement_writer.write_all(b"pong").unwrap();
+        replacement_writer.flush().unwrap();
+        let mut peek_buf = [0u8; 4];
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while replacement_reader.peek(&mut peek_buf).ok() != Some(4) {
+            assert!(
+                Instant::now() < deadline,
+                "loopback TCP payload never arrived"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+
+        assert!(
+            waiter
+                .poll_ready(
+                    &[
+                        FdWatch {
+                            fd: idle_fd,
+                            token: 1,
+                            enabled: true
+                        },
+                        FdWatch {
+                            fd: replacement_fd,
+                            token: 3,
+                            enabled: true
+                        },
+                    ],
+                    &mut ready,
+                )
+                .unwrap()
+        );
+        assert_eq!(ready, vec![replacement_fd]);
+    }
+
+    #[test]
+    fn recycled_fd_number_with_new_token_re_registers_even_without_unregister() {
+        let (_waker, mut waiter) = pair().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _writer1 = TcpStream::connect(addr).unwrap();
+        let (reader1, _) = listener.accept().unwrap();
+        reader1.set_nonblocking(true).unwrap();
+        let target_fd = reader1.as_raw_fd();
+
+        // Install `target_fd` under token 10 in the OS multiplexer.
+        let mut ready = Vec::new();
+        assert!(
+            !waiter
+                .poll_ready(
+                    &[FdWatch {
+                        fd: target_fd,
+                        token: 10,
+                        enabled: true,
+                    }],
+                    &mut ready,
+                )
+                .unwrap()
+        );
+
+        // Create a second connection on a different fd, then atomically replace
+        // `target_fd` via `dup2` (which closes the old descriptor in-kernel and
+        // auto-deletes its knote without releasing `target_fd` to concurrent
+        // test threads, while `waiter.registered` still caches `(10, true)`).
+        let mut writer2 = TcpStream::connect(addr).unwrap();
+        let (reader2, _) = listener.accept().unwrap();
+        reader2.set_nonblocking(true).unwrap();
+        assert_ne!(reader2.as_raw_fd(), target_fd);
+
+        // SAFETY: `reader1` and `reader2` are live descriptors owned exclusively
+        // by this test. `dup2` atomically closes `reader1`'s underlying
+        // descriptor and installs `reader2` at `target_fd`; forgetting `reader1`
+        // transfers sole ownership of `target_fd` to `reused_owner`.
+        let reused_owner = unsafe {
+            let rc = libc::dup2(reader2.as_raw_fd(), target_fd);
+            assert_eq!(rc, target_fd, "dup2 onto target_fd must succeed");
+            std::mem::forget(reader1);
+            OwnedFd::from_raw_fd(target_fd)
+        };
+        drop(reader2);
+
+        // Token 11 on `target_fd` must force a fresh `EV_ADD` and observe data.
+        assert!(
+            !waiter
+                .poll_ready(
+                    &[FdWatch {
+                        fd: reused_owner.as_raw_fd(),
+                        token: 11,
+                        enabled: true,
+                    }],
+                    &mut ready,
+                )
+                .unwrap()
+        );
+        writer2.write_all(b"reused-fd").unwrap();
+        writer2.flush().unwrap();
+
+        waiter.arm_park();
+        assert!(
+            waiter
+                .wait_ready(
+                    &[FdWatch {
+                        fd: reused_owner.as_raw_fd(),
+                        token: 11,
+                        enabled: true,
+                    }],
+                    Some(Duration::from_secs(1)),
+                    &mut ready,
+                )
+                .unwrap()
+        );
+        assert_eq!(ready, vec![target_fd]);
+    }
+
+    #[test]
+    fn poll_ready_ignores_and_drains_stale_wakeup_pipe_bytes_and_surfaces_bad_fd() {
+        let (waker, mut waiter) = pair().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        reader.set_nonblocking(true).unwrap();
+
+        // Simulate the WokeUnpolled race where `wake()` wrote 1 byte to
+        // `pipe_wr` after `parked` returned to `false`.
+        waiter.arm_park();
+        waker.wake();
+        assert!(!waker.is_parked());
+
+        let mut ready = Vec::new();
+        let fired = waiter
+            .poll_ready(
+                &[FdWatch {
+                    fd: reader.as_raw_fd(),
+                    token: 1,
+                    enabled: true,
+                }],
+                &mut ready,
+            )
+            .unwrap();
+        assert!(
+            !fired,
+            "stale wakeup-pipe byte must not report socket readiness"
+        );
+        assert_eq!(ready, Vec::<RawFd>::new());
+
+        // Subsequent idle park must block instead of immediately waking on a
+        // leftover byte in `pipe_rd`.
+        waiter.arm_park();
+        let start = Instant::now();
+        let woke = waiter
+            .wait_ready(
+                &[FdWatch {
+                    fd: reader.as_raw_fd(),
+                    token: 1,
+                    enabled: true,
+                }],
+                Some(Duration::from_millis(20)),
+                &mut ready,
+            )
+            .unwrap();
+        assert!(!woke);
+        assert!(start.elapsed() >= Duration::from_millis(15));
+
+        // An invalid fd above RLIMIT_NOFILE (EV_ERROR / POLLNVAL) must surface
+        // in `ready_fds` so the caller's read pass immediately reaps it instead
+        // of spinning.
+        let mut bogus_ready = Vec::new();
+        let bad_fd: RawFd = RawFd::MAX;
+        assert!(
+            waiter
+                .poll_ready(
+                    &[FdWatch {
+                        fd: bad_fd,
+                        token: 99,
+                        enabled: true,
+                    }],
+                    &mut bogus_ready,
+                )
+                .unwrap()
+        );
+        assert_eq!(bogus_ready, vec![bad_fd]);
     }
 }
