@@ -304,20 +304,14 @@ impl InjectWaiter {
         ready_fds: &mut Vec<RawFd>,
     ) -> io::Result<bool> {
         self.pfds.clear();
-        self.pfds.reserve(usize::from(include_pipe) + watches.len());
-        if include_pipe {
-            self.pfds.push(to_pollfd(self.pipe_rd.as_raw_fd()));
-        }
+        self.pfds.reserve(1 + watches.len());
+        self.pfds.push(to_pollfd(self.pipe_rd.as_raw_fd()));
         self.pfds.extend(
             watches
                 .iter()
                 .filter(|w| w.enabled)
                 .map(|w| to_pollfd(w.fd)),
         );
-
-        if self.pfds.is_empty() && timeout == Some(Duration::ZERO) {
-            return Ok(false);
-        }
 
         let timeout_ms = match timeout {
             Some(d) if d.is_zero() => 0,
@@ -340,13 +334,21 @@ impl InjectWaiter {
             return Ok(false);
         }
 
-        let socket_start = usize::from(include_pipe);
-        for pfd in &self.pfds[socket_start..] {
+        let mut any_fired = false;
+        if self.pfds[0].revents != 0 {
+            if include_pipe {
+                any_fired = true;
+            } else if !self.inner.parked.load(Ordering::Acquire) {
+                self.drain_pipe();
+            }
+        }
+        for pfd in &self.pfds[1..] {
             if pfd.revents != 0 {
+                any_fired = true;
                 ready_fds.push(pfd.fd);
             }
         }
-        Ok(true)
+        Ok(any_fired)
     }
 }
 
