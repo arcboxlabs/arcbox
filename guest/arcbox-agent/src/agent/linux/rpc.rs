@@ -504,13 +504,27 @@ async fn handle_ensure_nfs_export() -> RpcResponse {
     }
 }
 
-/// Sets CLOCK_REALTIME from the given timestamp (seconds since UNIX epoch).
+/// Sets CLOCK_REALTIME from the given timestamp (seconds since UNIX epoch)
+/// when the guest wall clock differs by more than the 1-second resolution of
+/// `timestamp_secs`.
 ///
-/// Idempotent — safe to call more than once. Returns `true` if the clock
-/// was set successfully.
+/// Skipping no-op calls within `<= 1` second avoids stepping `CLOCK_REALTIME`
+/// backwards by sub-second amounts and triggering kernel-wide `clock_was_set`
+/// cross-CPU IPIs on every connection's `PingRequest` handshake, while still
+/// synchronizing immediately on boot (ABX-416) and after host sleep/wake.
 pub(super) fn sync_clock_from_host(timestamp_secs: i64) -> bool {
     if timestamp_secs <= 0 {
         return false;
+    }
+    let mut cur = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `cur` points to a valid initialized timespec on the stack.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut cur) } == 0
+        && crate::agent::clock_within_host_tolerance(cur.tv_sec, timestamp_secs)
+    {
+        return true;
     }
     let ts = libc::timespec {
         tv_sec: timestamp_secs,
@@ -1086,5 +1100,20 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn sync_clock_from_host_rejects_nonpositive_and_skips_current_epoch_without_cap_sys_time() {
+        assert!(!sync_clock_from_host(0));
+        assert!(!sync_clock_from_host(-1));
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .cast_signed();
+        // Within the 1s resolution band, `sync_clock_from_host` must return
+        // `true` via `clock_gettime` without invoking privileged `clock_settime`.
+        assert!(sync_clock_from_host(now));
     }
 }
