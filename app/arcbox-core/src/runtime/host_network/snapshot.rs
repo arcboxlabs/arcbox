@@ -114,13 +114,17 @@ impl HostNetworkSnapshot<'_> {
                 aliases.clear();
                 for container in containers {
                     let container = &container.metadata;
+                    let claims = container.claims(&runtime.config.network.dns_domain, "container");
+                    let address = container.primary_ipv4().map(std::net::IpAddr::V4);
+                    let changed = registry.get(&container.id).is_none_or(|entry| {
+                        entry.claims != claims.claims || entry.address != address
+                    });
                     registry
-                        .replace(
-                            container.id.clone(),
-                            runtime.container_dns_claims(container),
-                            container.primary_ipv4().map(std::net::IpAddr::V4),
-                        )
+                        .replace(container.id.clone(), claims.claims, address)
                         .expect("runtime claims retain their registration owner");
+                    if changed {
+                        Runtime::log_container_dns_warnings(container, &claims.warnings);
+                    }
                     aliases.insert(container.name.clone(), container.id.clone());
                 }
                 runtime.network_manager.replace_dns_projection(&registry);

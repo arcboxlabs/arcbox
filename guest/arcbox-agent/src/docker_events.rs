@@ -318,11 +318,28 @@ fn sync_dns(
     metadata: &ContainerMetadata,
 ) -> anyhow::Result<()> {
     let claims = metadata.claims(domain, "container");
-    for warning in claims.warnings {
-        tracing::warn!(container_id = %metadata.id, %warning, "rejected container DNS name");
-    }
     let address = metadata.primary_ipv4().map(std::net::IpAddr::V4);
+    let changed = registry
+        .get(&metadata.id)
+        .is_none_or(|entry| entry.claims != claims.claims || entry.address != address);
     registry.replace(metadata.id.clone(), claims.claims, address)?;
+    if changed {
+        for warning in &claims.warnings {
+            if warning.starts_with("container name ") && metadata.name.contains('_') {
+                tracing::debug!(
+                    container_id = %metadata.id,
+                    %warning,
+                    "rejected container DNS name"
+                );
+            } else {
+                tracing::warn!(
+                    container_id = %metadata.id,
+                    %warning,
+                    "rejected container DNS name"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
