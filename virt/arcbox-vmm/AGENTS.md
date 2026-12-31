@@ -79,11 +79,12 @@ Worker-specific coupling not in the shared doc:
 
 ## HVC block fast path is disabled (`ARCBOX_HVC_PROBE` returns `0`)
 
-`vcpu_loop.rs` answers `ARCBOX_HVC_PROBE` (`0xC200_0000`) with `0`, keeping the
-guest kernel's `drivers/arcbox_hvc_blk.c` inert so no `/dev/arcboxhvc*` device
-is registered and the guest agent mounts the Btrfs data disk via `/dev/vdb`
-(multi-queue async `VirtioBlock` served by `blk_worker.rs`, alongside `vda`
-rootfs and `vdc` ext4 metadata).
+`vcpu_loop.rs` answers `ARCBOX_HVC_PROBE` (`0xC200_0000`) with `0` and
+`setup.rs` leaves `hvc_blk_fds` empty (`-ENODEV` on unsolicited `0xC200_0001..=5`
+calls), keeping the guest kernel's `drivers/arcbox_hvc_blk.c` inert so no
+`/dev/arcboxhvc*` device is registered and the guest agent mounts the Btrfs
+data disk via `/dev/vdb` (multi-queue async `VirtioBlock` served by
+`blk_worker.rs`, alongside `vda` rootfs and `vdc` ext4 metadata).
 
 WHY: `hvc_blk.rs` runs synchronous `pread`/`pwrite`/`fsync`/`F_PUNCHHOLE`
 directly on the `hv-vcpu-N` thread inside the `HypercallHvc` exit handler. Any

@@ -407,23 +407,11 @@ impl HvMachine {
             }
         }
 
-        // Build the HVC fast-path device table from all block devices.
-        // device_idx 0 = first block device (vda), 1 = second (vdb), etc.
-        self.hvc_blk_fds = Arc::new(
-            self.hv_blk_devices
-                .iter()
-                .map(
-                    |&(_, raw_fd, blk_size, capacity_sectors, read_only, _, _)| {
-                        super::hvc_blk::HvcBlkDevice {
-                            raw_fd,
-                            blk_size,
-                            capacity_sectors,
-                            read_only,
-                        }
-                    },
-                )
-                .collect(),
-        );
+        // Keep the HVC block table empty while `ARCBOX_HVC_PROBE` returns `0`
+        // (`vcpu_loop.rs`) so even unsolicited `ARCBOX_HVC_BLK_*` hypercalls
+        // immediately fail with `-ENODEV` instead of running synchronous host
+        // I/O on a vCPU thread or bypassing `blk_worker`'s `FlushBarrier`.
+        self.hvc_blk_fds = Arc::new(Vec::new());
 
         // Network (TSO-enabled) with custom socket-proxy datapath.
         // Creates a SOCK_DGRAM socketpair: one end feeds the VirtioNet device
