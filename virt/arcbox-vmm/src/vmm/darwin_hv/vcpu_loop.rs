@@ -691,10 +691,19 @@ pub(super) fn vcpu_run_loop(vcpu_id: u32, boot: VcpuBoot, ctx: VcpuContext) {
 
                     match func_id {
                         ARCBOX_HVC_PROBE => {
-                            // Return number of block devices available for fast path.
+                            // Disabled (returns 0): HVC block hypercalls execute
+                            // synchronous host pread/pwrite/fsync/F_PUNCHHOLE syscalls
+                            // directly on the hv-vcpu-N thread. A slow host filesystem
+                            // syscall (such as APFS clonefile CoW extent-tree unsharing
+                            // on a large fragmented image, or fsync under I/O pressure)
+                            // wedges the vCPU thread outside hv_vcpu_run, starving
+                            // virtual timer delivery, guest RCU grace periods, and
+                            // hv_vcpus_exit shutdown kicks. Returning 0 keeps the
+                            // guest's arcbox_hvc_blk driver inert so all disks use
+                            // multi-queue async VirtioBlock (/dev/vdb via blk_worker).
                             // NOTE: Hypervisor.framework auto-advances PC on HVC exit.
                             // Do NOT manually advance PC — that would skip an instruction.
-                            let _ = vcpu.set_reg(reg::X0, hvc_blk_fds.len() as u64);
+                            let _ = vcpu.set_reg(reg::X0, 0);
                         }
                         ARCBOX_HVC_BLK_READ => {
                             let result =

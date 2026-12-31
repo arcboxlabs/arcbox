@@ -77,19 +77,24 @@ Worker-specific coupling not in the shared doc:
   following FLUSH returns before its data hits disk.
 - Tests must exercise the worker parser/executor, not just shared leaf helpers.
 
-## HVC block fast path is the System VM's data-disk path
+## HVC block fast path is disabled (`ARCBOX_HVC_PROBE` returns `0`)
 
-On HV the agent picks `/dev/arcboxhvc1` (HVC hypercalls,
-`vmm/darwin_hv/hvc_blk.rs`; driver `drivers/arcbox_hvc_blk.c` in
-`arcboxlabs/kernel`) over `/dev/vdb`; `blk_worker.rs` serves only the rootfs
-and the ext4 metadata disk. A block feature the data disk needs must exist in
-**both** the worker and `hvc_blk.rs` + the driver — DISCARD
-(`ARCBOX_HVC_BLK_DISCARD`, 0xC2000005) was missing there while the worker's
-hole punch was correct and unused, so no freed block ever left `docker.img`
-on HV (`docs/disk-reclaim.md`). The driver probes each hypercall with a
-zero-length call at bind time; an unknown function ID must keep falling
-through to `handle_psci` and answer `PSCI_NOT_SUPPORTED`, which is what keeps
-an old host and a new guest (or the reverse) inert rather than broken.
+`vcpu_loop.rs` answers `ARCBOX_HVC_PROBE` (`0xC200_0000`) with `0`, keeping the
+guest kernel's `drivers/arcbox_hvc_blk.c` inert so no `/dev/arcboxhvc*` device
+is registered and the guest agent mounts the Btrfs data disk via `/dev/vdb`
+(multi-queue async `VirtioBlock` served by `blk_worker.rs`, alongside `vda`
+rootfs and `vdc` ext4 metadata).
+
+WHY: `hvc_blk.rs` runs synchronous `pread`/`pwrite`/`fsync`/`F_PUNCHHOLE`
+directly on the `hv-vcpu-N` thread inside the `HypercallHvc` exit handler. Any
+long host filesystem stall — notably APFS `clonefile()` Copy-on-Write extent
+B-tree stream unsharing on the first 4 KiB write to a large fragmented
+`docker.img` (measured 188.2 s on a 218.5 GB volume on macOS 27.3.1) — pins the
+vCPU thread in XNU outside `hv_vcpu_run`, starving virtual timer interrupts,
+triggering multi-core guest RCU grace-period stalls, and blocking
+`hv_vcpus_exit` during `stop_darwin_hv`. Do not re-enable `ARCBOX_HVC_PROBE`
+unless HVC block I/O is decoupled from vCPU execution threads. Unknown SMCCC
+function IDs must continue falling through to `handle_psci` (`PSCI_NOT_SUPPORTED`).
 
 ## macOS HV Net RX Worker Contract
 
