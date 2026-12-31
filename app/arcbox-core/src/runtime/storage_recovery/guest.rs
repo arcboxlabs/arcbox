@@ -6,8 +6,9 @@ use crate::{
     error::{CoreError, Result},
 };
 use arcbox_connect::v1::{
-    StorageCheckRequest, StorageCheckResponse, StorageRecoveryProgress,
-    storage_check_request::Action, storage_check_result::Finding, storage_volume_health::Role,
+    ReadinessEvent, StorageCheckRequest, StorageCheckResponse, StorageRecoveryProgress,
+    readiness_event::Kind as ReadinessKind, storage_check_request::Action,
+    storage_check_result::Finding, storage_volume_health::Role,
 };
 use arcbox_engine::{
     agent_client::AgentClient,
@@ -166,20 +167,49 @@ fn verdict(response: &StorageCheckResponse) -> Verdict {
 /// alone can exceed the normal 150 s runtime startup timeout (~188 s measured).
 const RECOVERY_RUNTIME_READINESS_BUDGET: Duration = Duration::from_secs(600);
 
+trait ReadinessEventExt {
+    fn require_runtime_ready(&self, budget: Duration) -> Result<()>;
+}
+
+impl ReadinessEventExt for ReadinessEvent {
+    fn require_runtime_ready(&self, budget: Duration) -> Result<()> {
+        if self.kind == ReadinessKind::RuntimeReady {
+            return Ok(());
+        }
+        let detail = if self.detail.is_empty() {
+            format!("unexpected readiness event {:?}", self.kind)
+        } else {
+            self.detail.clone()
+        };
+        Err(CoreError::Machine(format!(
+            "guest runtime did not become ready within {}s: {detail}",
+            budget.as_secs()
+        )))
+    }
+}
+
+async fn await_runtime_readiness(
+    agent: AgentClient,
+    budget: Duration,
+    cancelled: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let event = agent
+        .watch_readiness_with_cancel(true, budget, "storage-recovery", cancelled)
+        .await?;
+    event.require_runtime_ready(budget)
+}
+
 pub(super) async fn wait_runtime(runtime: &Runtime) -> Result<()> {
     let manager = Arc::clone(&runtime.machine_manager);
     let agent = tokio::task::spawn_blocking(move || manager.connect_agent(DEFAULT_MACHINE_NAME))
         .await
         .map_err(|error| CoreError::Machine(format!("connect runtime readiness: {error}")))??;
-    agent
-        .watch_readiness_with_cancel(
-            true,
-            RECOVERY_RUNTIME_READINESS_BUDGET,
-            "storage-recovery",
-            &runtime.storage_recovery.owner.cancelled,
-        )
-        .await?;
-    Ok(())
+    await_runtime_readiness(
+        agent,
+        RECOVERY_RUNTIME_READINESS_BUDGET,
+        &runtime.storage_recovery.owner.cancelled,
+    )
+    .await
 }
 
 pub(super) async fn verify_writes(
@@ -351,5 +381,96 @@ mod tests {
     fn recovery_readiness_budget_covers_apfs_clone_unshare_and_fits_wire_u32() {
         assert_eq!(RECOVERY_RUNTIME_READINESS_BUDGET, Duration::from_secs(600));
         assert!(u32::try_from(RECOVERY_RUNTIME_READINESS_BUDGET.as_millis()).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_runtime_wait_rejects_runtime_failed_events_on_both_transports() {
+        use arcbox_connect::v1::{AgentPingResponse, WatchReadinessRequest};
+        use arcbox_constants::wire::{AGENT_PROTOCOL_VERSION, MessageType};
+        use arcbox_transport::vsock::read_framed;
+        use buffa::Message as _;
+        use std::os::fd::IntoRawFd as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_util::sync::CancellationToken;
+
+        for blocking in [false, true] {
+            for (terminal_kind, detail, should_pass) in [
+                (
+                    ReadinessKind::RuntimeFailed,
+                    "bundled runtime did not become ready",
+                    false,
+                ),
+                (ReadinessKind::RuntimeReady, "docker engine ready", true),
+            ] {
+                let (host, mut guest) = tokio::net::UnixStream::pair().unwrap();
+                let fd = host.into_std().unwrap().into_raw_fd();
+                let client = if blocking {
+                    AgentClient::from_fd_blocking(3, fd).unwrap()
+                } else {
+                    AgentClient::from_fd_async(3, fd).unwrap()
+                };
+                let server = tokio::spawn(async move {
+                    let _ping = read_framed(&mut guest).await.unwrap();
+                    guest
+                        .write_all(&AgentClient::build_message(
+                            MessageType::PingResponse,
+                            "",
+                            &AgentPingResponse {
+                                protocol_version: AGENT_PROTOCOL_VERSION,
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    let req_frame = read_framed(&mut guest).await.unwrap();
+                    // V2 frame layout (including 4-byte length prefix kept by read_framed):
+                    // [0..4] length (BE), [4..8] type (BE), [8..10] trace_len (u16 BE),
+                    // [10..10 + trace_len] trace bytes, [10 + trace_len..] protobuf payload.
+                    let msg_type = u32::from_be_bytes(req_frame[4..8].try_into().unwrap());
+                    assert_eq!(msg_type, MessageType::WatchReadinessRequest as u32);
+                    let trace_len =
+                        u16::from_be_bytes(req_frame[8..10].try_into().unwrap()) as usize;
+                    let req =
+                        WatchReadinessRequest::decode_from_slice(&req_frame[10 + trace_len..])
+                            .unwrap();
+                    assert!(req.start_runtime_if_needed);
+                    assert_eq!(req.timeout_ms, 600_000);
+
+                    for (kind, msg) in [
+                        (ReadinessKind::AgentReady, "agent ready"),
+                        (ReadinessKind::RuntimeStarting, "ensuring guest runtime"),
+                        (terminal_kind, detail),
+                    ] {
+                        guest
+                            .write_all(&AgentClient::build_message(
+                                MessageType::ReadinessEvent,
+                                "storage-recovery",
+                                &ReadinessEvent {
+                                    kind: kind.into(),
+                                    detail: msg.into(),
+                                    ..Default::default()
+                                }
+                                .encode_to_vec(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                });
+
+                let cancelled = CancellationToken::new();
+                let outcome =
+                    await_runtime_readiness(client, RECOVERY_RUNTIME_READINESS_BUDGET, &cancelled)
+                        .await;
+                server.await.unwrap();
+                if should_pass {
+                    outcome.unwrap();
+                } else {
+                    let err = outcome.unwrap_err().to_string();
+                    assert!(err.contains(detail), "missing detail in error: {err}");
+                }
+            }
+        }
     }
 }
