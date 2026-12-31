@@ -189,21 +189,64 @@ impl StorageManifest {
 
     /// Verifies both host image identities and their expected filesystem state.
     ///
+    /// When the host volume is remounted with a different `st_dev` across a
+    /// reboot or OS upgrade, both regular image files keep their recorded
+    /// inodes on the new shared host device and retain their expected
+    /// filesystem UUIDs (or new-volume provisioning headers). In that case, an
+    /// existing manifest in `directory` is atomically updated under the storage
+    /// lock to record the current host device.
+    ///
     /// # Errors
     /// Returns an error for missing, replaced, unreadable, or unrecognized images.
     pub fn verify_images(&self, directory: &Path) -> Result<()> {
-        for role in [VolumeRole::Data, VolumeRole::Metadata] {
-            let volume = self.volume(role);
-            let path = directory.join(&volume.filename);
-            if ImageIdentity::read(&path)? != volume.image {
-                return Err(Error::RecoveryRequired(format!(
-                    "{} was replaced; restore the paired images",
-                    path.display()
-                )));
-            }
-            self.verify_volume(role, &path)?;
+        if self.check_images_for_drift(directory)?.is_some() {
+            provision::heal_persisted_manifest(directory, self, false)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn check_images_for_drift(&self, directory: &Path) -> Result<Option<u64>> {
+        let data_path = directory.join(&self.data.filename);
+        let data_identity = ImageIdentity::read(&data_path)?;
+        if data_identity.inode != self.data.image.inode {
+            return Err(Error::RecoveryRequired(format!(
+                "{} was replaced; restore the paired images",
+                data_path.display()
+            )));
+        }
+        self.verify_volume(VolumeRole::Data, &data_path)?;
+
+        let metadata_path = directory.join(&self.metadata.filename);
+        let metadata_identity = ImageIdentity::read(&metadata_path)?;
+        if metadata_identity.inode != self.metadata.image.inode {
+            return Err(Error::RecoveryRequired(format!(
+                "{} was replaced; restore the paired images",
+                metadata_path.display()
+            )));
+        }
+        self.verify_volume(VolumeRole::Metadata, &metadata_path)?;
+
+        if data_identity.device == self.data.image.device
+            && metadata_identity.device == self.metadata.image.device
+        {
+            return Ok(None);
+        }
+
+        if self.data.image.device != self.metadata.image.device
+            || data_identity.device != metadata_identity.device
+        {
+            let replaced = if data_identity.device != self.data.image.device {
+                &data_path
+            } else {
+                &metadata_path
+            };
+            return Err(Error::RecoveryRequired(format!(
+                "{} was replaced; restore the paired images",
+                replaced.display()
+            )));
+        }
+
+        Ok(Some(data_identity.device))
     }
 
     /// Verifies both filesystems in `directory` and ignores host file
