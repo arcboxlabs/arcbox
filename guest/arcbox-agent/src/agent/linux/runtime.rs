@@ -53,6 +53,74 @@ const MIN_SANE_EPOCH: u64 = 1_577_836_800;
 /// Polling fallback for firewall managers that recreate `DOCKER-USER`.
 const DIRECT_ROUTING_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Default `containerd` socket readiness budget on normal boots.
+const DEFAULT_CONTAINERD_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default `dockerd` `/_ping` readiness budget on normal boots.
+const DEFAULT_DOCKERD_PING_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Margin kept below an explicit `WatchReadinessRequest` timeout so a failed
+/// start attempt delivers `ReadinessEvent(RuntimeFailed)` before the host
+/// drops the readiness stream at its receive deadline.
+const WATCH_COMPLETION_HEADROOM: Duration = Duration::from_secs(30);
+
+/// Poll interval while waiting for `dockerd` `/_ping`.
+const DOCKERD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Per-attempt poll budget derived from an optional `WatchReadinessRequest`
+/// deadline.
+///
+/// Normal startups (`<= 150s`, or unary `EnsureRuntime` with no watch timeout)
+/// retain the baseline `30s` (`containerd`) + `90s` (`dockerd`) limits. Longer
+/// readiness watches — notably post-recovery startup (`600s`), where the first
+/// 4 KiB write to a large fragmented APFS `clonefile()`d Btrfs image can block
+/// host I/O for ~188 s during CoW extent-tree stream unsharing — share the
+/// extended window (`timeout - 30s` headroom) across `containerd` and `dockerd`
+/// so neither stage aborts prematurely while the CoW unshare completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeStartBudget {
+    extended_total: Option<Duration>,
+}
+
+impl RuntimeStartBudget {
+    const fn baseline() -> Self {
+        Self {
+            extended_total: None,
+        }
+    }
+
+    fn from_watch_timeout(watch_timeout: Duration) -> Self {
+        let baseline =
+            DEFAULT_CONTAINERD_START_TIMEOUT.saturating_add(DEFAULT_DOCKERD_PING_TIMEOUT);
+        let usable = watch_timeout.saturating_sub(WATCH_COMPLETION_HEADROOM);
+        if usable > baseline {
+            Self {
+                extended_total: Some(usable),
+            }
+        } else {
+            Self::baseline()
+        }
+    }
+
+    fn containerd_timeout(self, elapsed_before_containerd: Duration) -> Duration {
+        let Some(total) = self.extended_total else {
+            return DEFAULT_CONTAINERD_START_TIMEOUT;
+        };
+        let remaining = total.saturating_sub(elapsed_before_containerd);
+        remaining
+            .saturating_sub(DEFAULT_DOCKERD_PING_TIMEOUT)
+            .max(DEFAULT_CONTAINERD_START_TIMEOUT)
+            .min(remaining)
+    }
+
+    fn dockerd_timeout(self, elapsed_before_dockerd: Duration) -> Duration {
+        let Some(total) = self.extended_total else {
+            return DEFAULT_DOCKERD_PING_TIMEOUT;
+        };
+        total.saturating_sub(elapsed_before_dockerd)
+    }
+}
+
 /// Idempotent, non-blocking EnsureRuntime handler.
 ///
 /// The first driver spawns [`do_ensure_runtime_start`] as a background
@@ -66,7 +134,7 @@ pub(super) async fn handle_ensure_runtime(req: RuntimeEnsureRequest) -> RpcRespo
     let response = ensure_runtime::ensure_runtime(
         guard,
         req.start_if_needed,
-        do_ensure_runtime_start,
+        || do_ensure_runtime_start(RuntimeStartBudget::baseline()),
         do_ensure_runtime_probe,
     )
     .await;
@@ -78,19 +146,21 @@ pub(super) async fn handle_ensure_runtime(req: RuntimeEnsureRequest) -> RpcRespo
 pub(super) async fn watch_runtime_readiness(
     timeout: Duration,
 ) -> arcbox_connect::v1::ReadinessEvent {
+    let budget = RuntimeStartBudget::from_watch_timeout(timeout);
     crate::agent::readiness::watch_runtime(
         ensure_runtime::runtime_guard(),
         timeout,
-        do_ensure_runtime_start,
+        move || do_ensure_runtime_start(budget),
         collect_runtime_status,
     )
     .await
 }
 
 /// Performs the actual runtime start sequence (called only by the driver).
-async fn do_ensure_runtime_start() -> RuntimeEnsureResponse {
+async fn do_ensure_runtime_start(budget: RuntimeStartBudget) -> RuntimeEnsureResponse {
+    let attempt_start = tokio::time::Instant::now();
     let mut notes = Vec::new();
-    let note = match try_start_bundled_runtime().await {
+    let note = match try_start_bundled_runtime(attempt_start, budget).await {
         Ok(note) => note,
         Err(message) => {
             tracing::warn!(%message, "bundled runtime start failed");
@@ -107,16 +177,13 @@ async fn do_ensure_runtime_start() -> RuntimeEnsureResponse {
         notes.push(note);
     }
 
-    // Poll until the docker API answers /_ping (up to ~90 seconds).
-    // On large data volumes with VirtIO block I/O, containerd may need
-    // up to 30s to scan its content store, and dockerd may need additional
-    // time to load containers from Btrfs before it starts serving.
+    // Poll until the docker API answers /_ping (~90s baseline, or the remaining
+    // extended readiness budget during post-recovery APFS clonefile unsharing).
+    let dockerd_deadline =
+        tokio::time::Instant::now() + budget.dockerd_timeout(attempt_start.elapsed());
     let mut status = collect_runtime_status().await;
-    for _ in 0..180 {
-        if status.docker_ready {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    while !status.docker_ready && tokio::time::Instant::now() < dockerd_deadline {
+        tokio::time::sleep(DOCKERD_POLL_INTERVAL).await;
         status = collect_runtime_status().await;
     }
 
@@ -295,6 +362,14 @@ pub(super) async fn ensure_containerd_ready(
     runtime_bin_dir: &Path,
     notes: &mut Vec<String>,
 ) -> bool {
+    ensure_containerd_ready_within(runtime_bin_dir, DEFAULT_CONTAINERD_START_TIMEOUT, notes).await
+}
+
+async fn ensure_containerd_ready_within(
+    runtime_bin_dir: &Path,
+    timeout: Duration,
+    notes: &mut Vec<String>,
+) -> bool {
     if probe_first_ready_socket(&CONTAINERD_SOCKET_CANDIDATES).await {
         return true;
     }
@@ -335,9 +410,10 @@ pub(super) async fn ensure_containerd_ready(
 
     // On large data volumes (Btrfs with many layers/snapshots), containerd
     // may need significant time to scan its content store on first boot.
-    // VirtIO block I/O is slower than VZ native disk, so allow up to 30s.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // VirtIO block I/O is slower than VZ native disk, so allow up to `timeout`
+    // (30s baseline, or scaled under extended post-recovery readiness budgets).
     let start = tokio::time::Instant::now();
+    let deadline = start + timeout;
     while tokio::time::Instant::now() < deadline {
         if probe_first_ready_socket(&CONTAINERD_SOCKET_CANDIDATES).await {
             let elapsed = start.elapsed();
@@ -350,7 +426,10 @@ pub(super) async fn ensure_containerd_ready(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    notes.push("containerd socket not ready after 30s".to_string());
+    notes.push(format!(
+        "containerd socket not ready after {}s",
+        timeout.as_secs()
+    ));
     false
 }
 
@@ -764,7 +843,10 @@ pub(super) fn daemon_log_file(name: &str) -> Stdio {
     }
 }
 
-async fn try_start_bundled_runtime() -> Result<String, String> {
+async fn try_start_bundled_runtime(
+    attempt_start: tokio::time::Instant,
+    budget: RuntimeStartBudget,
+) -> Result<String, String> {
     let _guard = runtime_start_lock().lock().await;
     let mut notes = Vec::new();
 
@@ -806,7 +888,8 @@ async fn try_start_bundled_runtime() -> Result<String, String> {
 
     ensure_shared_runtime_dirs(&mut notes);
 
-    if !ensure_containerd_ready(&runtime_bin_dir, &mut notes).await {
+    let containerd_timeout = budget.containerd_timeout(attempt_start.elapsed());
+    if !ensure_containerd_ready_within(&runtime_bin_dir, containerd_timeout, &mut notes).await {
         return Err(notes.join("; "));
     }
 
@@ -834,10 +917,12 @@ pub(super) async fn ensure_nfs_export() -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use arcbox_constants::container_network::ContainerNetwork;
     use arcbox_constants::status::{SERVICE_ERROR, SERVICE_NOT_READY, SERVICE_READY};
 
-    use super::{DockerProbe, direct_routing_rule};
+    use super::{DockerProbe, RuntimeStartBudget, direct_routing_rule};
 
     #[test]
     fn cmdline_container_network_drives_the_firewall_destination() {
@@ -907,5 +992,52 @@ mod tests {
 
         let initializing = probe(true, true, false).summary_detail(&[]);
         assert!(initializing.contains("initializing"));
+    }
+
+    #[test]
+    fn runtime_start_budget_preserves_baseline_and_scales_for_recovery_watches() {
+        // Normal 150s host readiness watch (and unary EnsureRuntime) keep the
+        // exact 30s containerd + 90s dockerd baseline.
+        for budget in [
+            RuntimeStartBudget::baseline(),
+            RuntimeStartBudget::from_watch_timeout(Duration::from_secs(150)),
+            RuntimeStartBudget::from_watch_timeout(Duration::from_secs(60)),
+        ] {
+            assert_eq!(
+                budget.containerd_timeout(Duration::from_secs(5)),
+                Duration::from_secs(30)
+            );
+            assert_eq!(
+                budget.dockerd_timeout(Duration::from_secs(35)),
+                Duration::from_secs(90)
+            );
+        }
+
+        // Recovery 600s watch leaves 30s completion headroom (570s total) so a
+        // ~188s APFS clonefile CoW extent-tree unshare stall during mount,
+        // containerd startup, or dockerd startup never aborts at 30s/90s.
+        let recovery = RuntimeStartBudget::from_watch_timeout(Duration::from_secs(600));
+        assert_eq!(
+            recovery.containerd_timeout(Duration::from_secs(1)),
+            Duration::from_secs(479)
+        );
+        // If containerd absorbed a 189s CoW unshare stall, dockerd still gets
+        // the remaining 380s and the attempt still finishes by 570s.
+        assert_eq!(
+            recovery.dockerd_timeout(Duration::from_secs(190)),
+            Duration::from_secs(380)
+        );
+        // If containerd started in 2s and dockerd hits the 188s CoW stall,
+        // dockerd gets 568s.
+        assert_eq!(
+            recovery.dockerd_timeout(Duration::from_secs(2)),
+            Duration::from_secs(568)
+        );
+        // Near the 570s ceiling, containerd is capped at the remaining budget
+        // rather than overrunning into the host's 600s receive deadline.
+        assert_eq!(
+            recovery.containerd_timeout(Duration::from_secs(555)),
+            Duration::from_secs(15)
+        );
     }
 }
