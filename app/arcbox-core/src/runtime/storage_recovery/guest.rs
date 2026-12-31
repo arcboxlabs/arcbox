@@ -158,16 +158,23 @@ fn verdict(response: &StorageCheckResponse) -> Verdict {
     }
 }
 
+/// Post-recovery System VM readiness budget.
+///
+/// Recovery preserves `docker.img` via APFS `clonefile()` before restarting the
+/// System VM. On large, heavily fragmented Btrfs volumes (200+ GiB), the first
+/// 4 KiB write after mount triggers APFS CoW extent-tree stream unsharing that
+/// alone can exceed the normal 150 s runtime startup timeout (~188 s measured).
+const RECOVERY_RUNTIME_READINESS_BUDGET: Duration = Duration::from_secs(600);
+
 pub(super) async fn wait_runtime(runtime: &Runtime) -> Result<()> {
     let manager = Arc::clone(&runtime.machine_manager);
     let agent = tokio::task::spawn_blocking(move || manager.connect_agent(DEFAULT_MACHINE_NAME))
         .await
         .map_err(|error| CoreError::Machine(format!("connect runtime readiness: {error}")))??;
-    let budget = Duration::from_secs(150);
     agent
         .watch_readiness_with_cancel(
             true,
-            budget,
+            RECOVERY_RUNTIME_READINESS_BUDGET,
             "storage-recovery",
             &runtime.storage_recovery.owner.cancelled,
         )
@@ -338,5 +345,11 @@ mod tests {
         ] {
             assert!(matches!(verdict(&response(checks)), Verdict::Failed(_)));
         }
+    }
+
+    #[test]
+    fn recovery_readiness_budget_covers_apfs_clone_unshare_and_fits_wire_u32() {
+        assert_eq!(RECOVERY_RUNTIME_READINESS_BUDGET, Duration::from_secs(600));
+        assert!(u32::try_from(RECOVERY_RUNTIME_READINESS_BUDGET.as_millis()).is_ok());
     }
 }
