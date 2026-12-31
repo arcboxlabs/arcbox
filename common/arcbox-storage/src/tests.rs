@@ -258,3 +258,76 @@ fn recognized_legacy_pair_does_not_assert_completed_metadata_migration() {
         manifest
     );
 }
+
+#[test]
+fn host_volume_device_drift_heals_atomically_when_inodes_and_uuids_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, metadata) = pair(dir.path());
+    write_filesystem(&data, VolumeRole::Data, Uuid::new_v4());
+    write_filesystem(&metadata, VolumeRole::Metadata, Uuid::new_v4());
+    let expected = prepare_pair(&data, &metadata, IMAGE_SIZE, IMAGE_SIZE).unwrap();
+    let path = manifest_path(&data);
+    let stale_device = expected.data.image.device.wrapping_add(17);
+    let mut drifted = expected.clone();
+    drifted.data.image.device = stale_device;
+    drifted.metadata.image.device = stale_device;
+
+    drifted.save(&path).unwrap();
+    assert_eq!(verify_pair(&data, &metadata).unwrap(), expected);
+    assert_eq!(StorageManifest::load(&path).unwrap(), expected);
+
+    drifted.save(&path).unwrap();
+    drifted.verify_images(dir.path()).unwrap();
+    assert_eq!(StorageManifest::load(&path).unwrap(), expected);
+
+    drifted.save(&path).unwrap();
+    assert_eq!(
+        prepare_pair(&data, &metadata, IMAGE_SIZE, IMAGE_SIZE).unwrap(),
+        expected
+    );
+    assert_eq!(StorageManifest::load(&path).unwrap(), expected);
+}
+
+#[test]
+fn device_drift_rejects_inode_change_symlink_split_device_or_uuid_mismatch_without_mutating_manifest()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, metadata) = pair(dir.path());
+    let (data_uuid, meta_uuid) = (Uuid::new_v4(), Uuid::new_v4());
+    write_filesystem(&data, VolumeRole::Data, data_uuid);
+    write_filesystem(&metadata, VolumeRole::Metadata, meta_uuid);
+    let baseline = prepare_pair(&data, &metadata, IMAGE_SIZE, IMAGE_SIZE).unwrap();
+    let path = manifest_path(&data);
+    let stale_device = baseline.data.image.device.wrapping_add(9);
+    let assert_rejected = |saved: &[u8]| {
+        assert!(verify_pair(&data, &metadata).is_err());
+        assert!(prepare_pair(&data, &metadata, IMAGE_SIZE, IMAGE_SIZE).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    };
+
+    let mut split = baseline.clone();
+    split.data.image.device = stale_device;
+    split.save(&path).unwrap();
+    assert_rejected(&fs::read(&path).unwrap());
+
+    let mut drifted = baseline;
+    drifted.data.image.device = stale_device;
+    drifted.metadata.image.device = stale_device;
+    drifted.save(&path).unwrap();
+    let saved = fs::read(&path).unwrap();
+    write_filesystem(&metadata, VolumeRole::Metadata, Uuid::new_v4());
+    assert_rejected(&saved);
+    write_filesystem(&metadata, VolumeRole::Metadata, meta_uuid);
+
+    let relocated = dir.path().join("relocated-meta.img");
+    fs::rename(&metadata, &relocated).unwrap();
+    std::os::unix::fs::symlink(&relocated, &metadata).unwrap();
+    assert_rejected(&saved);
+    fs::remove_file(&metadata).unwrap();
+    fs::rename(&relocated, &metadata).unwrap();
+
+    let copy = metadata.with_extension("copy");
+    fs::copy(&metadata, &copy).unwrap();
+    fs::rename(&copy, &metadata).unwrap();
+    assert_rejected(&saved);
+}
