@@ -57,10 +57,19 @@ pub fn verify_pair_filesystems(data: &Path, metadata: &Path) -> Result<StorageMa
 /// Returns an error if the paths or filesystems do not match, or the rebound
 /// manifest cannot be saved.
 pub fn rebind_pair(data: &Path, metadata: &Path) -> Result<StorageManifest> {
+    let path = manifest_path(data);
+    if !path.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} does not exist", path.display()),
+        )
+        .into());
+    }
+    let _lock = lock_manifest(data)?;
     let (manifest, directory) = load_pair(data, metadata)?;
     let rebound = manifest.rebind_images(directory)?;
     if rebound != manifest {
-        rebound.save(&manifest_path(data))?;
+        rebound.save(&path)?;
     }
     Ok(rebound)
 }
@@ -230,6 +239,8 @@ pub fn heal_persisted_manifest(
     }
     if current.data.filesystem_uuid != expected.data.filesystem_uuid
         || current.metadata.filesystem_uuid != expected.metadata.filesystem_uuid
+        || current.data.image.inode != expected.data.image.inode
+        || current.metadata.image.inode != expected.metadata.image.inode
     {
         return Err(Error::RecoveryRequired(
             "persisted storage manifest belongs to a different volume pair".into(),
@@ -352,11 +363,15 @@ fn publish_images(
     // Validate any remaining staged files before persisting a device-drift heal
     // so a tampered staging path never mutates the manifest on disk.
     let mut staged_to_remove = Vec::with_capacity(2);
-    for record in [&manifest.data, &manifest.metadata] {
+    for (record, source) in [&manifest.data, &manifest.metadata]
+        .into_iter()
+        .zip(&sources)
+    {
         let staged = staging_path(directory, record.filesystem_uuid);
         match ImageIdentity::read(&staged) {
             Ok(identity)
-                if identity.inode == record.image.inode && identity.device == data_device =>
+                if identity.inode == record.image.inode
+                    && identity.device == source.identity.device =>
             {
                 staged_to_remove.push(staged);
             }

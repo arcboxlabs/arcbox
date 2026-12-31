@@ -91,11 +91,14 @@ pub fn handle_hvc_blk_io(
         raw_fd,
         blk_size,
         capacity_sectors,
-        ..
+        read_only,
     }) = devices.get(device_idx as usize)
     else {
         return (-libc::ENODEV as i64) as u64;
     };
+    if is_write && read_only {
+        return (-libc::EROFS as i64) as u64;
+    }
 
     let Some(ram_base) = device_manager.guest_ram_base_ptr() else {
         return (-libc::EFAULT as i64) as u64;

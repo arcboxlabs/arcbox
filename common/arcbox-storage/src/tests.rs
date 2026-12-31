@@ -330,4 +330,14 @@ fn device_drift_rejects_inode_change_symlink_split_device_or_uuid_mismatch_witho
     fs::copy(&metadata, &copy).unwrap();
     fs::rename(&copy, &metadata).unwrap();
     assert_rejected(&saved);
+
+    // If the persisted manifest was rebound to different inodes on disk, an
+    // older in-memory manifest with drifted st_dev must not heal or pass.
+    let mut mismatched_persisted = drifted.clone();
+    mismatched_persisted.metadata.image.inode =
+        mismatched_persisted.metadata.image.inode.wrapping_add(1);
+    mismatched_persisted.save(&path).unwrap();
+    let saved_mismatched = fs::read(&path).unwrap();
+    assert!(drifted.verify_images(dir.path()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), saved_mismatched);
 }
