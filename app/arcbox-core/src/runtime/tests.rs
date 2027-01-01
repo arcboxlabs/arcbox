@@ -1154,3 +1154,214 @@ async fn machine_resources_are_checked_against_the_host() {
     );
     assert!(runtime.set_machine_resources("nope", 1, 0).is_err());
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_ensure_ready_racing_backend_switch_and_resize_sees_only_new_config() {
+    use arcbox_engine::vm_lifecycle::VmLifecycleConfig;
+    use arcbox_vmm::VmBackend;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    if !arcbox_engine::host_virtualization().available {
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(temp_dir.path());
+    config.vm.backend = VmBackend::Vz;
+    config.vm.cpus = 1;
+    config.vm.memory_mb = 512;
+
+    let mut lc_config = VmLifecycleConfig {
+        skip_vm_check: true,
+        backend: VmBackend::Vz,
+        ..Default::default()
+    };
+    lc_config.default_vm.cpus = 1;
+    lc_config.default_vm.memory_mb = 512;
+
+    let runtime = Arc::new(Runtime::with_vm_lifecycle_config(config, lc_config).unwrap());
+    runtime
+        .machine_manager()
+        .create(arcbox_engine::machine::MachineConfig {
+            name: super::DEFAULT_MACHINE_NAME.to_owned(),
+            cpus: 1,
+            memory_mb: 512,
+            backend: VmBackend::Vz,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. Race concurrent `ensure_system_vm_ready` tasks against `switch_system_vm_backend(Hv)`.
+    let barrier = Arc::new(Barrier::new(9));
+    let mut waiters = Vec::new();
+    for _ in 0..8 {
+        let rt = Arc::clone(&runtime);
+        let b = Arc::clone(&barrier);
+        waiters.push(tokio::spawn(async move {
+            b.wait().await;
+            rt.ensure_system_vm_ready().await.unwrap();
+            rt.system_vm_backend()
+        }));
+    }
+    let switch_rt = Arc::clone(&runtime);
+    let switch_b = Arc::clone(&barrier);
+    let switcher = tokio::spawn(async move {
+        switch_b.wait().await;
+        switch_rt
+            .switch_system_vm_backend(VmBackend::Hv)
+            .await
+            .unwrap();
+    });
+    switcher.await.unwrap();
+    for waiter in waiters {
+        let _ = waiter.await.unwrap();
+    }
+    assert_eq!(runtime.system_vm_backend(), VmBackend::Hv);
+    assert_eq!(
+        runtime
+            .machine_manager()
+            .get(super::DEFAULT_MACHINE_NAME)
+            .unwrap()
+            .backend,
+        VmBackend::Hv
+    );
+
+    // 2. Race concurrent `ensure_system_vm_ready` tasks against `resize_system_vm_in`.
+    let host = runtime.system_vm_resources().host;
+    let target_cpus = 2.min(host.cpus);
+    let target_mem = 1024.min(host.memory_mb);
+    let cfg_path = temp_dir.path().join("config.toml");
+
+    let barrier = Arc::new(Barrier::new(9));
+    let mut waiters = Vec::new();
+    for _ in 0..8 {
+        let rt = Arc::clone(&runtime);
+        let b = Arc::clone(&barrier);
+        waiters.push(tokio::spawn(async move {
+            b.wait().await;
+            rt.ensure_system_vm_ready().await.unwrap();
+            rt.system_vm_resources()
+        }));
+    }
+    let resize_rt = Arc::clone(&runtime);
+    let resize_b = Arc::clone(&barrier);
+    let resize_cfg = cfg_path.clone();
+    let resizer = tokio::spawn(async move {
+        resize_b.wait().await;
+        resize_rt
+            .resize_system_vm_in(&resize_cfg, target_cpus, target_mem)
+            .await
+            .unwrap()
+    });
+    let updated = resizer.await.unwrap();
+    assert_eq!((updated.cpus, updated.memory_mb), (target_cpus, target_mem));
+    for waiter in waiters {
+        let _ = waiter.await.unwrap();
+    }
+    assert_eq!(
+        (
+            runtime.system_vm_resources().cpus,
+            runtime.system_vm_resources().memory_mb
+        ),
+        (target_cpus, target_mem)
+    );
+    let persisted = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(persisted.contains(&format!("cpus = {target_cpus}")));
+    assert!(persisted.contains(&format!("memory_mb = {target_mem}")));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_actor_reconfigure_updates_backend_and_size_before_starting_state_is_entered() {
+    use arcbox_engine::vm_lifecycle::{VmLifecycleConfig, VmLifecycleState};
+    use arcbox_vmm::VmBackend;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    if !arcbox_engine::host_virtualization().available {
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(temp_dir.path());
+    config.vm.backend = VmBackend::Vz;
+    config.vm.cpus = 1;
+    config.vm.memory_mb = 512;
+
+    let mut lc_config = VmLifecycleConfig {
+        skip_vm_check: false,
+        backend: VmBackend::Vz,
+        startup_timeout: Duration::from_millis(25),
+        max_retries: 0,
+        ..Default::default()
+    };
+    lc_config.default_vm.cpus = 1;
+    lc_config.default_vm.memory_mb = 512;
+
+    let runtime = Arc::new(Runtime::with_vm_lifecycle_config(config, lc_config).unwrap());
+    let mut state_rx = runtime.subscribe_system_vm_state();
+
+    // Observe the exact configuration at the moment the real actor enters `Starting` / `Creating`
+    // while `ensure_ready()` races `switch_system_vm_backend(Hv)`.
+    let obs_rt = Arc::clone(&runtime);
+    let observer = tokio::spawn(async move {
+        while state_rx.changed().await.is_ok() {
+            let st = *state_rx.borrow();
+            if matches!(st, VmLifecycleState::Creating | VmLifecycleState::Starting) {
+                return Some(obs_rt.system_vm_backend());
+            }
+        }
+        None
+    });
+
+    let switch_rt = Arc::clone(&runtime);
+    let ensure_rt = Arc::clone(&runtime);
+    let (_switch_res, _ensure_res) = tokio::join!(
+        switch_rt.switch_system_vm_backend(VmBackend::Hv),
+        async move {
+            tokio::task::yield_now().await;
+            ensure_rt.vm_lifecycle().ensure_ready().await
+        }
+    );
+    assert_eq!(observer.await.unwrap(), Some(VmBackend::Hv));
+    assert_eq!(runtime.system_vm_backend(), VmBackend::Hv);
+
+    // Likewise for `resize_system_vm_in` racing a concurrent `ensure_ready()`.
+    let host = runtime.system_vm_resources().host;
+    let target_cpus = 2.min(host.cpus);
+    let target_mem = 1024.min(host.memory_mb);
+    let cfg_path = temp_dir.path().join("config.toml");
+    let mut state_rx = runtime.subscribe_system_vm_state();
+    let obs_rt = Arc::clone(&runtime);
+    let observer = tokio::spawn(async move {
+        while state_rx.changed().await.is_ok() {
+            let st = *state_rx.borrow();
+            if matches!(st, VmLifecycleState::Creating | VmLifecycleState::Starting) {
+                let res = obs_rt.system_vm_resources();
+                return Some((res.cpus, res.memory_mb));
+            }
+        }
+        None
+    });
+
+    let resize_rt = Arc::clone(&runtime);
+    let ensure_rt = Arc::clone(&runtime);
+    let (_resize_res, _ensure_res) = tokio::join!(
+        resize_rt.resize_system_vm_in(&cfg_path, target_cpus, target_mem),
+        async move {
+            tokio::task::yield_now().await;
+            ensure_rt.vm_lifecycle().ensure_ready().await
+        }
+    );
+    assert_eq!(observer.await.unwrap(), Some((target_cpus, target_mem)));
+    assert_eq!(
+        (
+            runtime.system_vm_resources().cpus,
+            runtime.system_vm_resources().memory_mb
+        ),
+        (target_cpus, target_mem)
+    );
+}

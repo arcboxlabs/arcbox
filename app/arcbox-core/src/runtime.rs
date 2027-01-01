@@ -756,19 +756,21 @@ impl Runtime {
             "switching System VM backend; restarting the System VM"
         );
 
-        // Stop first — if the VM genuinely cannot be stopped, abort rather than
-        // record a new backend the still-running VM is not actually on.
-        // `shutdown` is a no-op when not running and force-stops as a fallback,
-        // so it only errors when the VM truly could not be torn down.
-        lifecycle.shutdown().await?;
-        // Record the new backend. The persisted machine (if it exists yet) is
-        // updated so the choice survives a restart; the lifecycle's own backend
-        // governs the recreate that `ensure_ready` triggers via drift detection.
-        if self.machine_manager.exists(&machine_name) {
-            self.machine_manager.set_backend(&machine_name, backend)?;
-        }
-        lifecycle.set_backend(backend);
-        lifecycle.ensure_ready().await?;
+        // Stop, record the new backend on both the persisted machine and the
+        // lifecycle manager, and reboot inside one serialized lifecycle actor
+        // turn so a concurrent `ensure_ready` caller cannot boot the old
+        // backend between shutdown and reconfiguration.
+        let machine_manager = Arc::clone(&self.machine_manager);
+        let lifecycle_for_reconfigure = Arc::clone(lifecycle);
+        lifecycle
+            .reconfigure_and_restart(move || {
+                if machine_manager.exists(&machine_name) {
+                    machine_manager.set_backend(&machine_name, backend)?;
+                }
+                lifecycle_for_reconfigure.set_backend(backend);
+                Ok(())
+            })
+            .await?;
 
         tracing::info!(backend = backend.as_str(), "System VM backend switched");
         Ok(())
@@ -801,6 +803,16 @@ impl Runtime {
     /// ([`Self::effective_system_vm_backend`]) and `InvalidState` when the
     /// restart needs a QEMU that is not configured.
     pub async fn resize_system_vm(&self, cpus: u32, memory_mb: u64) -> Result<SystemVmResources> {
+        self.resize_system_vm_in(&crate::config::writable_user_config_path(), cpus, memory_mb)
+            .await
+    }
+
+    pub(super) async fn resize_system_vm_in(
+        &self,
+        path: &std::path::Path,
+        cpus: u32,
+        memory_mb: u64,
+    ) -> Result<SystemVmResources> {
         let _operation = self
             .storage_recovery
             .operation
@@ -823,8 +835,7 @@ impl Runtime {
 
         // Persist first: a limit the daemon applied but forgot on restart
         // would be worse than one it refused to apply.
-        let path = crate::config::writable_user_config_path();
-        crate::config::persist::set_vm_resources(&path, cpus, memory_mb)?;
+        crate::config::persist::set_vm_resources(path, cpus, memory_mb)?;
 
         let lifecycle = &self.vm_lifecycle;
         tracing::info!(
@@ -835,12 +846,16 @@ impl Runtime {
             config = %path.display(),
             "resizing the System VM; restarting it"
         );
-        // Stop, then change the desired size, then boot: the boot's drift
-        // check sees a persisted machine that no longer matches and
-        // recreates it with the new size.
-        lifecycle.shutdown().await?;
-        lifecycle.set_resources(cpus, memory_mb);
-        lifecycle.ensure_ready().await?;
+        // Stop, change the desired size, and reboot inside one serialized
+        // lifecycle actor turn so concurrent `ensure_ready` callers cannot
+        // preemptively boot the old size.
+        let lifecycle_for_reconfigure = Arc::clone(lifecycle);
+        lifecycle
+            .reconfigure_and_restart(move || {
+                lifecycle_for_reconfigure.set_resources(cpus, memory_mb);
+                Ok(())
+            })
+            .await?;
         tracing::info!(cpus, memory_mb, "System VM resized");
         Ok(self.system_vm_resources())
     }
