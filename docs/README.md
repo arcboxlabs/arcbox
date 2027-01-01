@@ -70,6 +70,7 @@ from memory. Every new file is added to the index below.
 
 ### Decisions
 
+- [0012 — HV block I/O runs off vCPU execution threads](adr/0012-hv-block-io-runs-off-vcpu-threads.md) (proposed, 2027-01-01)
 - [0011 — Sandboxes run on the host, one VM each, with checkpoints in v1](adr/0011-sandboxes-run-on-the-host.md) (2026-11-01; supersedes the sandbox rows of `architecture/vm-stack-redesign.md`)
 - [0010 — vhost-user back-ends use ArcBox's own protocol layer, kqueue loop and `SplitQueue`](adr/0010-vhost-user-protocol-layer-is-arcbox-own.md) (2026-11-02)
 - [0009 — Host work must drain before machine teardown](adr/0009-host-work-drains-before-machine-teardown.md) (2026-10-09; supersedes ADR 0003 decision 5)
@@ -128,6 +129,7 @@ from memory. Every new file is added to the index below.
 
 ### Logs
 
+- [2027-01-01 — Host `st_dev` remount drift heals under lock, and HV retires synchronous HVC block I/O after APFS CoW unshare stalls](logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md)
 - [2026-11-03 — The QEMU System VM gets a vmnet bridge NIC, and the host reaches containers by IP](logs/2026-11-03-qemu-bridge-nic.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
 - [2026-11-03 — A Mac without hardware virtualization runs dockerd in the System VM on QEMU TCG](logs/2026-11-03-qemu-tcg-system-vm-to-dockerd.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
 - [2026-11-03 — Every daemon stop waited 5 s for the Kubernetes API proxy](logs/2026-11-03-kubernetes-proxy-drain.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)

@@ -126,3 +126,101 @@ fn concurrent_initializers_return_the_same_authoritative_pair() {
     let final_pair = verify_pair(&data, &metadata).unwrap();
     assert!(manifests.iter().all(|manifest| *manifest == final_pair));
 }
+
+#[test]
+fn prepare_pair_heals_device_drift_across_all_staged_publication_boundaries() {
+    for published in 0..=2 {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data.img");
+        let metadata = directory.path().join("meta.img");
+        let mut staged = Vec::new();
+        let expected = StorageManifest {
+            version: 1,
+            data: create_image(&data, SIZE, &mut staged).unwrap(),
+            metadata: create_image(&metadata, SIZE, &mut staged).unwrap(),
+            layout: StorageLayout::Fresh,
+        };
+        let stale_device = expected.data.image.device.wrapping_add(42);
+        let mut drifted = expected.clone();
+        drifted.data.image.device = stale_device;
+        drifted.metadata.image.device = stale_device;
+        drifted.save(&manifest_path(&data)).unwrap();
+
+        for (source, target) in staged.iter().zip([&data, &metadata]).take(published) {
+            fs::hard_link(source, target).unwrap();
+        }
+        File::open(directory.path()).unwrap().sync_all().unwrap();
+
+        let healed = prepare_pair(&data, &metadata, SIZE, SIZE).unwrap();
+        assert_eq!(healed, expected);
+        assert_eq!(
+            StorageManifest::load(&manifest_path(&data)).unwrap(),
+            expected
+        );
+        expected.verify_images(directory.path()).unwrap();
+        assert!(staged.iter().all(|path| !path.exists()));
+    }
+}
+
+#[test]
+fn tampered_lingering_staged_file_blocks_device_drift_heal_without_mutating_manifest() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data.img");
+    let metadata = directory.path().join("meta.img");
+    let expected = prepare_pair(&data, &metadata, SIZE, SIZE).unwrap();
+    let path = manifest_path(&data);
+
+    let mut drifted = expected.clone();
+    let stale_device = expected.data.image.device.wrapping_add(11);
+    drifted.data.image.device = stale_device;
+    drifted.metadata.image.device = stale_device;
+    drifted.save(&path).unwrap();
+    let saved = fs::read(&path).unwrap();
+
+    // Place a rogue .pending file (different inode) while both destination files exist.
+    let rogue_staged = staging_path(directory.path(), expected.metadata.filesystem_uuid);
+    fs::copy(&metadata, &rogue_staged).unwrap();
+    assert!(prepare_pair(&data, &metadata, SIZE, SIZE).is_err());
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn concurrent_verifiers_and_preparers_heal_device_drift_consistently() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data.img");
+    let metadata = directory.path().join("meta.img");
+    let expected = prepare_pair(&data, &metadata, SIZE, SIZE).unwrap();
+    let mut drifted = expected.clone();
+    let stale_device = expected.data.image.device.wrapping_add(99);
+    drifted.data.image.device = stale_device;
+    drifted.metadata.image.device = stale_device;
+    drifted.save(&manifest_path(&data)).unwrap();
+
+    let start = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|idx| {
+                let data = &data;
+                let metadata = &metadata;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    if idx % 2 == 0 {
+                        verify_pair(data, metadata).unwrap()
+                    } else {
+                        prepare_pair(data, metadata, SIZE, SIZE).unwrap()
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(results.iter().all(|manifest| *manifest == expected));
+    assert_eq!(
+        StorageManifest::load(&manifest_path(&data)).unwrap(),
+        expected
+    );
+}

@@ -14,11 +14,20 @@ mod tests;
 
 /// Verifies the manifest and the exact image pair without provisioning files.
 ///
+/// If the host volume's `st_dev` changed across a remount while both regular
+/// images kept their recorded inodes on the same host device and match their
+/// recorded filesystem identities, this atomically updates the manifest's
+/// `device` fields under the storage lock and returns the healed manifest.
+///
 /// # Errors
 /// Returns an error if the paths, file identities, or filesystems do not match.
 pub fn verify_pair(data: &Path, metadata: &Path) -> Result<StorageManifest> {
     let (manifest, directory) = load_pair(data, metadata)?;
-    manifest.verify_images(directory)?;
+    if manifest.check_images_for_drift(directory)?.is_some()
+        && let Some(healed) = heal_persisted_manifest(directory, &manifest, true)?
+    {
+        return Ok(healed);
+    }
     Ok(manifest)
 }
 
@@ -48,10 +57,19 @@ pub fn verify_pair_filesystems(data: &Path, metadata: &Path) -> Result<StorageMa
 /// Returns an error if the paths or filesystems do not match, or the rebound
 /// manifest cannot be saved.
 pub fn rebind_pair(data: &Path, metadata: &Path) -> Result<StorageManifest> {
+    let path = manifest_path(data);
+    if !path.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} does not exist", path.display()),
+        )
+        .into());
+    }
+    let _lock = lock_manifest(data)?;
     let (manifest, directory) = load_pair(data, metadata)?;
     let rebound = manifest.rebind_images(directory)?;
     if rebound != manifest {
-        rebound.save(&manifest_path(data))?;
+        rebound.save(&path)?;
     }
     Ok(rebound)
 }
@@ -96,16 +114,10 @@ pub fn prepare_pair(
         ));
     }
     fs::create_dir_all(directory)?;
-    // Keep a stable lock inode so concurrent initializers cannot replace each other's manifest.
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(data.with_extension("storage.lock"))?;
-    lock.lock()?;
+    let _lock = lock_manifest(data)?;
     match fs::read(&path) {
         Ok(bytes) => {
-            let manifest: StorageManifest = serde_json::from_slice(&bytes)?;
+            let mut manifest: StorageManifest = serde_json::from_slice(&bytes)?;
             manifest.validate()?;
             if manifest.data.filename != filename(data)?
                 || manifest.metadata.filename != filename(metadata)?
@@ -114,7 +126,7 @@ pub fn prepare_pair(
                     "image paths do not match the storage manifest".into(),
                 ));
             }
-            publish_images(&manifest, directory)?;
+            publish_images(&mut manifest, &path, directory)?;
             grow_image(data, data_size)?;
             grow_image(metadata, metadata_size)?;
             return Ok(manifest);
@@ -158,7 +170,7 @@ pub fn prepare_pair(
         manifest.save(&path)?;
         Ok(manifest)
     })();
-    let manifest = match prepared {
+    let mut manifest = match prepared {
         Ok(manifest) => manifest,
         // The manifest may survive a crash. Its staged images must survive too.
         Err(
@@ -178,10 +190,68 @@ pub fn prepare_pair(
             return Err(error);
         }
     };
-    publish_images(&manifest, directory)?;
+    publish_images(&mut manifest, &path, directory)?;
     grow_image(data, data_size)?;
     grow_image(metadata, metadata_size)?;
     Ok(manifest)
+}
+
+fn lock_manifest(data: &Path) -> Result<File> {
+    // Keep a stable lock inode so concurrent initializers and verifiers cannot
+    // race manifest updates.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.with_extension("storage.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn heal_persisted_manifest(
+    directory: &Path,
+    expected: &StorageManifest,
+    require_manifest: bool,
+) -> Result<Option<StorageManifest>> {
+    let data_path = directory.join(&expected.data.filename);
+    let path = manifest_path(&data_path);
+    if !require_manifest && !path.try_exists()? {
+        return Ok(None);
+    }
+    let _lock = lock_manifest(&data_path)?;
+    let mut current = match fs::read(&path) {
+        Ok(bytes) => {
+            let manifest: StorageManifest = serde_json::from_slice(&bytes)?;
+            manifest.validate()?;
+            manifest
+        }
+        Err(error) if !require_manifest && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if current.data.filename != expected.data.filename
+        || current.metadata.filename != expected.metadata.filename
+    {
+        return Err(Error::RecoveryRequired(
+            "image paths do not match the storage manifest".into(),
+        ));
+    }
+    if current.data.filesystem_uuid != expected.data.filesystem_uuid
+        || current.metadata.filesystem_uuid != expected.metadata.filesystem_uuid
+        || current.data.image.inode != expected.data.image.inode
+        || current.metadata.image.inode != expected.metadata.image.inode
+    {
+        return Err(Error::RecoveryRequired(
+            "persisted storage manifest belongs to a different volume pair".into(),
+        ));
+    }
+    if let Some(actual_device) = current.check_images_for_drift(directory)? {
+        current.data.image.device = actual_device;
+        current.metadata.image.device = actual_device;
+        current.save(&path)?;
+    }
+    Ok(Some(current))
 }
 
 fn grow_image(path: &Path, size: u64) -> Result<()> {
@@ -206,42 +276,105 @@ fn staging_path(directory: &Path, uuid: Uuid) -> PathBuf {
     directory.join(format!(".arcbox-volume-{uuid}.pending"))
 }
 
-fn publish_images(manifest: &StorageManifest, directory: &Path) -> Result<()> {
+struct PublishSource {
+    role: VolumeRole,
+    destination: PathBuf,
+    staged_to_link: Option<PathBuf>,
+    identity: ImageIdentity,
+}
+
+fn publish_images(
+    manifest: &mut StorageManifest,
+    manifest_file: &Path,
+    directory: &Path,
+) -> Result<()> {
+    let mut sources = Vec::with_capacity(2);
     for role in [VolumeRole::Data, VolumeRole::Metadata] {
         let record = manifest.volume(role);
         let destination = directory.join(&record.filename);
         match ImageIdentity::read(&destination) {
-            Ok(identity) if identity == record.image => {
+            Ok(identity) => {
+                if identity.inode != record.image.inode {
+                    return Err(Error::RecoveryRequired(format!(
+                        "{} was replaced; restore the paired images",
+                        destination.display()
+                    )));
+                }
                 manifest.verify_volume(role, &destination)?;
+                sources.push(PublishSource {
+                    role,
+                    destination,
+                    staged_to_link: None,
+                    identity,
+                });
             }
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let staged = staging_path(directory, record.filesystem_uuid);
-                if record.state != VolumeState::New || ImageIdentity::read(&staged)? != record.image
-                {
+                if record.state != VolumeState::New {
+                    return Err(Error::RecoveryRequired(format!(
+                        "{} has no authorized staged image",
+                        destination.display()
+                    )));
+                }
+                let identity = ImageIdentity::read(&staged)?;
+                if identity.inode != record.image.inode {
                     return Err(Error::RecoveryRequired(format!(
                         "{} has no authorized staged image",
                         destination.display()
                     )));
                 }
                 manifest.verify_volume(role, &staged)?;
-                // Linking cannot overwrite a foreign destination and retains the recorded inode.
-                fs::hard_link(&staged, &destination)?;
-            }
-            Ok(_) => {
-                return Err(Error::RecoveryRequired(format!(
-                    "{} was replaced; restore the paired images",
-                    destination.display()
-                )));
+                sources.push(PublishSource {
+                    role,
+                    destination,
+                    staged_to_link: Some(staged),
+                    identity,
+                });
             }
             Err(error) => return Err(error),
         }
     }
-    let directory_file = File::open(directory)?;
-    directory_file.sync_all()?;
-    for record in [&manifest.data, &manifest.metadata] {
+
+    let data_device = sources[0].identity.device;
+    let metadata_device = sources[1].identity.device;
+    let exact_device = data_device == manifest.data.image.device
+        && metadata_device == manifest.metadata.image.device;
+    let drifted_device = !exact_device
+        && manifest.data.image.device == manifest.metadata.image.device
+        && data_device == metadata_device;
+    if !exact_device && !drifted_device {
+        for source in &sources {
+            if source.identity.device != manifest.volume(source.role).image.device {
+                return if source.staged_to_link.is_some() {
+                    Err(Error::RecoveryRequired(format!(
+                        "{} has no authorized staged image",
+                        source.destination.display()
+                    )))
+                } else {
+                    Err(Error::RecoveryRequired(format!(
+                        "{} was replaced; restore the paired images",
+                        source.destination.display()
+                    )))
+                };
+            }
+        }
+    }
+
+    // Validate any remaining staged files before persisting a device-drift heal
+    // so a tampered staging path never mutates the manifest on disk.
+    let mut staged_to_remove = Vec::with_capacity(2);
+    for (record, source) in [&manifest.data, &manifest.metadata]
+        .into_iter()
+        .zip(&sources)
+    {
         let staged = staging_path(directory, record.filesystem_uuid);
         match ImageIdentity::read(&staged) {
-            Ok(identity) if identity == record.image => fs::remove_file(staged)?,
+            Ok(identity)
+                if identity.inode == record.image.inode
+                    && identity.device == source.identity.device =>
+            {
+                staged_to_remove.push(staged);
+            }
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => {
                 return Err(Error::RecoveryRequired(format!(
@@ -251,6 +384,24 @@ fn publish_images(manifest: &StorageManifest, directory: &Path) -> Result<()> {
             }
             Err(error) => return Err(error),
         }
+    }
+
+    if drifted_device {
+        manifest.data.image.device = data_device;
+        manifest.metadata.image.device = metadata_device;
+        manifest.save(manifest_file)?;
+    }
+
+    for source in &sources {
+        if let Some(staged) = &source.staged_to_link {
+            // Linking cannot overwrite a foreign destination and retains the recorded inode.
+            fs::hard_link(staged, &source.destination)?;
+        }
+    }
+    let directory_file = File::open(directory)?;
+    directory_file.sync_all()?;
+    for staged in staged_to_remove {
+        fs::remove_file(staged)?;
     }
     directory_file.sync_all()?;
     Ok(())
