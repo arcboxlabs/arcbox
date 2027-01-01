@@ -117,6 +117,8 @@ impl SandboxNetworkPolicyHook for HostSandboxEgressHook {
 }
 
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod mock_driver;
 
 #[cfg(test)]
