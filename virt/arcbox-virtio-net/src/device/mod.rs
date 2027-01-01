@@ -48,6 +48,11 @@ pub struct VirtioNet {
     pub(super) port: OnceLock<NetPort>,
     /// Reusable zero-allocation TX batch scratch (`BatchDgram` + staging arena).
     tx_batch: Mutex<tx_segment::TxBatchScratch>,
+    /// Optional L2 payload MTU (e.g. 1500 for vmnet bridge NICs) at which
+    /// guest TSO super-frames are segmented in software before `send_batch`.
+    /// Left `None` on `primary_net`, whose userspace `splicetcp` datapath
+    /// consumes unsegmented 64 KiB TSO frames directly.
+    pub(super) tx_gso_segment_mtu: Option<u16>,
 }
 
 impl VirtioNet {
@@ -138,6 +143,7 @@ impl VirtioNet {
             ctx: None,
             port: OnceLock::new(),
             tx_batch: Mutex::new(tx_segment::TxBatchScratch::new()),
+            tx_gso_segment_mtu: None,
         }
     }
 
@@ -188,6 +194,18 @@ impl VirtioNet {
     pub fn tso_negotiated(&self) -> bool {
         self.acked_features & Self::FEATURE_GUEST_TSO4 != 0
             || self.acked_features & Self::FEATURE_GUEST_TSO6 != 0
+    }
+
+    /// Configures software TCPv4/TCPv6 GSO segmentation to `mtu`-byte IP packets
+    /// on TX for L2 backends (such as `vmnet`) that reject oversized frames.
+    pub fn set_tx_gso_segment_mtu(&mut self, mtu: Option<u16>) {
+        self.tx_gso_segment_mtu = mtu;
+    }
+
+    /// Returns the configured TX GSO segmentation MTU, if enabled.
+    #[must_use]
+    pub const fn tx_gso_segment_mtu(&self) -> Option<u16> {
+        self.tx_gso_segment_mtu
     }
 
     /// Creates a new network device with loopback backend.

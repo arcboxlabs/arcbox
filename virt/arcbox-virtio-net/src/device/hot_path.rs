@@ -118,10 +118,51 @@ impl VirtioNet {
                 }
 
                 let hdr = VirtioNetHeader::from_bytes(&hdr_bytes).unwrap_or_default();
+                let frame_len = total_bytes - VirtioNetHeader::SIZE;
                 let needs_csum = (hdr.flags & VirtioNetHeader::FLAG_NEEDS_CSUM) != 0;
+                let gso_kind = hdr.gso_type & !VirtioNetHeader::GSO_ECN;
+                let needs_gso_split = self.tx_gso_segment_mtu.is_some_and(|mtu| {
+                    (gso_kind == VirtioNetHeader::GSO_TCPV4
+                        || gso_kind == VirtioNetHeader::GSO_TCPV6)
+                        && hdr.gso_size > 0
+                        && frame_len > 14 + usize::from(mtu)
+                });
 
-                if !needs_csum && let Some((gpa, len)) = single_frame {
+                if !needs_csum
+                    && !needs_gso_split
+                    && let Some((gpa, len)) = single_frame
+                {
                     scratch.frames.push(FrameRef::Guest { gpa, len });
+                    scratch.completions.push((head_idx, total_bytes as u32));
+                    continue;
+                }
+
+                if needs_gso_split {
+                    scratch.super_frame.clear();
+                    for desc in queue.chain_iter(head_idx) {
+                        if !desc.is_write()
+                            && desc.len > 0
+                            && let Some(s) =
+                                queue.mem().slice(desc.addr as usize, desc.len as usize)
+                        {
+                            scratch.super_frame.extend_from_slice(s);
+                        }
+                    }
+                    let mtu = self.tx_gso_segment_mtu.unwrap_or(1500);
+                    if !scratch.segment_super_frame(host_fd, queue.mem(), &hdr, mtu)
+                        && scratch.super_frame.len() > VirtioNetHeader::SIZE
+                    {
+                        let raw_len = scratch.super_frame.len() - VirtioNetHeader::SIZE;
+                        scratch.ensure_arena_room(host_fd, queue.mem(), raw_len);
+                        let off = scratch.arena.len();
+                        scratch
+                            .arena
+                            .extend_from_slice(&scratch.super_frame[VirtioNetHeader::SIZE..]);
+                        scratch.frames.push(FrameRef::Arena {
+                            offset: off,
+                            len: raw_len,
+                        });
+                    }
                     scratch.completions.push((head_idx, total_bytes as u32));
                     continue;
                 }
