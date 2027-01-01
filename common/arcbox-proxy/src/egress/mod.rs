@@ -37,6 +37,7 @@ use udp::UdpProxy;
 pub struct HostEgress {
     icmp: IcmpProxy,
     udp: UdpProxy,
+    policy: EgressPolicy,
     /// Inbound relay for host → guest port forwarding.
     inbound: super::inbound_relay::InboundRelay,
     /// Shared reply sender for injecting L2 frames towards the guest.
@@ -46,7 +47,7 @@ pub struct HostEgress {
 }
 
 impl HostEgress {
-    /// Creates a new host-socket egress.
+    /// Creates a new host-socket egress defaulting to [`EgressPolicy::Permissive`].
     ///
     /// `reply_tx` is used by all sub-proxies to send L2 frames back to the
     /// datapath for writing to the guest FD. `mtu` is the guest link MTU;
@@ -68,12 +69,34 @@ impl HostEgress {
             mtu,
         );
         Self {
-            icmp: IcmpProxy::new(reply_tx.clone(), gateway_mac),
+            icmp: IcmpProxy::new(reply_tx.clone(), gateway_mac, gateway_ip),
             udp: UdpProxy::new(reply_tx.clone(), gateway_mac, gateway_ip, mtu),
+            policy: EgressPolicy::Permissive,
             inbound,
             reply_tx,
             cancel,
         }
+    }
+
+    /// Builder setting the outbound [`EgressPolicy`] for UDP and ICMP egress.
+    #[must_use]
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.set_egress_policy(policy);
+        self
+    }
+
+    /// Updates the outbound [`EgressPolicy`] enforced on UDP and ICMP egress.
+    pub fn set_egress_policy(&mut self, policy: EgressPolicy) {
+        self.icmp.policy = policy.clone();
+        self.udp.policy = policy.clone();
+        self.policy = policy;
+    }
+
+    /// Returns the active outbound [`EgressPolicy`].
+    #[inline]
+    #[must_use]
+    pub fn egress_policy(&self) -> &EgressPolicy {
+        &self.policy
     }
 
     /// Returns a clone of the reply sender for external use (e.g. async DNS
@@ -109,7 +132,7 @@ impl HostEgress {
 
         // Check inbound relay first — fast-path ephemeral port range check
         // short-circuits for 99%+ of outbound frames.
-        if self.inbound.try_handle_reply(frame, guest_mac) {
+        if self.inbound.try_handle_reply(frame, guest_mac) || self.policy.is_disabled() {
             return;
         }
 

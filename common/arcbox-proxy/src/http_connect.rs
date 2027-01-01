@@ -28,6 +28,18 @@ pub async fn connect_via_http_proxy(proxy: &str, host: &str, port: u16) -> io::R
     connect_via_http_proxy_with_timeout(proxy, host, port, HANDSHAKE_TIMEOUT).await
 }
 
+/// Establishes an HTTP CONNECT tunnel after enforcing [`crate::EgressPolicy`] SSRF rules.
+pub async fn connect_via_http_proxy_with_policy(
+    proxy: &str,
+    host: &str,
+    port: u16,
+    policy: &crate::EgressPolicy,
+    gateway_ip: std::net::Ipv4Addr,
+) -> io::Result<TcpStream> {
+    policy.check_proxy_target(host, port, gateway_ip)?;
+    connect_via_http_proxy(proxy, host, port).await
+}
+
 async fn connect_via_http_proxy_with_timeout(
     proxy: &str,
     host: &str,

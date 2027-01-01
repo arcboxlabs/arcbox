@@ -189,6 +189,18 @@ pub async fn connect_via_socks5(proxy: &str, host: &str, port: u16) -> io::Resul
     connect_via_socks5_with_timeout(proxy, host, port, HANDSHAKE_TIMEOUT).await
 }
 
+/// Establishes a SOCKS5 CONNECT tunnel after enforcing [`crate::EgressPolicy`] SSRF rules.
+pub async fn connect_via_socks5_with_policy(
+    proxy: &str,
+    host: &str,
+    port: u16,
+    policy: &crate::EgressPolicy,
+    gateway_ip: Ipv4Addr,
+) -> io::Result<TcpStream> {
+    policy.check_proxy_target(host, port, gateway_ip)?;
+    connect_via_socks5(proxy, host, port).await
+}
+
 async fn connect_via_socks5_with_timeout(
     proxy: &str,
     host: &str,
@@ -275,6 +287,18 @@ impl Socks5UdpAssociation {
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP associate timed out")
             })?
+    }
+
+    /// Opens a UDP association after checking `host:port` against [`crate::EgressPolicy`].
+    pub async fn associate_for_target(
+        proxy: &str,
+        host: &str,
+        port: u16,
+        policy: &crate::EgressPolicy,
+        gateway_ip: Ipv4Addr,
+    ) -> io::Result<Self> {
+        policy.check_proxy_target(host, port, gateway_ip)?;
+        Self::associate(proxy).await
     }
 
     async fn handshake(proxy: &str) -> io::Result<Self> {

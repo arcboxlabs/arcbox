@@ -140,6 +140,8 @@ fn parse_echo_request(frame: &[u8]) -> Option<ParsedEchoRequest<'_>> {
 pub(super) struct IcmpProxy {
     reply_tx: mpsc::Sender<Vec<u8>>,
     gateway_mac: [u8; 6],
+    gateway_ip: Ipv4Addr,
+    pub(super) policy: super::EgressPolicy,
     /// When true, ICMP proxying is disabled due to persistent permission errors.
     disabled: Arc<AtomicBool>,
     /// Ensures permission-denied warning is emitted only once.
@@ -149,10 +151,16 @@ pub(super) struct IcmpProxy {
 }
 
 impl IcmpProxy {
-    pub(super) fn new(reply_tx: mpsc::Sender<Vec<u8>>, gateway_mac: [u8; 6]) -> Self {
+    pub(super) fn new(
+        reply_tx: mpsc::Sender<Vec<u8>>,
+        gateway_mac: [u8; 6],
+        gateway_ip: Ipv4Addr,
+    ) -> Self {
         Self {
             reply_tx,
             gateway_mac,
+            gateway_ip,
+            policy: super::EgressPolicy::Permissive,
             disabled: Arc::new(AtomicBool::new(false)),
             permission_warned: Arc::new(AtomicBool::new(false)),
             send_warn_throttle: Arc::new(SendWarnThrottle::default()),
@@ -172,6 +180,14 @@ impl IcmpProxy {
         };
         let src_ip = parsed.src_ip;
         let dst_ip = parsed.dst_ip;
+        let super::EgressAction::Allow {
+            target_ip: std::net::IpAddr::V4(connect_ip),
+        } = self
+            .policy
+            .evaluate_ip(dst_ip.into(), None, self.gateway_ip)
+        else {
+            return;
+        };
         let icmp_payload = parsed.icmp_payload.to_vec();
         // Save the guest's original ICMP identifier (bytes 4-5). macOS DGRAM
         // ICMP sockets rewrite this with a kernel-internal socket ID, so the
@@ -212,7 +228,7 @@ impl IcmpProxy {
             };
 
             icmp_socket.set_nonblocking(true).ok();
-            let dst_addr: SocketAddr = SocketAddrV4::new(dst_ip, 0).into();
+            let dst_addr: SocketAddr = SocketAddrV4::new(connect_ip, 0).into();
 
             match icmp_socket.send_to(&icmp_payload, &dst_addr.into()) {
                 Ok(_) => {}
@@ -438,6 +454,7 @@ mod tests {
     use super::IcmpProxy;
     use crate::egress::ETH_HEADER_LEN;
 
+    const GW_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
     const GW_MAC: [u8; 6] = [0x02, 0xAB, 0xCD, 0x00, 0x00, 0x01];
     const GUEST_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
     const GUEST_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 2);
@@ -497,9 +514,25 @@ mod tests {
     #[tokio::test]
     async fn echo_request_round_trips_with_the_guest_identifier() {
         let (tx, mut rx) = mpsc::channel(8);
-        let proxy = IcmpProxy::new(tx, GW_MAC);
+        let mut proxy = IcmpProxy::new(tx, GW_MAC, GW_IP);
 
-        let frame = echo_request_frame(Ipv4Addr::LOCALHOST);
+        // Forged direct 127.0.0.1 Echo Request is dropped under Permissive.
+        proxy.proxy_icmp(
+            &echo_request_frame(Ipv4Addr::LOCALHOST),
+            GUEST_MAC,
+            CancellationToken::new(),
+        );
+        // SandboxRestricted drops gateway ping unless `allow_host` is true.
+        proxy.policy = crate::EgressPolicy::sandbox_restricted();
+        proxy.proxy_icmp(
+            &echo_request_frame(GW_IP),
+            GUEST_MAC,
+            CancellationToken::new(),
+        );
+        assert!(rx.try_recv().is_err());
+
+        proxy.policy = crate::EgressPolicy::Permissive;
+        let frame = echo_request_frame(GW_IP);
         proxy.proxy_icmp(&frame, GUEST_MAC, CancellationToken::new());
 
         let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv())

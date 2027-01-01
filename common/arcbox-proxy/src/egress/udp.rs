@@ -122,6 +122,8 @@ pub(super) struct UdpProxy {
     /// Detected host proxy environment; a configured SOCKS proxy routes
     /// non-gateway, non-bypassed flows through it. `None` = always direct.
     pub(super) proxy_env: Option<ProxyEnvironment>,
+    /// Outbound egress isolation policy.
+    pub(super) policy: super::EgressPolicy,
 }
 
 impl UdpProxy {
@@ -141,6 +143,7 @@ impl UdpProxy {
             mtu,
             dns_log: None,
             proxy_env: None,
+            policy: super::EgressPolicy::Permissive,
         }
     }
 
@@ -208,6 +211,43 @@ impl UdpProxy {
             return;
         }
 
+        let super::EgressAction::Allow {
+            target_ip: std::net::IpAddr::V4(connect_ip),
+        } = self
+            .policy
+            .evaluate_ip(dst_ip.into(), Some(dst_port), self.gateway_ip)
+        else {
+            return;
+        };
+
+        let recovered_domain = self.dns_log.as_ref().and_then(|log| log.lookup(dst_ip));
+        if dst_ip != self.gateway_ip
+            && let Some(ref domain) = recovered_domain
+            && self
+                .policy
+                .check_proxy_target(domain, dst_port, self.gateway_ip)
+                .is_err()
+        {
+            return;
+        }
+        let host = recovered_domain.unwrap_or_else(|| dst_ip.to_string());
+        let socks = self.proxy_env.as_ref().and_then(|env| {
+            if dst_ip == self.gateway_ip || env.should_bypass(&host) {
+                return None;
+            }
+            env.socks_proxy
+                .as_ref()
+                .map(|p| (p.to_string(), host.clone()))
+        });
+        if socks.is_some()
+            && self
+                .policy
+                .check_proxy_target(&host, dst_port, self.gateway_ip)
+                .is_err()
+        {
+            return;
+        }
+
         let payload = frame[l4_start + 8..l4_start + udp_len].to_vec();
         let flow_key = (src_ip, src_port, dst_ip, dst_port);
 
@@ -255,32 +295,6 @@ impl UdpProxy {
         let reply_tx = self.reply_tx.clone();
         let gateway_mac = self.gateway_mac;
         let mtu = self.mtu;
-        // Translate gateway IP to loopback so host services are reachable.
-        let connect_ip = if dst_ip == self.gateway_ip {
-            Ipv4Addr::LOCALHOST
-        } else {
-            dst_ip
-        };
-
-        // Domain-preferred (like the TCP path): reverse a fake-IP destination to
-        // its domain so the proxy can resolve it and domain bypass rules apply.
-        let host = self
-            .dns_log
-            .as_ref()
-            .and_then(|log| log.lookup(dst_ip))
-            .unwrap_or_else(|| dst_ip.to_string());
-        // Route via the SOCKS5 proxy when one applies: a usable SOCKS proxy is
-        // configured (HTTP can't carry UDP), the destination isn't gateway-local
-        // (host services stay direct), and it isn't on the bypass list. Reuses the
-        // same `should_bypass` policy the TCP egress uses.
-        let socks = self.proxy_env.as_ref().and_then(|env| {
-            if dst_ip == self.gateway_ip || env.should_bypass(&host) {
-                return None;
-            }
-            env.socks_proxy
-                .as_ref()
-                .map(|p| (p.to_string(), host.clone()))
-        });
 
         tokio::spawn(async move {
             // Race the whole flow — including the SOCKS handshake, which can hang
@@ -634,6 +648,62 @@ mod tests {
                 .flows
                 .contains_key(&(Ipv4Addr::new(10, 0, 2, 2), 10003, gw_ip, port))
         );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn udp_proxy_enforces_permissive_and_sandbox_egress_policies() {
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let gw_ip = Ipv4Addr::new(10, 0, 2, 1);
+        let gw_mac = [0x02, 0, 0, 0, 0, 1];
+        let guest_mac = [0x02, 0, 0, 0, 0, 99];
+        let mut proxy = UdpProxy::new(reply_tx, gw_mac, gw_ip, 1500);
+
+        // Permissive must drop direct 127.0.0.1 and 0.0.0.0 packets.
+        for forged in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let f = make_udp_frame(Ipv4Addr::new(10, 0, 2, 2), forged, 1111, 5353, b"x");
+            proxy.proxy_udp(&f, guest_mac, CancellationToken::new());
+            assert_eq!(proxy.flow_count(), 0);
+        }
+
+        // SandboxRestricted drops gateway_ip, private LAN, and SOCKS5 *.local SSRF,
+        // and allows gateway_ip only on explicitly permitted host ports.
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let allowed_port = listener.local_addr().unwrap().port();
+        proxy.policy =
+            super::super::EgressPolicy::sandbox_restricted().with_allow_host_ports([allowed_port]);
+        let dns_log = DnsResolutionLog::new();
+        let fake_ip = Ipv4Addr::new(198, 18, 0, 42);
+        dns_log.record("internal-svc.local", &[fake_ip]);
+        proxy.dns_log = Some(dns_log);
+
+        for (dst, port) in [
+            (gw_ip, allowed_port.wrapping_add(1)),
+            (Ipv4Addr::new(192, 168, 1, 1), 53),
+            (Ipv4Addr::new(169, 254, 169, 254), 80),
+            (fake_ip, 8080),
+        ] {
+            let f = make_udp_frame(Ipv4Addr::new(10, 0, 2, 2), dst, 2222, port, b"blocked");
+            proxy.proxy_udp(&f, guest_mac, CancellationToken::new());
+            assert_eq!(proxy.flow_count(), 0, "{dst}:{port} must be dropped");
+        }
+
+        let cancel = CancellationToken::new();
+        let ok_frame = make_udp_frame(
+            Ipv4Addr::new(10, 0, 2, 2),
+            gw_ip,
+            2222,
+            allowed_port,
+            b"allowed-port",
+        );
+        proxy.proxy_udp(&ok_frame, guest_mac, cancel.clone());
+        assert_eq!(proxy.flow_count(), 1);
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"allowed-port");
         cancel.cancel();
     }
 }
