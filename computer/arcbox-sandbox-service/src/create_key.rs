@@ -1,15 +1,38 @@
 //! Stable identity for sandbox creation requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arcbox_connect::sandbox_v1::{
-    CreateSandboxRequest, Mount, NetworkSpec, ResourceLimits, RestoreRequest,
+    CreateSandboxRequest, Mount, NetworkMode, NetworkSpec, ResourceLimits, RestoreRequest,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const CREATE_KEY_DOMAIN: &[u8] = b"arcbox.sandbox.create-key/v1\0";
 const RESTORE_KEY_DOMAIN: &[u8] = b"arcbox.sandbox.restore-key/v1\0";
+
+#[derive(Serialize)]
+struct CanonicalNetworkSpec {
+    mode: i32,
+    allow_host_ports: BTreeSet<u32>,
+    allow_host: bool,
+    allow_local_network: bool,
+}
+
+impl From<&NetworkSpec> for CanonicalNetworkSpec {
+    fn from(spec: &NetworkSpec) -> Self {
+        let mode = match spec.mode.as_known().unwrap_or(NetworkMode::Unspecified) {
+            NetworkMode::None => NetworkMode::None as i32,
+            NetworkMode::Enabled | NetworkMode::Unspecified => NetworkMode::Enabled as i32,
+        };
+        Self {
+            mode,
+            allow_host_ports: spec.allow_host_ports.iter().copied().collect(),
+            allow_host: spec.allow_host,
+            allow_local_network: spec.allow_local_network,
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct CanonicalCreateRequest<'a> {
@@ -21,7 +44,7 @@ struct CanonicalCreateRequest<'a> {
     working_dir: &'a str,
     user: &'a str,
     mounts: &'a [Mount],
-    network: Option<&'a NetworkSpec>,
+    network: Option<CanonicalNetworkSpec>,
     ttl_seconds: u32,
     ssh_public_key: Option<&'a str>,
     template: &'a str,
@@ -77,7 +100,7 @@ pub fn create_key(request: &CreateSandboxRequest) -> String {
         working_dir,
         user,
         mounts,
-        network: network.as_option(),
+        network: network.as_option().map(CanonicalNetworkSpec::from),
         ttl_seconds: *ttl_seconds,
         ssh_public_key: ssh_public_key.as_deref(),
         template,

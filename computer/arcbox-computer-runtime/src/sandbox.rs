@@ -108,6 +108,8 @@ pub struct ComputerManager {
     snapshots: Arc<SnapshotCatalog>,
     /// Template catalog (CORE-107); see `templates.rs` for the manager surface.
     templates: Arc<TemplateCatalog>,
+    /// Serializes per-template network defaults sidecar updates (`V-05`).
+    template_network_lock: Mutex<()>,
     config: Arc<RuntimeConfig>,
     events: Arc<events::EventBus>,
     cow_manager: Arc<CowManager>,
@@ -321,6 +323,7 @@ impl ComputerManager {
             services,
             snapshots,
             templates,
+            template_network_lock: Mutex::new(()),
             config,
             events,
             cow_manager,

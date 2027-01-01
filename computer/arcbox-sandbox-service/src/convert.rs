@@ -6,8 +6,9 @@ use arcbox_computer_runtime::template_catalog::{
     ReadyProbeSpec, TemplateDefaultsSpec, TemplateEntry,
 };
 use arcbox_computer_runtime::{
-    CheckpointInfo, CheckpointSummary, ComputerEvent, ComputerInfo, ComputerState, ComputerSummary,
-    ExecutionChannel, ExecutionSnapshot, ExitStatus, IdleAction, StdinState,
+    CheckpointInfo, CheckpointSummary, ComputerEvent, ComputerInfo, ComputerNetworkSpec,
+    ComputerState, ComputerSummary, ExecutionChannel, ExecutionSnapshot, ExitStatus, IdleAction,
+    StdinState,
 };
 use arcbox_connect::sandbox_v1;
 use buffa_types::google::protobuf::Timestamp;
@@ -277,7 +278,11 @@ pub fn checkpoint_summary_to_proto(s: CheckpointSummary) -> sandbox_v1::Snapshot
 // Template catalog entries cross the wire as `Template` messages; the
 // guest-absolute rootfs path is the documented `rootfs_ref` cache reference.
 
-pub fn template_to_proto(name: &str, entry: &TemplateEntry) -> sandbox_v1::Template {
+pub fn template_to_proto(
+    name: &str,
+    entry: &TemplateEntry,
+    network: Option<&ComputerNetworkSpec>,
+) -> sandbox_v1::Template {
     sandbox_v1::Template {
         name: name.to_owned(),
         version: entry.version.clone(),
@@ -288,10 +293,60 @@ pub fn template_to_proto(name: &str, entry: &TemplateEntry) -> sandbox_v1::Templ
             .as_ref()
             .map(|w| w.snapshot_id.clone())
             .unwrap_or_default(),
-        defaults: template_defaults_to_proto(&entry.defaults).into(),
+        defaults: template_defaults_to_proto(&entry.defaults, network).into(),
         created_at: timestamp(entry.created_at).into(),
         labels: entry.labels.clone().into_iter().collect(),
         size_bytes: entry.size_bytes,
+        ..Default::default()
+    }
+}
+
+/// Decode + validate `NetworkSpec` (`allow_host_ports` in `1..=65535`, deduplicated).
+pub fn network_spec_from_proto(
+    pb: &sandbox_v1::NetworkSpec,
+) -> Result<ComputerNetworkSpec, crate::error::SandboxError> {
+    use crate::error::SandboxError;
+    let mut allow_host_ports = std::collections::BTreeSet::new();
+    for &port in &pb.allow_host_ports {
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| {
+                SandboxError::InvalidArgument(format!(
+                    "allow_host_ports entry {port} is out of range (1-65535)"
+                ))
+            })?;
+        allow_host_ports.insert(port);
+    }
+    let mode = match pb.mode.as_known().unwrap_or_default() {
+        sandbox_v1::NetworkMode::None => "none",
+        sandbox_v1::NetworkMode::Enabled | sandbox_v1::NetworkMode::Unspecified => "tap",
+    };
+    Ok(ComputerNetworkSpec {
+        mode: mode.to_owned(),
+        allow_host_ports,
+        allow_host: pb.allow_host,
+        allow_local_network: pb.allow_local_network,
+    })
+}
+
+/// Encode [`ComputerNetworkSpec`] onto the wire `NetworkSpec` with sorted ports.
+pub fn network_spec_to_proto(spec: &ComputerNetworkSpec) -> sandbox_v1::NetworkSpec {
+    let mode = if spec.mode == "none" {
+        sandbox_v1::NetworkMode::None
+    } else {
+        sandbox_v1::NetworkMode::Enabled
+    };
+    sandbox_v1::NetworkSpec {
+        mode: mode.into(),
+        allow_host_ports: spec
+            .allow_host_ports
+            .iter()
+            .copied()
+            .map(u32::from)
+            .collect(),
+        allow_host: spec.allow_host,
+        allow_local_network: spec.allow_local_network,
         ..Default::default()
     }
 }
@@ -300,8 +355,17 @@ pub fn template_to_proto(name: &str, entry: &TemplateEntry) -> sandbox_v1::Templ
 /// WaitForPort cap).
 const MAX_READY_PROBE_TIMEOUT_SECS: u32 = 600;
 
-/// Decode + validate `TemplateDefaults` from a Build request. Validation
-/// happens once here, at the boundary: a stored entry is trusted downstream.
+pub fn template_defaults_with_network_from_proto(
+    pb: &sandbox_v1::TemplateDefaults,
+) -> Result<(TemplateDefaultsSpec, Option<ComputerNetworkSpec>), crate::error::SandboxError> {
+    let defaults = template_defaults_from_proto(pb)?;
+    let network = pb
+        .network
+        .as_option()
+        .map(network_spec_from_proto)
+        .transpose()?;
+    Ok((defaults, network))
+}
 pub fn template_defaults_from_proto(
     pb: &sandbox_v1::TemplateDefaults,
 ) -> Result<TemplateDefaultsSpec, crate::error::SandboxError> {
@@ -370,8 +434,11 @@ fn ready_probe_from_proto(
     }
 }
 
-fn template_defaults_to_proto(spec: &TemplateDefaultsSpec) -> Option<sandbox_v1::TemplateDefaults> {
-    if *spec == TemplateDefaultsSpec::default() {
+fn template_defaults_to_proto(
+    spec: &TemplateDefaultsSpec,
+    network: Option<&ComputerNetworkSpec>,
+) -> Option<sandbox_v1::TemplateDefaults> {
+    if *spec == TemplateDefaultsSpec::default() && network.is_none() {
         return None;
     }
     let limits = (spec.vcpus != 0 || spec.memory_mib != 0).then(|| sandbox_v1::ResourceLimits {
@@ -385,6 +452,7 @@ fn template_defaults_to_proto(spec: &TemplateDefaultsSpec) -> Option<sandbox_v1:
         env: spec.env.clone().into_iter().collect(),
         exposed_ports: spec.exposed_ports.clone(),
         ready_probe: spec.ready_probe.as_ref().map(ready_probe_to_proto).into(),
+        network: network.map(network_spec_to_proto).into(),
         ..Default::default()
     })
 }

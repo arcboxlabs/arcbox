@@ -9,19 +9,30 @@
 //! [`register_template_draft`]: ComputerManager::register_template_draft
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::ComputerManager;
-use super::types::{ComputerId, ComputerSpec, ComputerState};
+use super::types::{ComputerId, ComputerNetworkSpec, ComputerSpec, ComputerState};
 use crate::error::{ComputerError, Result};
 use crate::snapshot::{SnapshotDraft, SnapshotGeometry};
 use crate::template_catalog::{
     ReleasedArtifacts, ResolvedTemplate, TEMPLATE_LABEL, TemplateDefaultsSpec, TemplateEntry,
 };
 use arcbox_snapshot::SnapshotError;
+
+const TEMPLATE_NETWORK_DIR: &str = "template-network-defaults";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TemplateNetworkRecord {
+    #[serde(default)]
+    draft: Option<ComputerNetworkSpec>,
+    #[serde(default)]
+    versions: HashMap<String, ComputerNetworkSpec>,
+}
 
 /// A checkpoint copied into template ownership: everything the build
 /// orchestrator needs to assemble the catalog entry.
@@ -81,9 +92,23 @@ impl ComputerManager {
         name: &str,
         entry: TemplateEntry,
     ) -> Result<TemplateEntry> {
+        self.register_template_draft_with_network(name, entry, None)
+            .await
+    }
+
+    /// Install a built entry and optional default [`ComputerNetworkSpec`] as `name`'s draft.
+    pub async fn register_template_draft_with_network(
+        &self,
+        name: &str,
+        entry: TemplateEntry,
+        network: Option<ComputerNetworkSpec>,
+    ) -> Result<TemplateEntry> {
         validate_template_name_id(name)?;
         if !entry.version.is_empty() {
             validate_template_version_id(&entry.version)?;
+        }
+        if let Some(ref net) = network {
+            net.validate()?;
         }
         if let Some(ref warm) = entry.warm {
             arcbox_snapshot::validate_snapshot_id(&warm.snapshot_id)?;
@@ -92,9 +117,34 @@ impl ComputerManager {
                 .validate_vmstate_path(&warm_meta.vmstate_path)?;
         }
         let outcome = self.templates.put_draft(name, entry)?;
+        self.update_template_network(name, |record| {
+            record.draft = network;
+        })?;
         self.delete_released_snapshots(&outcome.released).await;
         info!(template = name, digest = %outcome.entry.digest, "template draft registered");
         Ok(outcome.entry)
+    }
+
+    /// Read the persisted default [`ComputerNetworkSpec`] for template `name` and `version`
+    /// (`version == ""` reads the unpublished draft).
+    pub fn template_network_default(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<ComputerNetworkSpec>> {
+        validate_template_name_id(name)?;
+        if !version.is_empty() {
+            validate_template_version_id(version)?;
+        }
+        let _guard = self.template_network_lock.lock().unwrap();
+        let Some(record) = self.read_template_network_unlocked(name)? else {
+            return Ok(None);
+        };
+        Ok(if version.is_empty() {
+            record.draft
+        } else {
+            record.versions.get(version).cloned()
+        })
     }
 
     /// Freeze `name`'s draft as immutable `version`, reclaiming the draft's
@@ -104,6 +154,14 @@ impl ComputerManager {
         validate_template_name_id(name)?;
         validate_template_version_id(version)?;
         let outcome = self.templates.publish(name, version)?;
+        self.update_template_network(name, |record| {
+            let draft_net = record.draft.take();
+            if !record.versions.contains_key(version)
+                && let Some(net) = draft_net
+            {
+                record.versions.insert(version.to_owned(), net);
+            }
+        })?;
         self.delete_released_snapshots(&outcome.released).await;
         Ok(outcome.entry)
     }
@@ -116,8 +174,66 @@ impl ComputerManager {
         self.check_reconcile()?;
         validate_template_reference_ids(reference)?;
         let released = self.templates.delete(reference)?;
+        match reference.split_once(':') {
+            None => self.remove_template_network_file(reference)?,
+            Some((name, version)) => {
+                self.update_template_network(name, |record| {
+                    record.versions.remove(version);
+                })?;
+            }
+        }
         self.delete_released_snapshots(&released).await;
         info!(template = reference, "template deleted");
+        Ok(())
+    }
+
+    fn template_network_path(&self, name: &str) -> PathBuf {
+        Path::new(&self.config.firecracker.data_dir)
+            .join(TEMPLATE_NETWORK_DIR)
+            .join(format!("{name}.json"))
+    }
+
+    fn read_template_network_unlocked(&self, name: &str) -> Result<Option<TemplateNetworkRecord>> {
+        let path = self.template_network_path(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| ComputerError::Config(format!("parse {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ComputerError::Io(e)),
+        }
+    }
+
+    fn remove_template_network_file(&self, name: &str) -> Result<()> {
+        let _guard = self.template_network_lock.lock().unwrap();
+        match std::fs::remove_file(self.template_network_path(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ComputerError::Io(e)),
+        }
+    }
+
+    fn update_template_network(
+        &self,
+        name: &str,
+        mutate: impl FnOnce(&mut TemplateNetworkRecord),
+    ) -> Result<()> {
+        let _guard = self.template_network_lock.lock().unwrap();
+        let mut record = self
+            .read_template_network_unlocked(name)?
+            .unwrap_or_default();
+        mutate(&mut record);
+        let path = self.template_network_path(name);
+        if record.draft.is_none() && record.versions.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(ComputerError::Io(e)),
+            };
+        }
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| ComputerError::Config(format!("serialize template network: {e}")))?;
+        arcbox_atomic_file::write(&path, &bytes)?;
         Ok(())
     }
 
