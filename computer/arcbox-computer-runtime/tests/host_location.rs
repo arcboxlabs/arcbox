@@ -497,3 +497,53 @@ async fn restore_reseeds_entropy_and_fails_closed_when_entropy_sync_fails() {
             .is_err()
     );
 }
+
+/// Writing a new file with `mode == 0` defaults to `0o644`, while overwriting
+/// an existing executable file with `mode == 0` preserves its `0o755` `st_mode` (`V-09`).
+#[tokio::test]
+async fn streaming_write_preserves_existing_mode_when_mode_is_zero() {
+    let fixture = Setup::host(hv_driver(), Placement::host(BUILD))
+        .build()
+        .await;
+    let id = fixture.ready("files-mode").await;
+
+    fixture
+        .manager
+        .write_computer_file(&id, "/app/new.txt", 0, b"v1")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .manager
+            .stat_computer_path(&id, "/app/new.txt")
+            .await
+            .unwrap()
+            .mode,
+        0o644
+    );
+
+    fixture
+        .manager
+        .write_computer_file(&id, "/app/run.sh", 0o755, b"#!/bin/sh\necho 1\n")
+        .await
+        .unwrap();
+    fixture
+        .manager
+        .write_computer_file(&id, "/app/run.sh", 0, b"#!/bin/sh\necho 2\n")
+        .await
+        .unwrap();
+    let stat = fixture
+        .manager
+        .stat_computer_path(&id, "/app/run.sh")
+        .await
+        .unwrap();
+    assert_eq!(stat.mode, 0o755);
+    assert_eq!(
+        fixture
+            .manager
+            .read_computer_file(&id, "/app/run.sh")
+            .await
+            .unwrap(),
+        b"#!/bin/sh\necho 2\n"
+    );
+}
