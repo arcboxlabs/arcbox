@@ -104,6 +104,11 @@ impl VsockConnectionManager {
         }
     }
 
+    /// Explicitly wakes the vsock-io worker (e.g. on guest RX queue refill or VMM shutdown).
+    pub fn wake(&self) {
+        self.ring_doorbell();
+    }
+
     /// Allocates a new connection to `guest_port`, returning a unique ID.
     ///
     /// The `internal_fd` is the internal end of a socketpair; the external
@@ -195,6 +200,7 @@ impl VsockConnectionManager {
             // OwnedFd dropped here, closing the socketpair.
             // Remove from backend_rxq too.
             self.backend_rxq.retain(|qid| qid != id);
+            self.ring_doorbell();
             tracing::debug!(
                 "VsockConnectionManager: removed connection guest_port={} host_port={} — fd closed",
                 id.guest_port,
@@ -218,6 +224,7 @@ impl VsockConnectionManager {
     pub fn close(&mut self) {
         self.closed = true;
         self.remove_all();
+        self.ring_doorbell();
     }
 
     /// Whether [`Self::close`] has run.

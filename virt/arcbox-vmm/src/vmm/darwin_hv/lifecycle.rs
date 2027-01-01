@@ -501,6 +501,8 @@ impl HvMachine {
             dm.clear_blk_workers();
             dm.clear_fs_workers();
             dm.clear_balloon_workers();
+            dm.wake_vsock_rx();
+            dm.wake_console_rx();
         }
 
         // Drive every vCPU thread to exit. `hv_vcpus_exit` needs a concrete

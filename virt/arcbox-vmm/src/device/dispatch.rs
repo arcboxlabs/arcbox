@@ -303,6 +303,16 @@ impl DeviceManager {
                                     }
                                     self.sync_irq_level(device_id);
                                 }
+                            } else if device.info.device_type == DeviceType::VirtioVsock
+                                && queue_idx == 0
+                            {
+                                // Guest posted fresh RX buffers; wake the 0 Hz vsock-io worker.
+                                self.wake_vsock_rx();
+                            } else if device.info.device_type == DeviceType::VirtioConsole
+                                && queue_idx == 0
+                            {
+                                // Guest posted fresh RX buffers; wake the 0 Hz console-io worker.
+                                self.wake_console_rx();
                             } else {
                                 // Generic process_queue for all other devices.
                                 let mut dev = virtio_dev.lock().map_err(|e| {

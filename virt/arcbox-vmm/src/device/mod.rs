@@ -164,6 +164,8 @@ pub struct DeviceManager {
     /// configured. Carried here from device registration so the HV start path
     /// can hand it to the `console_rx_worker`. Same `Arc` is the console's `io`.
     debug_console_socket: Option<Arc<Mutex<arcbox_virtio::console::SocketConsole>>>,
+    /// Wakeup callback for the 0 Hz `console-io` kqueue worker.
+    console_doorbell: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Per-block-device async I/O worker handles. When present, QUEUE_NOTIFY
     /// for block devices is dispatched to the worker instead of processing
     /// synchronously on the vCPU thread.
@@ -231,6 +233,7 @@ impl DeviceManager {
             vsock: None,
             console: None,
             debug_console_socket: None,
+            console_doorbell: Mutex::new(None),
             blk_workers: Mutex::new(HashMap::new()),
             fs_workers: Mutex::new(HashMap::new()),
             balloon_workers: Mutex::new(HashMap::new()),
@@ -424,6 +427,34 @@ impl DeviceManager {
         &self,
     ) -> Option<&Arc<Mutex<arcbox_virtio::console::SocketConsole>>> {
         self.debug_console_socket.as_ref()
+    }
+
+    /// Installs the doorbell callback used to wake the 0 Hz `console-io` worker.
+    pub fn set_console_doorbell(&self, doorbell: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .console_doorbell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(doorbell);
+    }
+
+    /// Wakes the 0 Hz `console-io` worker (on guest RX buffer refill or shutdown).
+    pub fn wake_console_rx(&self) {
+        let cb = self
+            .console_doorbell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// Wakes the 0 Hz `vsock-io` worker (on guest RX buffer refill or shutdown).
+    pub fn wake_vsock_rx(&self) {
+        self.vsock_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wake();
     }
 
     /// Registers a typed handle to the bridge VirtioNet (NIC2) and binds

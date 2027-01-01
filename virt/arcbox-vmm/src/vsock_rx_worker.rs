@@ -26,10 +26,6 @@ use std::time::Duration;
 
 use crate::device::{DeviceManager, DeviceType};
 
-/// kevent backstop timeout — bounds shutdown detection and recovers wakeups
-/// lost to connection-set races (snapshot vs. concurrent close).
-const BACKSTOP_TIMEOUT: Duration = Duration::from_millis(10);
-
 /// Backoff when fds are readable but injection made no progress (guest RX
 /// descriptors exhausted or peer credit depleted). Level-triggered kevent
 /// would otherwise return immediately and spin until the guest catches up.
@@ -68,22 +64,33 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
     let doorbell_fd = ctx.doorbell_rd.as_raw_fd();
     let conns = ctx.device_manager.vsock_connections();
 
-    let timeout = libc::timespec {
-        tv_sec: 0,
-        #[allow(clippy::cast_possible_truncation)]
-        tv_nsec: BACKSTOP_TIMEOUT.as_nanos() as i64,
-    };
+    // Pre-allocate registration and output buffers outside the loop so idle/active
+    // wakeups never reallocate `Vec<kevent>` on every iteration.
+    let mut changes: Vec<libc::kevent> = Vec::with_capacity(16);
+    let mut events: Vec<libc::kevent> = Vec::with_capacity(24);
+
+    // Perform one initial drain in case RX work was enqueued before the worker
+    // entered its infinite `kevent` wait.
+    if ctx.running.load(Ordering::Acquire) {
+        let round = ctx.device_manager.poll_vsock_rx();
+        if round.raise {
+            ctx.device_manager
+                .raise_interrupt_for(DeviceType::VirtioVsock, INT_VRING);
+        }
+    }
 
     loop {
-        if !ctx.running.load(Ordering::Relaxed) {
+        if !ctx.running.load(Ordering::Acquire) {
             break;
         }
 
         // Register the doorbell plus a snapshot of every connected fd.
         // EV_ADD is an idempotent upsert and closed fds auto-deregister, so
         // re-submitting the snapshot each iteration is self-healing against
-        // connection churn (including fd-number reuse).
-        let mut changes: Vec<libc::kevent> = Vec::with_capacity(8);
+        // connection churn (including fd-number reuse). Every active connection
+        // set mutation and VMM shutdown rings `doorbell`, so an infinite
+        // timeout (`null`) yields 0 Hz wakeups when idle.
+        changes.clear();
         changes.push(read_event(doorbell_fd));
         {
             let snapshot = conns
@@ -95,15 +102,17 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
             }
         }
 
-        // One syscall: submit registrations and wait for events. Stale fds
-        // in the changelist surface as EV_ERROR entries, not call failures.
-        let mut events: Vec<libc::kevent> = Vec::with_capacity(changes.len() + 8);
+        events.clear();
+        let min_events = changes.len() + 8;
+        if events.capacity() < min_events {
+            events.reserve(min_events - events.capacity());
+        }
         let nchanges =
             libc::c_int::try_from(changes.len()).expect("change list bounded by open fd count");
         let nevents =
             libc::c_int::try_from(events.capacity()).expect("event list bounded by open fd count");
-        // SAFETY: `changes` and `events` are live Vecs; lengths passed match
-        // their allocated capacities; `timeout` outlives the call.
+        // SAFETY: `changes` and `events` are live Vecs; lengths match their
+        // initialized length / capacity; null timeout blocks until an event arrives.
         let nev = unsafe {
             libc::kevent(
                 kq,
@@ -111,7 +120,7 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
                 nchanges,
                 events.as_mut_ptr(),
                 nevents,
-                &raw const timeout,
+                std::ptr::null(),
             )
         };
         if nev < 0 {
@@ -122,14 +131,18 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
             tracing::error!("vsock-io: kevent wait failed: {err}");
             break;
         }
+        if !ctx.running.load(Ordering::Acquire) {
+            break;
+        }
+        if nev == 0 {
+            // No events fired — do not scan virtqueue rings.
+            continue;
+        }
         // SAFETY: kevent wrote `nev` initialized entries into `events`.
         unsafe { events.set_len(nev as usize) };
 
-        if !ctx.running.load(Ordering::Relaxed) {
-            break;
-        }
-
         // Classify events: drain the doorbell, note real fd readability.
+        let mut had_doorbell = false;
         let mut had_fd_data = false;
         for ev in &events {
             if ev.flags & libc::EV_ERROR != 0 {
@@ -137,9 +150,14 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
             }
             if ev.ident == doorbell_fd as usize {
                 drain_doorbell(doorbell_fd);
+                had_doorbell = true;
             } else {
                 had_fd_data = true;
             }
+        }
+
+        if !had_doorbell && !had_fd_data {
+            continue;
         }
 
         let round = ctx.device_manager.poll_vsock_rx();
@@ -181,5 +199,54 @@ fn drain_doorbell(fd: RawFd) {
         if n <= 0 {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+
+    #[test]
+    fn idle_vsock_worker_parks_in_kevent_and_exits_on_doorbell_wake() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: fresh descriptors owned by `rd` and `wr`.
+        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: fresh descriptor owned by `wr`.
+        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
+            // SAFETY: setting O_NONBLOCK on our test pipe ends.
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+
+        let dm = Arc::new(DeviceManager::new());
+        dm.vsock_connections()
+            .lock()
+            .unwrap()
+            .set_doorbell(Arc::new(move || {
+                let b = [1u8];
+                // SAFETY: `wr` stays open for the doorbell closure's lifetime.
+                let _ = unsafe { libc::write(wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+            }));
+
+        let running = Arc::new(AtomicBool::new(true));
+        let ctx = VsockRxWorkerContext {
+            device_manager: Arc::clone(&dm),
+            doorbell_rd: rd,
+            running: Arc::clone(&running),
+        };
+        let handle = std::thread::spawn(move || vsock_rx_worker_loop(ctx));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!handle.is_finished(), "worker must stay parked at 0 Hz");
+
+        running.store(false, Ordering::SeqCst);
+        dm.wake_vsock_rx();
+        handle.join().unwrap();
     }
 }
