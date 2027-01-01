@@ -18,11 +18,11 @@ When the guest reports read-only or unavailable persistent storage, ArcBox rejec
 
 ## Usage
 
-The server listens on a Unix socket that can be configured as a Docker context:
+The server listens on a private Unix socket (`0600` inside a `0700` runtime directory) that can be configured as a Docker context:
 
 ```bash
 # Create and use ArcBox Docker context
-docker context create arcbox --docker "host=unix://$HOME/.arcbox/docker.sock"
+docker context create arcbox --docker "host=unix://$HOME/.arcbox/run/docker.sock"
 docker context use arcbox
 
 # Now Docker CLI uses ArcBox
@@ -31,13 +31,15 @@ docker run alpine echo hello
 docker images
 ```
 
+Buffered JSON handlers enforce request body byte limits, and `MountPolicy` (`src/host_path/guard.rs`) rejects container bind mounts and `local` bind volumes targeting guest `/arcbox`, host `<data_dir>` / `~/.arcbox`, `~/.config/arcbox` (`$XDG_CONFIG_HOME/arcbox`), or guest `/proc/<pid>/{root,cwd,fd,map_files}` and `/dev/fd` magic links.
+
 Start, restart, stop, kill, remove, and rename resolve a canonical container ID before acquiring Runtime's per-container lock. ArcBox keeps that lock and an activity lease through the guest operation and host networking update. Names and short IDs use the same lock; the forwarded URI retains the original query.
 
 Network connect and disconnect use the same lock and preserve all request fields except the canonicalized `Container` value. A forced disconnect can remove an orphan endpoint after its container disappears; that request preserves Docker's behavior and leaves host container ownership unchanged.
 
 ### Container trust for local HTTPS
 
-On macOS, ArcBox adds its current public root CA after container creation and before a stopped container starts. ArcBox updates existing regular PEM system bundles through Docker's archive API. ArcBox preserves the image's original roots, file owner, permissions, and entrypoint. A later start replaces only the validated ArcBox section when the root certificate changes.
+On macOS, ArcBox adds its current public root CA after container creation and before a stopped container starts, caching the injected CA fingerprint across create and first start to skip redundant reconciliation. ArcBox delegates bundle updates to the guest agent's `InjectContainerCa` RPC (falling back to the Docker archive API when unavailable), preserving the image's original roots, file owner, permissions, and entrypoint. A later start replaces only the validated ArcBox section when the root certificate changes.
 
 Disable injection for a container with:
 

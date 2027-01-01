@@ -5,8 +5,14 @@ Guest-side agent for ArcBox VMs.
 ## Overview
 
 `arcbox-agent` runs inside the Linux guest and serves host requests over vsock
-(port `1024`). Its active RPC surface focuses on host/guest liveness and runtime
-readiness, not full container lifecycle RPCs.
+(port `1024`). Every host-exclusive vsock listener (port `1024` agent RPC,
+port `2375` Docker API proxy, port `16443` Kubernetes API proxy, port `2049`
+NFSv4 relay, SSH auth relay, and CA signing channel) accepts only connections
+from `VMADDR_CID_HOST` (`2`) via `accept_host_only` ([ADR 0015](../../docs/adr/0015-host-only-vsock.md)).
+Diagnostic RPCs (`KillAgentRequest`, `MmapReadFileRequest`) are compiled only
+under `#[cfg(test)]`. Its active RPC surface focuses on host/guest liveness,
+runtime readiness, container CA injection (`InjectContainerCa`), and in-process
+Kubernetes LoadBalancer watching (`ServiceWatcher`).
 
 Current request surface includes:
 
@@ -22,7 +28,13 @@ Every host interface requires agent protocol version 7 or newer. The host comple
 Machine CPU statistics exclude idle and iowait from busy time. The total counts the first eight `/proc/stat` fields; `guest` and `guest_nice` are already included in `user` and `nice`.
 
 When running as PID 1, the agent also performs basic system initialisation
-(mount filesystems, set hostname, spawn a child reaper).
+(mount filesystems — including the decomposed read-only `tmpfs` `/private`
+container for `private-tmp`, `private-var-folders`, and `private-etc` per
+[ADR 0013](../../docs/adr/0013-guest-share-role-model.md) — set hostname,
+install nested sandbox netfilter isolation chains per
+[ADR 0014](../../docs/adr/0014-sandbox-egress-policy-model.md), and spawn a
+child reaper). When `/arcbox` is mounted read-only (`DistroMachine` /
+`StorageRecovery`), logging falls back to `/dev/hvc1`.
 
 ## Storage Health
 
@@ -108,7 +120,7 @@ Canceling the RPC caller immediately withdraws the machine claim, public root, a
 
 The trust RPC supports Debian, Ubuntu, and Alpine machines with an installed `update-ca-certificates` and a regular system PEM bundle. ArcBox owns only `/usr/local/share/ca-certificates/arcbox-local-ca.crt`. Unsupported distributions and missing prerequisites return an error. Updater failure leaves reconciliation pending until replay. The daemon delivers its current public root to each running machine independently of System VM startup.
 
-The machine root export stores oversized Mac attributes in `.arcbox-xattrs` beside each target. Side-entry version 3 combines Linux file handles with filesystem IDs to distinguish recreated files and replaced mounts. Unsupported side-entry versions return an error and preserve the side entry and inline attributes. See the [identity investigation](../../docs/logs/2026-10-07-sidecar-inode-generation.md) for compatibility and validation.
+The machine root export binds `<bridge_ip>:0` directly with top-of-`INPUT` `iptables` rules admitting only the host's bridge IPv4 peer(s) (never binding `127.0.0.1`) and blocks symlink traversal into `/arcbox`. It stores oversized Mac attributes in `.arcbox-xattrs` beside each target. Side-entry version 3 combines Linux file handles with filesystem IDs to distinguish recreated files and replaced mounts. Unsupported side-entry versions return an error and preserve the side entry and inline attributes. See the [identity investigation](../../docs/logs/2026-10-07-sidecar-inode-generation.md) for compatibility and validation.
 
 ## Container Domains
 

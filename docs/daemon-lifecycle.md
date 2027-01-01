@@ -178,11 +178,11 @@ The guest trust service also retains its `BackgroundTask` through all three shut
 
 The TLS signer also uses a shared `BackgroundTask`. All three shutdown paths join that task before stopping Runtime. Cancellation closes socket waits and waits for an active native connection or signature operation to finish. Each signing connection targets one captured physical VM; replacement rejects signing and certificate delivery. System and machine workers run independently of System VM autostart. Lifecycle changes cancel parked sessions, and periodic rescans recover missed events. Each machine retains its host hold through native cleanup; a replacement worker starts only after the previous worker joins.
 
-The HTTPS access observer starts in `init_runtime` beside the machine web producer, before `Runtime::init`, including when System VM autostart is disabled. System and running distro machine observers operate independently. The machine supervisor rescans each second and retains cancelled workers until cleanup finishes. All three shutdown paths join the shared `BackgroundTask` before stopping Runtime. Each poll keeps its 750 ms cancellation budget and drains native connection and RPC work before disabling the observation lease. Enable, publication after the claim check, and disable target the captured physical VM. A stopped or replaced VM rejects the request; its guest lease expires without contacting a replacement.
+The HTTPS access observer starts in `init_runtime` beside the machine web producer, before `Runtime::init`, including when System VM autostart is disabled. System and running distro machine observers operate independently, and guest polling stays gated at 0 Hz while no observer is active. The machine supervisor rescans each second and retains cancelled workers until cleanup finishes. All three shutdown paths join the shared `BackgroundTask` before stopping Runtime. Each poll keeps its 750 ms cancellation budget and drains native connection and RPC work before disabling the observation lease. Enable, publication after the claim check, and disable target the captured physical VM. A stopped or replaced VM rejects the request; its guest lease expires without contacting a replacement.
 
-The web index service retains the same task ownership. Failed, interrupted, and stopped-VM lookups withdraw the index. Cancellation drains the active request while withdrawing, so a request holding the host commit lock cannot deadlock cleanup. Runtime stops only after the task finishes.
+The web index service retains the same task ownership, reusing a persistent agent connection with steady-state backoff instead of opening a fresh vsock stream on every tick. Failed, interrupted, and stopped-VM lookups withdraw the index. Cancellation drains the active request while withdrawing, so a request holding the host commit lock cannot deadlock cleanup. Runtime stops only after the task finishes.
 
-The Kubernetes LoadBalancer poller also uses a shared `BackgroundTask`. All three shutdown paths join the poller before stopping Runtime. A VM change, Kubernetes hold change, or shutdown cancels the current poll. The poller drains the connection, listing, and publication while closing listeners. A listing failure discards the connection and withdraws stale listeners before retrying.
+The Kubernetes LoadBalancer poller also uses a shared `BackgroundTask` with a persistent agent connection backed by the guest agent's in-process HTTPS mTLS `ServiceWatcher` (zero-idle gated when Kubernetes is disabled). All three shutdown paths join the poller before stopping Runtime. A VM change, Kubernetes hold change, or shutdown cancels the current poll. The poller drains the connection, listing, and publication while closing listeners. A listing failure discards the connection and withdraws stale listeners before retrying.
 
 ## Crash / SIGKILL
 
@@ -233,7 +233,9 @@ disk-image holdover case and a mount the old one could not release.
 ## Socket Lifecycle
 
 Each server owns its socket file. Sockets are **not** cleaned up
-centrally during startup — each server removes and rebinds independently:
+centrally during startup — each server removes and rebinds independently,
+setting socket mode `0600` and tightening only the private runtime directory
+(or parent directories created during bind) to `0700`:
 
 | Socket | Owner | Cleanup |
 |--------|-------|---------|

@@ -19,7 +19,7 @@ This crate provides a thin command-line interface for ArcBox machine management 
 
 ```bash
 # Machine (VM) operations
-abctl machine create myvm
+abctl machine create myvm -m ~/work:/mnt/work:ro  # supports :ro and :rw modes (default: rw)
 abctl machine start myvm
 abctl machine list
 abctl machine ssh -u alice myvm         # login shell as alice; `exec -u` runs a command as a user
@@ -70,6 +70,12 @@ abctl k8s start                  # Start the ArcBox Kubernetes cluster
 abctl k8s enable                 # Install kubectl + add the ArcBox kube context
 # Development contexts are not activated globally; select one with kubectl config use-context.
 kubectl get nodes
+
+# Sandbox outbound egress policy (defaults to SandboxRestricted: public Internet only)
+abctl sandbox create --from-image alpine:latest --allow-host-port 11434
+abctl sandbox create --from-image alpine:latest --network none
+abctl sandbox template build mytpl --from-image alpine:latest --allow-local-network
+abctl claude --allow-host-port 11434 -- --model opus
 
 # Run containers through Docker CLI
 docker run hello-world

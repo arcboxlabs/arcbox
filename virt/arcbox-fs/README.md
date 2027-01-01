@@ -8,10 +8,11 @@ This crate implements VirtioFS-based file sharing between host and guest, provid
 
 ## Features
 
-- **Zero-copy I/O**: Direct memory mapping when possible
-- **Parallel I/O**: Concurrent request handling with multiple worker threads
-- **Intelligent caching**: Negative cache for "file not found" results
-- **FUSE protocol**: Compatible with standard virtiofs drivers
+- **Zero-copy I/O**: Direct memory mapping (DAX) with verified `(st_dev, st_ino)` open-FD checks
+- **Parallel I/O**: Concurrent request handling with read-locked `pread`/`pwrite` file handles
+- **Intelligent caching**: Negative cache for "file not found" results and `O(1)` reverse-indexed `InodeTable`
+- **Host-side isolation**: Share-root FD anchoring with `openat(O_NOFOLLOW)` / `O_SYMLINK` / `XATTR_NOFOLLOW` symlink-escape prevention and strict host-side `read_only` (`EROFS`) enforcement
+- **FUSE protocol**: Compatible with standard virtiofs drivers, including `FUSE_BATCH_FORGET`
 - **Passthrough filesystem**: Direct mapping of guest operations to host
 
 ## Architecture
@@ -49,7 +50,8 @@ let config = FsConfig {
     source: "/path/to/share".to_string(),
     num_threads: 4,
     writeback_cache: true,
-    cache_timeout: 1,
+    read_only: false,
+    ..FsConfig::default()
 };
 
 let fs = PassthroughFs::new(PassthroughConfig::default())?;
