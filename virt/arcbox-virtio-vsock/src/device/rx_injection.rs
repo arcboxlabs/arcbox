@@ -167,10 +167,22 @@ impl VirtioVsock {
             let used_idx = mem_arc.read_u16(rx_used_gpa + 2) as usize;
 
             if avail_idx == used_idx {
-                if let Ok(mgr) = conns.lock() {
-                    if !mgr.backend_rxq.is_empty() {
-                        rxq_starved = true;
+                let has_pending = conns
+                    .lock()
+                    .map(|mgr| !mgr.backend_rxq.is_empty())
+                    .unwrap_or(false);
+                if has_pending {
+                    if event_idx {
+                        let mut rx_queue = arcbox_virtio_core::SplitQueue::from_borrowed(
+                            &mem_arc, 0, rx_qcfg, true,
+                        );
+                        rx_queue.set_last_avail_idx(used_idx as u16);
+                        if rx_queue.enable_notification() {
+                            // Guest posted RX buffers in the StoreLoad window; keep draining.
+                            continue;
+                        }
                     }
+                    rxq_starved = true;
                 }
                 break;
             }
@@ -297,6 +309,7 @@ impl VirtioVsock {
                                         // header and a byte: leave the RW
                                         // queued for a usable one.
                                         conn.rx_queue.enqueue(RxOps::RW);
+                                        rxq_starved = true;
                                         continue;
                                     }
                                     let mut buf = vec![0u8; max_read];
@@ -445,6 +458,24 @@ impl VirtioVsock {
             injected = true;
         }
         if event_idx {
+            let mut rx_queue =
+                arcbox_virtio_core::SplitQueue::from_borrowed(&mem_arc, 0, rx_qcfg, true);
+            if rxq_starved {
+                // Ensure `avail_event` requests a guest kick on the next RX buffer
+                // post (including when `max_read == 0` left an unconsumable head
+                // descriptor in the ring). If the guest raced a new buffer in,
+                // ring the doorbell so the 0 Hz worker comes right back.
+                let avail_now = mem_arc.read_u16(rx_avail_gpa + 2);
+                rx_queue.set_last_avail_idx(avail_now);
+                if rx_queue.enable_notification()
+                    && let Ok(mgr) = conns.lock()
+                {
+                    mgr.wake();
+                }
+            } else {
+                // Keep unnecessary Queue 0 kicks suppressed while buffers remain.
+                rx_queue.write_avail_event_current();
+            }
             let used_now = mem_arc.read_u16(rx_used_gpa + 2);
             injected =
                 wrote_any && Self::rx_notify_needed(&mem_arc, rx_qcfg, used_at_start, used_now);
@@ -463,11 +494,24 @@ impl VirtioVsock {
                     injected = true;
 
                     // After TX processing, re-queue any connections whose
-                    // RX state advanced (e.g. CreditUpdate after OP_RW).
+                    // RX state advanced (e.g. CreditUpdate after OP_RW) and
+                    // ring the doorbell so the 0 Hz worker drains them (or
+                    // arms `avail_event` when RX Queue 0 is empty).
                     if let Ok(mut mgr) = conns.lock() {
                         let ids: Vec<_> = mgr.connections_with_pending_rx();
                         for id in ids {
                             mgr.backend_rxq.push_back(id);
+                        }
+                        if !mgr.backend_rxq.is_empty() {
+                            if event_idx {
+                                let used_now = mem_arc.read_u16(rx_used_gpa + 2);
+                                let mut rx_queue = arcbox_virtio_core::SplitQueue::from_borrowed(
+                                    &mem_arc, 0, rx_qcfg, true,
+                                );
+                                rx_queue.set_last_avail_idx(used_now);
+                                let _ = rx_queue.enable_notification();
+                            }
+                            mgr.wake();
                         }
                     }
                 }

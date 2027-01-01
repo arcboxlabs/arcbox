@@ -1404,3 +1404,154 @@ fn steady_state_rpc_round_trip_emits_no_info_logs() {
         assert_eq!(counts.warn.load(Ordering::Relaxed), 1);
     });
 }
+
+#[test]
+fn event_idx_starved_rx_arms_avail_event_at_nonzero_cursor_and_wakes_on_tx_queued_rx() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut memory = vec![0u8; 0x40000];
+    let rx_ring = RxRing::layout(&mut memory);
+    let rx_cfg = rx_ring.config();
+    let avail_event_off = rx_ring.used + 4 + 8 * RX_Q_SIZE;
+    let used_event_off = rx_ring.avail + 4 + 2 * RX_Q_SIZE;
+
+    // Seed RX Queue 0 empty at non-zero cursor 300 with stale `avail_event == 0`.
+    let cursor = 300u16;
+    memory[rx_ring.avail + 2..rx_ring.avail + 4].copy_from_slice(&cursor.to_le_bytes());
+    memory[rx_ring.used + 2..rx_ring.used + 4].copy_from_slice(&cursor.to_le_bytes());
+    memory[avail_event_off..avail_event_off + 2].copy_from_slice(&0u16.to_le_bytes());
+
+    let mut vsock = VirtioVsock::new(VsockConfig::default());
+    // SAFETY: `memory` outlives `vsock` and is only mutated between device calls.
+    let mem =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0) };
+    vsock.bind_ctx(arcbox_virtio_core::DeviceCtx {
+        mem: Arc::new(mem),
+        raise_irq: Arc::new(|_| {}),
+    });
+    let mgr = Arc::new(Mutex::new(manager::VsockConnectionManager::new()));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    mgr.lock().unwrap().set_doorbell(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    vsock.bind_connection_manager(Arc::clone(&mgr));
+
+    // Queue a non-fd OP_REQUEST while RX Queue 0 is starved at cursor 300.
+    let (_host_fd, internal_fd) = manager::host_socketpair().unwrap();
+    let (conn_id, _rx) = mgr.lock().unwrap().allocate(1024, 3, internal_fd);
+    wakes.store(0, Ordering::SeqCst);
+
+    assert_eq!(
+        vsock.poll_rx_injection(&rx_cfg, None, true),
+        RxRound {
+            wrote: false,
+            raise: false,
+        }
+    );
+    let armed = u16::from_le_bytes([memory[avail_event_off], memory[avail_event_off + 1]]);
+    assert_eq!(
+        armed, cursor,
+        "starved RX must publish avail_event == used.idx"
+    );
+
+    // Post 2 RX buffers at wrapped slots 300..302 (`avail.idx = 302`).
+    for step in 0..2u16 {
+        let slot = usize::from((cursor + step) % (RX_Q_SIZE as u16));
+        let buf_gpa = RX_BUF_BASE + (slot as u64) * 4096;
+        write_descriptor(
+            &mut memory,
+            rx_ring.desc,
+            slot,
+            buf_gpa,
+            RX_BUF_LEN,
+            arcbox_virtio_core::queue::flags::WRITE,
+            0,
+        );
+        let ring_entry = rx_ring.avail + 4 + 2 * slot;
+        memory[ring_entry..ring_entry + 2].copy_from_slice(&(slot as u16).to_le_bytes());
+    }
+    memory[rx_ring.avail + 2..rx_ring.avail + 4].copy_from_slice(&(cursor + 2).to_le_bytes());
+    memory[used_event_off..used_event_off + 2].copy_from_slice(&cursor.to_le_bytes());
+
+    assert_eq!(
+        vsock.poll_rx_injection(&rx_cfg, None, true),
+        RxRound {
+            wrote: true,
+            raise: true,
+        }
+    );
+    assert_eq!(
+        u16::from_le_bytes([memory[rx_ring.used + 2], memory[rx_ring.used + 3]]),
+        cursor + 1
+    );
+    assert!(mgr.lock().unwrap().backend_rxq.is_empty());
+    // While buffer 301 remains available, `write_avail_event_current()` suppresses kicks.
+    assert_eq!(
+        u16::from_le_bytes([memory[avail_event_off], memory[avail_event_off + 1]]),
+        cursor + 2
+    );
+
+    // Phase 3 check: guest sends OP_RESPONSE + OP_CREDIT_REQUEST on TX Queue 1
+    // while RX Queue 0 is emptied at cursor 302; Phase 3 must arm `avail_event = 302`
+    // and ring `mgr.wake()`.
+    memory[rx_ring.used + 2..rx_ring.used + 4].copy_from_slice(&(cursor + 2).to_le_bytes());
+    memory[avail_event_off..avail_event_off + 2].copy_from_slice(&0u16.to_le_bytes());
+
+    let tx_q_size = 16usize;
+    let (tx_desc, tx_avail, tx_used) = setup_virtqueue_layout(&mut memory, 0x6000, tx_q_size);
+    let tx_cfg = QueueConfig {
+        desc_addr: tx_desc as u64,
+        avail_addr: tx_avail as u64,
+        used_addr: tx_used as u64,
+        size: tx_q_size as u16,
+        ready: true,
+        gpa_base: 0,
+    };
+    let mut resp = VsockHeader::new(
+        VsockAddr::new(3, conn_id.guest_port),
+        VsockAddr::host(conn_id.host_port),
+        VsockOp::Response,
+    );
+    resp.buf_alloc = 64 * 1024;
+    let creq = VsockHeader::new(
+        VsockAddr::new(3, conn_id.guest_port),
+        VsockAddr::host(conn_id.host_port),
+        VsockOp::CreditRequest,
+    );
+    memory[0x20000..0x20000 + VsockHeader::SIZE].copy_from_slice(&resp.to_bytes());
+    memory[0x21000..0x21000 + VsockHeader::SIZE].copy_from_slice(&creq.to_bytes());
+    write_descriptor(
+        &mut memory,
+        tx_desc,
+        0,
+        0x20000,
+        VsockHeader::SIZE as u32,
+        0,
+        0,
+    );
+    write_descriptor(
+        &mut memory,
+        tx_desc,
+        1,
+        0x21000,
+        VsockHeader::SIZE as u32,
+        0,
+        0,
+    );
+    avail_ring_push(&mut memory, tx_avail, tx_q_size, 0);
+    avail_ring_push(&mut memory, tx_avail, tx_q_size, 1);
+
+    wakes.store(0, Ordering::SeqCst);
+    let tx_round = vsock.poll_rx_injection(&rx_cfg, Some(&tx_cfg), true);
+    assert!(tx_round.raise);
+    assert!(!mgr.lock().unwrap().backend_rxq.is_empty());
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "Phase 3 must wake 0 Hz worker"
+    );
+    assert_eq!(
+        u16::from_le_bytes([memory[avail_event_off], memory[avail_event_off + 1]]),
+        cursor + 2
+    );
+}
