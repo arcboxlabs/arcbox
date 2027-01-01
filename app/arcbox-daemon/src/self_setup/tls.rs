@@ -97,7 +97,8 @@ fn observe_poll_status(retry: &mut retry::RetryState, status: &LocalHttpsStatus)
 
 /// Keeps CA failures visible without preventing ordinary container startup.
 pub fn prepare(ctx: &DaemonContext) {
-    let dir = ctx.layout.data_dir.join(TLS);
+    let data_dir = ctx.layout.data_dir.clone();
+    let dir = data_dir.join(TLS);
     let state = Arc::clone(&ctx.setup_state);
     let authority = ctx.local_ca.clone();
     let shutdown = ctx.shutdown.clone();
@@ -115,16 +116,17 @@ pub fn prepare(ctx: &DaemonContext) {
             commands,
             retry::RetryState::new(),
             |mut retry, command| {
+                let data_dir = data_dir.clone();
                 let dir = dir.clone();
                 let authority = authority.clone();
                 let state = Arc::clone(&state);
                 async move {
                     if let Some(command) = command {
-                        rotation::execute(&dir, &authority, &state, command).await;
+                        rotation::execute(&data_dir, &dir, &authority, &state, command).await;
                         retry.reset();
                         (retry, STATUS_INTERVAL)
                     } else {
-                        let status = refresh(&dir, &authority).await;
+                        let status = refresh(&data_dir, &dir, &authority).await;
                         let next_delay = observe_poll_status(&mut retry, &status);
                         if *state.current().local_https != status {
                             state.set_local_https(status);
@@ -138,12 +140,26 @@ pub fn prepare(ctx: &DaemonContext) {
     });
 }
 
+pub(super) fn sync_system_tls_share(data_dir: &Path) -> Result<()> {
+    let share_tls_dir = arcbox_constants::paths::share_system_dir(data_dir).join(TLS);
+    if share_tls_dir.try_exists()? {
+        arcbox_local_ca::remove_shared_private_key(&share_tls_dir)?;
+    }
+    arcbox_engine::machine::prepare_guest_shares(
+        data_dir,
+        arcbox_engine::GuestShareRole::SystemVm,
+    )?;
+    Ok(())
+}
+
 async fn refresh(
+    data_dir: &Path,
     dir: &Path,
     authority: &watch::Sender<Option<Arc<KeychainAuthority>>>,
 ) -> LocalHttpsStatus {
     let mut active = authority.borrow().clone();
     let prepared = tokio::task::spawn_blocking({
+        let data_dir = data_dir.to_owned();
         let dir = dir.to_owned();
         move || {
             let operation = match arcbox_local_ca::lock_profile(&dir) {
@@ -154,12 +170,13 @@ async fn refresh(
                 std::fs::create_dir_all(&dir)?;
                 arcbox_local_ca::remove_shared_private_key(&dir)?;
                 if let Some(existing) = active.as_ref()
-                    && can_reuse_active(&dir, existing)?
+                    && can_reuse_active(&data_dir, &dir, existing)?
                 {
                     return Ok((Arc::clone(existing), Publication::Published));
                 }
                 let authority = KeychainAuthority::open(&dir)?;
                 let publication = authority.publish(&dir)?;
+                sync_system_tls_share(&data_dir)?;
                 Ok((Arc::new(authority), publication))
             })();
             let result = reconcile(&mut active, prepared, |authority| {
@@ -192,11 +209,12 @@ async fn refresh(
     inspect(dir).await
 }
 
-fn can_reuse_active(dir: &Path, existing: &KeychainAuthority) -> Result<bool> {
+fn can_reuse_active(data_dir: &Path, dir: &Path, existing: &KeychainAuthority) -> Result<bool> {
     if !KeychainAuthority::default_keychain_is_unlocked()? {
         return Err(arcbox_local_ca::Error::KeychainLocked.into());
     }
-    if !is_published(dir, existing)? {
+    let share_tls_dir = arcbox_constants::paths::share_system_dir(data_dir).join(TLS);
+    if !is_published(dir, existing)? || !is_published(&share_tls_dir, existing)? {
         return Ok(false);
     }
     Ok(KeychainAuthority::existing_certificate(dir)?.as_deref() == Some(existing.public().der()))
@@ -568,5 +586,33 @@ mod tests {
             classify_poll_status(&mut retry, &ready),
             (STATUS_INTERVAL, PollLog::None)
         );
+    }
+
+    #[test]
+    fn sync_system_tls_share_stages_public_ca_and_strips_private_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let host_tls = data_dir.join(TLS);
+        let share_tls = arcbox_constants::paths::share_system_dir(data_dir).join(TLS);
+        std::fs::create_dir_all(&host_tls).unwrap();
+        std::fs::create_dir_all(&share_tls).unwrap();
+
+        let host_ca = host_tls.join(TLS_CA_CERT);
+        let share_ca = share_tls.join(TLS_CA_CERT);
+        let share_key = share_tls.join(arcbox_constants::paths::guest::TLS_CA_KEY);
+        std::fs::write(&host_ca, b"pem-v1").unwrap();
+        std::fs::write(&share_key, b"leaked-private-key").unwrap();
+
+        sync_system_tls_share(data_dir).unwrap();
+        assert_eq!(std::fs::read(&share_ca).unwrap(), b"pem-v1");
+        assert!(!share_key.exists());
+
+        std::fs::write(&host_ca, b"pem-v2").unwrap();
+        sync_system_tls_share(data_dir).unwrap();
+        assert_eq!(std::fs::read(&share_ca).unwrap(), b"pem-v2");
+
+        std::fs::remove_file(&host_ca).unwrap();
+        sync_system_tls_share(data_dir).unwrap();
+        assert!(!share_ca.exists());
     }
 }

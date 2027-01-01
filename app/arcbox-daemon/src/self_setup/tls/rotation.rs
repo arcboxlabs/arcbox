@@ -7,6 +7,7 @@ use connectrpc::ConnectError;
 use super::*;
 
 pub(super) async fn execute(
+    data_dir: &Path,
     dir: &Path,
     authority: &watch::Sender<Option<Arc<KeychainAuthority>>>,
     state: &SetupState,
@@ -35,6 +36,7 @@ pub(super) async fn execute(
             reply,
         } => {
             let authority = authority.clone();
+            let data_dir = data_dir.to_owned();
             let result = mutate(dir, state, move |dir| {
                 let mut active = authority.send_replace(None);
                 let committed = KeychainAuthority::commit_rotation(
@@ -49,6 +51,7 @@ pub(super) async fn execute(
                 });
                 authority.send_replace(active);
                 result?;
+                sync_system_tls_share(&data_dir)?;
                 Ok(Empty::default())
             })
             .await;
