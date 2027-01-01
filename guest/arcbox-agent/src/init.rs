@@ -20,7 +20,6 @@ mod platform {
     use std::time::Duration;
 
     use arcbox_constants::cmdline::{AGENT_DHCP_ROUTE_PROTO, MACHINE_NAME_KEY};
-    use arcbox_constants::paths::JAILER_CHROOT_BASE;
     use nix::mount::{MsFlags, mount};
     use nix::sys::resource::{Resource, setrlimit};
     use wait_timeout::ChildExt;
@@ -57,16 +56,11 @@ mod platform {
         mount_tmpfs("/var");
         mount_tmpfs("/etc");
 
-        // The Firecracker jailer mknods a block device for the rootfs
-        // inside its chroot under JAILER_CHROOT_BASE. That requires a
-        // filesystem mounted without `nodev`. Mount only the jailer
-        // subtree as a separate dev-allowing tmpfs to keep the rest of
-        // /var with the default safer flags. The base is the one the
-        // sandbox config names, so the two cannot drift: a jail staged
-        // somewhere this never mounted would fail its `mknod`, and one
-        // mounted where no jail is staged would waste the mount.
-        mkdir_p(JAILER_CHROOT_BASE);
-        mount_tmpfs_dev(JAILER_CHROOT_BASE);
+        // Do NOT mount a separate tmpfs at `JAILER_CHROOT_BASE` (`/var/jail`):
+        // a separate filesystem forces `link_or_copy_for_jailer` to fail with
+        // `EXDEV` and copy every 512 MiB snapshot `mem` file into tmpfs RAM.
+        // Instead, `btrfs::ensure_data_mount` links `JAILER_CHROOT_BASE` to
+        // `SANDBOX_JAIL_DIR` on the dev-allowing `@sandboxes` Btrfs subvolume.
 
         // Populate /etc with files containerd/dockerd expect.
         write_etc_resolv_conf();
@@ -208,26 +202,6 @@ mod platform {
             None::<&str>,
         ) {
             tracing::warn!(target, error = %e, "failed to mount tmpfs");
-        }
-    }
-
-    /// Like [`mount_tmpfs`] but without `nodev`, allowing device nodes to be
-    /// opened on this filesystem. Used for the Firecracker jailer subtree
-    /// where the jailer mknods a block device for the rootfs inside its
-    /// chroot.
-    fn mount_tmpfs_dev(target: &str) {
-        if crate::mount::is_mounted(target) {
-            return;
-        }
-        mkdir_p(target);
-        if let Err(e) = mount(
-            Some("tmpfs"),
-            target,
-            Some("tmpfs"),
-            MsFlags::MS_NOSUID,
-            None::<&str>,
-        ) {
-            tracing::warn!(target, error = %e, "failed to mount tmpfs (dev)");
         }
     }
 
