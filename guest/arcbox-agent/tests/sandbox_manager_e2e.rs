@@ -149,6 +149,7 @@ fn no_tap() -> ComputerSpec {
     ComputerSpec {
         network: ComputerNetworkSpec {
             mode: "none".into(),
+            ..Default::default()
         },
         ..Default::default()
     }
