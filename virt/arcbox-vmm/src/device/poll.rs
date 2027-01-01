@@ -47,6 +47,16 @@ impl DeviceManager {
         dev.poll_rx(&rx_qcfg)
     }
 
+    /// Returns whether the vsock device has a posted `TRANSPORT_RESET` waiting
+    /// for the guest to refill the event queue (post-restore settle window).
+    #[must_use]
+    pub fn vsock_has_pending_reset(&self) -> bool {
+        self.vsock
+            .as_ref()
+            .and_then(|v| v.lock().ok())
+            .is_some_and(|dev| dev.has_pending_reset())
+    }
+
     /// Called from the vsock-io worker. Returns what the round did: the
     /// caller interrupts the guest on `raise` and keeps draining on `wrote`.
     /// Thin shim that builds RX + TX `QueueConfig` snapshots from the

@@ -1179,11 +1179,14 @@ fn transport_reset_fills_one_event_buffer_and_resumes_from_used_idx() {
     };
 
     assert!(vsock.reset_handled());
+    assert!(!vsock.has_pending_reset());
     assert!(vsock.post_transport_reset(&qcfg));
     // Host→guest injection waits until the guest refills the event buffer.
+    assert!(vsock.has_pending_reset());
     assert!(!vsock.reset_handled());
     mem[avail + 2..avail + 4].copy_from_slice(&3u16.to_le_bytes());
     assert!(vsock.reset_handled());
+    assert!(!vsock.has_pending_reset());
     mem[avail + 2..avail + 4].copy_from_slice(&2u16.to_le_bytes());
     // Buffer 1, not buffer 0: the cursor comes from used.idx.
     assert_eq!(&mem[0x410..0x414], &0u32.to_le_bytes());
@@ -1193,6 +1196,47 @@ fn transport_reset_fills_one_event_buffer_and_resumes_from_used_idx() {
     // Nothing else posted: no event, used ring untouched.
     assert!(!vsock.post_transport_reset(&qcfg));
     assert_eq!(u16::from_le_bytes([mem[used + 2], mem[used + 3]]), 2);
+}
+
+/// With `VIRTIO_F_EVENT_IDX` negotiated, `post_transport_reset` sets
+/// `avail_event` on queue 2 to `posted_at` so the guest kicks on refill.
+#[test]
+fn post_transport_reset_arms_event_idx_kick_on_queue_2() {
+    let mut mem = vec![0u8; 0x1000];
+    let (desc, avail, used) = (0x000, 0x100, 0x200);
+    mem[desc..desc + 8].copy_from_slice(&0x400u64.to_le_bytes());
+    mem[desc + 8..desc + 12].copy_from_slice(&4u32.to_le_bytes());
+    mem[desc + 12..desc + 14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+    mem[avail + 4..avail + 6].copy_from_slice(&0u16.to_le_bytes());
+    mem[avail + 2..avail + 4].copy_from_slice(&1u16.to_le_bytes());
+
+    let mut vsock = VirtioVsock::new(VsockConfig::default());
+    vsock.ack_features(
+        VirtioVsock::FEATURE_STREAM
+            | VirtioVsock::FEATURE_VERSION_1
+            | arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX,
+    );
+    // SAFETY: `mem` outlives `vsock` and is not moved while bound.
+    vsock.bind_ctx(DeviceCtx {
+        mem: Arc::new(unsafe {
+            arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0)
+        }),
+        raise_irq: Arc::new(|_| {}),
+    });
+    let qcfg = QueueConfig {
+        desc_addr: desc as u64,
+        avail_addr: avail as u64,
+        used_addr: used as u64,
+        size: 4,
+        ready: true,
+        gpa_base: 0,
+    };
+
+    assert!(vsock.post_transport_reset(&qcfg));
+    // `avail_event` sits immediately after `used.ring[size]` (`used + 4 + 8 * 4`).
+    let avail_event_off = used + 4 + 8 * 4;
+    let avail_event = u16::from_le_bytes([mem[avail_event_off], mem[avail_event_off + 1]]);
+    assert_eq!(avail_event, 1);
 }
 
 /// A restored device's manager continues at the checkpointed process's next

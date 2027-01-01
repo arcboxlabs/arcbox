@@ -305,9 +305,11 @@ impl DeviceManager {
                                     self.sync_irq_level(device_id);
                                 }
                             } else if device.info.device_type == DeviceType::VirtioVsock
-                                && queue_idx == 0
+                                && (queue_idx == 0 || queue_idx == 2)
                             {
-                                // Guest posted fresh RX buffers; wake the 0 Hz vsock-io worker.
+                                // Guest posted fresh RX buffers (queue 0) or refilled the
+                                // event queue (queue 2, clearing post-restore TRANSPORT_RESET);
+                                // wake the 0 Hz vsock-io worker.
                                 self.wake_vsock_rx();
                             } else if device.info.device_type == DeviceType::VirtioConsole
                                 && queue_idx == 0

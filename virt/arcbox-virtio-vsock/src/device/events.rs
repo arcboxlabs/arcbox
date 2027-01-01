@@ -64,12 +64,27 @@ impl VirtioVsock {
         queue.push_used(chain.head_idx, if written { EVENT_SIZE as u32 } else { 0 });
         if written {
             let avail_idx = qcfg.avail_addr as usize + 2;
+            let posted_at = ctx.mem.read_u16(avail_idx);
+            if event_idx {
+                // Request a guest kick when the guest refills the event queue
+                // after handling TRANSPORT_RESET, so the 0 Hz vsock worker can
+                // resume host→guest injection immediately.
+                queue.set_last_avail_idx(posted_at);
+                let _ = queue.enable_notification();
+            }
             self.pending_reset = Some(PendingReset {
                 avail_idx,
-                posted_at: ctx.mem.read_u16(avail_idx),
+                posted_at,
             });
         }
         written
+    }
+
+    /// Returns whether a posted `TRANSPORT_RESET` is still awaiting guest
+    /// acknowledgement (event queue refill).
+    #[must_use]
+    pub const fn has_pending_reset(&self) -> bool {
+        self.pending_reset.is_some()
     }
 
     /// Whether no posted TRANSPORT_RESET is still waiting for the guest.
