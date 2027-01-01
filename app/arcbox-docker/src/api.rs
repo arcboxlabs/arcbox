@@ -114,6 +114,10 @@ fn api_routes() -> Router<AppState> {
     Router::new()
         .merge(container_routes())
         .merge(network_routes())
+        .route(
+            "/volumes/create",
+            post(handlers::create_volume).fallback(proxy::proxy_fallback),
+        )
         .route("/build", post(handlers::build_image))
 }
 

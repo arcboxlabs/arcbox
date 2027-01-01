@@ -274,3 +274,88 @@ async fn create_container_rejects_oversized_body_with_413_before_proxying() {
             .is_some_and(|msg| msg.contains("exceeds"))
     );
 }
+
+#[tokio::test]
+async fn create_container_rejects_protected_bind_mounts_with_400_before_proxying() {
+    use crate::proxy::{GuestConnector, ProxyState};
+    use arcbox_core::{Config, Runtime};
+    use arcbox_engine::vm_lifecycle::VmLifecycleConfig;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    use std::sync::Arc;
+
+    struct NeverDialedConnector;
+    impl GuestConnector for NeverDialedConnector {
+        fn connect(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<hyper_util::rt::TokioIo<crate::proxy::GuestStream>>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { panic!("forbidden bind mount must never dial guest dockerd") })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("arcbox-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let symlink_into_data = tmp.path().join("escape-link");
+    std::os::unix::fs::symlink(&data_dir, &symlink_into_data).unwrap();
+
+    let runtime = Arc::new(
+        Runtime::with_vm_lifecycle_config(
+            Config::for_test(&data_dir),
+            VmLifecycleConfig {
+                skip_vm_check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let state = AppState {
+        runtime,
+        proxy: Arc::new(ProxyState::new(Arc::new(NeverDialedConnector))),
+    };
+
+    for forbidden_source in [
+        "/arcbox".to_owned(),
+        "/arcbox/share/system".to_owned(),
+        data_dir.display().to_string(),
+        symlink_into_data
+            .join("nonexistent/leaf")
+            .display()
+            .to_string(),
+    ] {
+        let create_uri = uri("/v1.51/containers/create");
+        let payload = serde_json::json!({
+            "Image": "alpine:latest",
+            "HostConfig": {
+                "Binds": [format!("{forbidden_source}:/mnt")]
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(&create_uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+
+        let err = create_container(State(state.clone()), OriginalUri(create_uri), req)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            StatusCode::BAD_REQUEST,
+            "{forbidden_source}"
+        );
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::BAD_REQUEST,
+            "{forbidden_source}"
+        );
+    }
+}

@@ -110,13 +110,177 @@ fn validate_create_body_rejects_invalid_json() {
 #[test]
 fn mount_policy_blocks_guest_and_host_arcbox_roots() {
     let policy = test_policy();
-    assert!(policy.validate_source("/arcbox").is_err());
-    assert!(policy.validate_source("/arcbox/bin").is_err());
-    assert!(policy.validate_source("/Users/me/.arcbox").is_err());
-    assert!(policy.validate_source("/Users/me/.config/arcbox").is_err());
-    assert!(policy.validate_source("/Users/me/project").is_ok());
+    for forbidden in [
+        "/arcbox",
+        "/arcbox/",
+        "/arcbox/bin/arcbox-agent",
+        "/arcbox/share/system",
+        "/Users/me/.arcbox",
+        "/Users/me/.arcbox/runtime/bin/docker",
+        "/Users/me/.config/arcbox",
+        "/Users/me/.config/arcbox/config.toml",
+        "~/.arcbox",
+        "~/.arcbox/ssh/id_ed25519",
+        "~/.config/arcbox",
+        "/Users/me/project/../.arcbox/data",
+        "/Users/me/project/../.config/arcbox",
+        "/Users/me/../../arcbox/runtime",
+        "/tmp/../arcbox",
+        "/tmp/../../arcbox/bin",
+        "../.arcbox",
+    ] {
+        let err = policy.validate_source(forbidden).unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{forbidden}"
+        );
+    }
+
+    for allowed in [
+        "/Users/me/project",
+        "/Users/me/project/src",
+        "/Users/me/.arcbox-backup",
+        "/Users/me/.config/arcbox-notes",
+        "/arcbox-other/work",
+        "/tmp/my-build-ctx",
+    ] {
+        assert!(policy.validate_source(allowed).is_ok(), "{allowed}");
+    }
     assert_eq!(
         guard::lexical_normalize(std::path::Path::new("/Users/me/../me/project")),
         PathBuf::from("/Users/me/project")
     );
+}
+
+#[test]
+fn mount_policy_catches_symlinks_dangling_targets_and_nonexistent_leaves() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let custom_data = tmp.path().join("custom-data-dir");
+    let dot_arcbox = home.join(".arcbox");
+    let project = home.join("project");
+    std::fs::create_dir_all(dot_arcbox.join("runtime")).unwrap();
+    std::fs::create_dir_all(&custom_data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    // Intentionally leave `home/.config/arcbox` uncreated initially to test dangling symlinks!
+
+    let policy = MountPolicy::new(custom_data.clone(), Some(home.clone()));
+
+    let links = tmp.path().join("links");
+    std::fs::create_dir_all(links.join("nested")).unwrap();
+
+    let to_dot_arcbox = links.join("to-dot-arcbox");
+    symlink(&dot_arcbox, &to_dot_arcbox).unwrap();
+
+    let to_custom_data = links.join("to-custom-data");
+    symlink(&custom_data, &to_custom_data).unwrap();
+
+    let to_uncreated_config = links.join("to-uncreated-config");
+    symlink(home.join(".config/arcbox"), &to_uncreated_config).unwrap();
+
+    let to_guest_arcbox = links.join("to-guest-arcbox");
+    symlink("/arcbox", &to_guest_arcbox).unwrap();
+
+    // Chained relative symlink: chain_a -> nested/chain_b -> ../../home/.arcbox
+    let chain_b = links.join("nested/chain_b");
+    symlink("../../home/.arcbox", &chain_b).unwrap();
+    let chain_a = links.join("chain_a");
+    symlink("nested/chain_b", &chain_a).unwrap();
+
+    // Symlink loop: loop_1 -> loop_2 -> loop_1
+    let loop_1 = links.join("loop_1");
+    let loop_2 = links.join("loop_2");
+    symlink(&loop_2, &loop_1).unwrap();
+    symlink(&loop_1, &loop_2).unwrap();
+
+    // Safe symlink to normal project directory
+    let to_project = links.join("to-project");
+    symlink(&project, &to_project).unwrap();
+
+    for forbidden in [
+        to_dot_arcbox.clone(),
+        to_dot_arcbox.join("nonexistent/deep/file.txt"),
+        to_custom_data.clone(),
+        to_custom_data.join("share/system/nonexistent"),
+        to_uncreated_config.clone(),
+        to_uncreated_config.join("config.toml"),
+        to_guest_arcbox.clone(),
+        to_guest_arcbox.join("bin/vm-agent"),
+        chain_a.clone(),
+        chain_a.join("future/subpath"),
+        loop_1,
+    ] {
+        let s = forbidden.to_string_lossy();
+        assert!(policy.validate_source(&s).is_err(), "must block {s}");
+    }
+
+    // Now create `~/.config/arcbox` on disk and verify canonicalize catches it too.
+    std::fs::create_dir_all(home.join(".config/arcbox")).unwrap();
+    assert!(
+        policy
+            .validate_source(&to_uncreated_config.join("sub/leaf").to_string_lossy())
+            .is_err()
+    );
+
+    // Normal project and symlink to normal project remain allowed.
+    assert!(policy.validate_source(&project.to_string_lossy()).is_ok());
+    assert!(
+        policy
+            .validate_source(&to_project.join("new-subdir").to_string_lossy())
+            .is_ok()
+    );
+}
+
+#[test]
+fn validate_bodies_cover_binds_mounts_volumes_and_case_variants() {
+    let policy = test_policy();
+
+    for bad_payload in [
+        serde_json::json!({"HostConfig": {"Binds": ["/arcbox:/mnt"]}}),
+        serde_json::json!({"hostconfig": {"binds": ["/Users/me/.arcbox/run:/mnt:ro"]}}),
+        serde_json::json!({"HostConfig": {"Mounts": [{"Type": "bind", "Source": "/Users/me/.config/arcbox", "Target": "/mnt"}]}}),
+        serde_json::json!({"HostConfig": {"Mounts": [{"type": "BIND", "src": "/arcbox/bin", "target": "/mnt"}]}}),
+        serde_json::json!({"HostConfig": {"Mounts": [{"Type": "volume", "Target": "/mnt", "VolumeOptions": {"DriverConfig": {"Options": {"type": "none", "o": "bind", "device": "/arcbox"}}}}]}}),
+        serde_json::json!({"Volumes": {"/arcbox:/mnt": {}}}),
+        serde_json::json!({"Volumes": {"/mnt": "/Users/me/.arcbox"}}),
+        serde_json::json!({"Volumes": {"/mnt": {"Source": "/Users/me/.config/arcbox"}}}),
+    ] {
+        let bytes = Bytes::from(serde_json::to_vec(&bad_payload).unwrap());
+        let err = validate_and_rewrite_create_body(bytes, &policy).unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{bad_payload}"
+        );
+    }
+
+    // Standard anonymous container volumes and named volumes remain allowed.
+    let good_payload = serde_json::json!({
+        "Image": "postgres:16",
+        "Volumes": {
+            "/var/lib/postgresql/data": {},
+            "/data": {}
+        },
+        "HostConfig": {
+            "Binds": ["pgdata:/var/lib/postgresql/data", "/Users/me/project:/workspace:rw"]
+        }
+    });
+    let bytes = Bytes::from(serde_json::to_vec(&good_payload).unwrap());
+    assert!(validate_and_rewrite_create_body(bytes, &policy).is_ok());
+
+    // Volume create DriverOpts.device is also guarded, while empty/normal volume creates pass.
+    assert!(validate_and_rewrite_volume_create_body(Bytes::new(), &policy).is_ok());
+    let ok_vol = Bytes::from(br#"{"Name":"myvol","Driver":"local"}"#.to_vec());
+    assert!(validate_and_rewrite_volume_create_body(ok_vol, &policy).is_ok());
+    for bad_vol in [
+        serde_json::json!({"Name": "pwn", "DriverOpts": {"type": "none", "o": "bind", "device": "/arcbox"}}),
+        serde_json::json!({"Name": "pwn", "driveropts": {"device": "/Users/me/.arcbox"}}),
+    ] {
+        let bytes = Bytes::from(serde_json::to_vec(&bad_vol).unwrap());
+        let err = validate_and_rewrite_volume_create_body(bytes, &policy).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
 }

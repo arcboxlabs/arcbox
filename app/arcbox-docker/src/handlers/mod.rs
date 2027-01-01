@@ -10,6 +10,7 @@ mod container;
 mod identity;
 mod network;
 mod proxying;
+mod volume;
 
 pub(crate) use admission::require_amd64_runtime;
 pub(crate) use identity::extract_container_id;
@@ -24,6 +25,7 @@ pub(crate) use container::{
     start_container, stop_container,
 };
 pub(crate) use network::{network_connect, network_disconnect};
+pub(crate) use volume::create_volume;
 
 pub use container::extract_container_dns_info;
 pub use container::extract_container_name;

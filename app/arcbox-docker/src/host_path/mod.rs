@@ -110,6 +110,44 @@ pub fn validate_and_rewrite_create_body(body: Bytes, policy: &MountPolicy) -> Re
     }
 }
 
+/// Validates and rewrites local bind-volume `DriverOpts` in a
+/// `POST /volumes/create` JSON body.
+pub fn validate_and_rewrite_volume_create_body(body: Bytes, policy: &MountPolicy) -> Result<Bytes> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(body);
+    }
+    let mut root: Value = serde_json::from_slice(&body).map_err(|err| {
+        DockerError::BadRequest(format!("invalid volume create JSON body: {err}"))
+    })?;
+    let Some(obj) = root.as_object_mut() else {
+        return Err(DockerError::BadRequest(
+            "volume create request body must be a JSON object".into(),
+        ));
+    };
+
+    let mut has_driver_opts = false;
+    for (key, value) in obj.iter_mut() {
+        if key.eq_ignore_ascii_case("DriverOpts") || key.eq_ignore_ascii_case("Options") {
+            has_driver_opts = true;
+            if let Some(opts) = value.as_object_mut() {
+                validate_driver_options(opts, policy)?;
+            } else if !value.is_null() {
+                return Err(DockerError::BadRequest(
+                    "volume DriverOpts must be a JSON object".into(),
+                ));
+            }
+        }
+    }
+
+    if has_driver_opts {
+        serde_json::to_vec(&root)
+            .map(Bytes::from)
+            .map_err(|err| DockerError::Server(format!("encode volume create body: {err}")))
+    } else {
+        Ok(body)
+    }
+}
+
 fn validate_host_config(host_config: &mut Value, policy: &MountPolicy) -> Result<()> {
     if host_config.is_null() {
         return Ok(());
