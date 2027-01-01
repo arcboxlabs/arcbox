@@ -152,6 +152,9 @@ impl VirtioNet {
                     if !scratch.segment_super_frame(host_fd, queue.mem(), &hdr, mtu)
                         && scratch.super_frame.len() > VirtioNetHeader::SIZE
                     {
+                        if needs_csum {
+                            finalize(&mut scratch.super_frame);
+                        }
                         let raw_len = scratch.super_frame.len() - VirtioNetHeader::SIZE;
                         scratch.ensure_arena_room(host_fd, queue.mem(), raw_len);
                         let off = scratch.arena.len();
