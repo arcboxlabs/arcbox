@@ -723,14 +723,11 @@ impl TcpBridge {
         })
     }
 
-    /// Returns true when periodic timer ticks (`poll_handshakes` / RTO /
-    /// zero-window persist / half-close / abandoned expiry) have pending work.
+    /// Returns true when 200 ms-class TCP timers (handshake retransmission,
+    /// download RTO, or zero-window persist) are armed.
     #[must_use]
-    pub fn has_pending_timers(&self) -> bool {
-        if !self.handshake_conns.is_empty() || !self.abandoned_conns.is_empty() {
-            return true;
-        }
-        if self.needs_fast_poll() {
+    pub fn has_retransmit_timers(&self) -> bool {
+        if !self.handshake_conns.is_empty() {
             return true;
         }
         self.fast_path_conns.values().any(|conn| {
@@ -745,6 +742,13 @@ impl TcpBridge {
                 || conn.window_stalled_at.is_some()
                 || send_budget(sent, acked, win) == 0
         })
+    }
+
+    /// Returns true when periodic timer ticks (`poll_handshakes` / RTO /
+    /// zero-window persist / half-close / abandoned expiry) have pending work.
+    #[must_use]
+    pub fn has_pending_timers(&self) -> bool {
+        !self.abandoned_conns.is_empty() || self.needs_fast_poll() || self.has_retransmit_timers()
     }
 }
 

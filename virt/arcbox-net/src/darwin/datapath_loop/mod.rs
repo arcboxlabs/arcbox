@@ -328,8 +328,17 @@ impl NetworkDatapath {
         let mut fastpath_tick = tokio::time::interval(Duration::from_millis(20));
         fastpath_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Retransmit cadence for 200 ms-class TCP timers (handshake retries,
+        // download RTO, zero-window persist) when `fastpath_tick` is inactive
+        // (e.g. inline-owned flows, host-EOF tails, or idle-loop handshakes),
+        // so 200 ms timers are not quantized to the 1 s `timer_wheel_tick`.
+        // Gated to 0 Hz when idle or when all flows are quiescent.
+        let mut retransmit_tick = tokio::time::interval(Duration::from_millis(100));
+        retransmit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         let mut prev_retry = false;
         let mut prev_fast_poll = false;
+        let mut prev_retransmit_tick = false;
         let mut prev_timer_tick = false;
         let mut prev_maintenance = false;
 
@@ -339,6 +348,7 @@ impl NetworkDatapath {
             let awaits_writable = guest_tx.awaits_writable();
             let awaits_retry = guest_tx.awaits_retry();
             let needs_fast_poll = tcp_bridge.needs_fast_poll();
+            let needs_retransmit_tick = !needs_fast_poll && tcp_bridge.has_retransmit_timers();
             let needs_timer_tick = !timer_wheel.is_empty() || tcp_bridge.has_pending_timers();
             let needs_maintenance =
                 egress.has_active_flows() || !tcp_bridge.is_idle() || guest_tx.has_backlog();
@@ -349,6 +359,9 @@ impl NetworkDatapath {
             if needs_fast_poll && !prev_fast_poll {
                 fastpath_tick.reset();
             }
+            if needs_retransmit_tick && !prev_retransmit_tick {
+                retransmit_tick.reset();
+            }
             if needs_timer_tick && !prev_timer_tick {
                 timer_wheel_tick.reset();
             }
@@ -357,6 +370,7 @@ impl NetworkDatapath {
             }
             prev_retry = awaits_retry;
             prev_fast_poll = needs_fast_poll;
+            prev_retransmit_tick = needs_retransmit_tick;
             prev_timer_tick = needs_timer_tick;
             prev_maintenance = needs_maintenance;
 
@@ -526,6 +540,10 @@ impl NetworkDatapath {
                 // so poll_handshakes() in the common tail emits the SYN-ACK
                 // right away.
                 () = handshake_waker.notified() => {}
+
+                // Bounded 200 ms-class retry latency when fastpath_tick is off
+                // (inline flows, host-EOF tails, or idle-loop handshakes).
+                _ = retransmit_tick.tick(), if needs_retransmit_tick => {}
 
                 // Bounded first-byte latency for polled fast-path sockets;
                 // gated on active pollable work so quiescent/inline flows run at 0 Hz.

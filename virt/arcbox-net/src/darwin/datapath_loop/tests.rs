@@ -928,3 +928,62 @@ async fn local_and_cached_dns_replies_send_inline_without_spawning() {
         Some("cached.example.com")
     );
 }
+
+#[tokio::test]
+async fn handshake_retransmit_fires_without_waiting_for_one_second_timer_wheel() {
+    use arcbox_packet::ethernet::{SynParams, build_tcp_syn_frame};
+    use std::time::Instant;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _accept = tokio::spawn(async move {
+        let _ = listener.accept().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let cancel = CancellationToken::new();
+    let (datapath, guest) = fixture(&cancel);
+    let running = tokio::spawn(datapath.run());
+
+    let syn = build_tcp_syn_frame(&SynParams {
+        src_ip: GUEST_IP,
+        dst_ip: GATEWAY_IP,
+        src_port: 49200,
+        dst_port: port,
+        seq: 1000,
+        src_mac: GUEST_MAC,
+        dst_mac: GATEWAY_MAC,
+        mss: 1460,
+        wscale: None,
+        sack_permitted: false,
+    });
+    assert_eq!(fd_write(guest.as_raw_fd(), &syn).unwrap(), syn.len());
+
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), guest.recv(&mut buf))
+        .await
+        .expect("initial SYN-ACK")
+        .unwrap();
+    assert_eq!(buf[14 + 20 + 13] & 0x12, 0x12);
+    assert!(n >= 54);
+
+    // Do not send the completing ACK: the 200 ms handshake retransmit must
+    // fire via the 100 ms retransmit_tick well before the 1 s timer_wheel_tick.
+    let started = Instant::now();
+    let n2 = tokio::time::timeout(Duration::from_millis(700), guest.recv(&mut buf))
+        .await
+        .expect("SYN-ACK retransmit must fire well under 1 s")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(buf[14 + 20 + 13] & 0x12, 0x12);
+    assert!(n2 >= 54);
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(700),
+        "expected ~200-300 ms handshake retransmit, got {elapsed:?}"
+    );
+
+    cancel.cancel();
+    running.await.unwrap().unwrap();
+}
