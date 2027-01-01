@@ -683,4 +683,49 @@ mod tests {
             std::fs::metadata(root.join("data.ext4")).unwrap().ino()
         );
     }
+
+    #[tokio::test]
+    async fn link_or_copy_hard_links_across_symlinked_chroot_base_and_remove_preserves_link() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("sandbox");
+        let jail_backing = data_dir.join("jail");
+        let chroot_base = dir.path().join("jail");
+        let snap_mem = data_dir.join("snapshots/vm-0/snap-1/mem");
+        std::fs::create_dir_all(&jail_backing).unwrap();
+        std::fs::create_dir_all(snap_mem.parent().unwrap()).unwrap();
+        std::fs::write(&snap_mem, b"snapshot-memory").unwrap();
+        std::os::unix::fs::symlink(&jail_backing, &chroot_base).unwrap();
+
+        let root = chroot_root("/run/arcbox/runtime/bin/firecracker", &chroot_base, "box-1");
+        let dst = root.join("snapshots/snap-1/mem");
+        tokio::fs::create_dir_all(dst.parent().unwrap())
+            .await
+            .unwrap();
+
+        // With uid=0/gid=0 on the same filesystem, `link_or_copy_for_jailer`
+        // must take the zero-copy `hard_link` fast path without reaching the
+        // copy + `chown(0, 0)` fallback.
+        link_or_copy_for_jailer(&snap_mem, &dst, 0, 0)
+            .await
+            .unwrap();
+        let src_meta = std::fs::metadata(&snap_mem).unwrap();
+        let dst_meta = std::fs::metadata(&dst).unwrap();
+        assert_eq!(src_meta.ino(), dst_meta.ino());
+        assert_eq!(src_meta.nlink(), 2);
+
+        // Removing the VM's jail removes only `{chroot_base}/firecracker/{id}`,
+        // leaving the chroot-base symlink, its backing dir, and the source
+        // snapshot inode intact.
+        let jail = Jail {
+            root,
+            uid: 0,
+            gid: 0,
+        };
+        jail.remove().await.unwrap();
+        assert_eq!(std::fs::read_link(&chroot_base).unwrap(), jail_backing);
+        assert!(jail_backing.is_dir());
+        assert_eq!(std::fs::metadata(&snap_mem).unwrap().nlink(), 1);
+    }
 }
