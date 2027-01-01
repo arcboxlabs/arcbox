@@ -84,4 +84,8 @@ pub struct CachedSnapshot {
 pub struct CatalogIndex {
     /// Cached snapshots keyed by `snapshot_id`.
     pub entries: HashMap<String, CachedSnapshot>,
+    /// Last synchronized stamp of `{data_dir}/snapshots`.
+    pub root_stamp: Option<FileStamp>,
+    /// Last synchronized stamp of each `{data_dir}/snapshots/{vm_id}` directory.
+    pub vm_stamps: HashMap<String, FileStamp>,
 }

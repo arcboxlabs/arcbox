@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -348,6 +348,8 @@ impl PendingSnapshot<'_> {
                     meta_stamp,
                 },
             );
+            index.vm_stamps.remove(&self.vm_id);
+            index.root_stamp = None;
         }
         let owner = published.parent().expect("snapshot directory has an owner");
         sync_dir(owner).map_err(|error| {
@@ -468,6 +470,7 @@ impl SnapshotCatalog {
     /// List all snapshots for a VM, sorted by creation time (oldest first).
     pub fn list(&self, vm_id: &str) -> Result<Vec<SnapshotInfo>> {
         validate_snapshot_id(vm_id)?;
+        self.sync_vm_dir(vm_id)?;
         let mut entries: Vec<SnapshotInfo> = self
             .read_index()
             .entries
@@ -508,7 +511,9 @@ impl SnapshotCatalog {
                         return Ok(meta);
                     }
                     Err(err) => {
-                        self.write_index().entries.remove(snapshot_id);
+                        let mut index = self.write_index();
+                        index.entries.remove(snapshot_id);
+                        index.vm_stamps.remove(vm_id);
                         return Err(err);
                     }
                 },
@@ -521,6 +526,7 @@ impl SnapshotCatalog {
                     {
                         index.entries.remove(snapshot_id);
                     }
+                    index.vm_stamps.remove(vm_id);
                     return Err(SnapshotError::Snapshot(format!(
                         "snapshot {snapshot_id} not found for VM {vm_id}"
                     )));
@@ -548,6 +554,7 @@ impl SnapshotCatalog {
     /// stamp-coherent metadata index.
     #[must_use]
     pub fn find_latest_by_label(&self, key: &str, value: &str) -> Option<SnapshotMeta> {
+        let _ = self.sync_all();
         self.read_index()
             .entries
             .values()
@@ -601,6 +608,7 @@ impl SnapshotCatalog {
                 {
                     index.entries.remove(snapshot_id);
                 }
+                index.vm_stamps.remove(vm_id);
                 return Err(SnapshotError::Snapshot(format!(
                     "snapshot {snapshot_id} not found for VM {vm_id}"
                 )));
@@ -613,6 +621,8 @@ impl SnapshotCatalog {
             {
                 index.entries.remove(snapshot_id);
             }
+            index.vm_stamps.remove(vm_id);
+            index.root_stamp = None;
         }
         sync_dir(&self.vm_dir(vm_id))?;
         info!(snapshot_id, vm_id, "snapshot deleted");
@@ -693,7 +703,9 @@ impl SnapshotCatalog {
                         return Ok(meta);
                     }
                     Err(err) => {
-                        self.write_index().entries.remove(snapshot_id);
+                        let mut index = self.write_index();
+                        index.entries.remove(snapshot_id);
+                        index.vm_stamps.remove(vm_id);
                         return Err(err);
                     }
                 },
@@ -706,6 +718,7 @@ impl SnapshotCatalog {
                     {
                         index.entries.remove(snapshot_id);
                     }
+                    index.vm_stamps.remove(vm_id);
                 }
             }
         }
@@ -744,6 +757,7 @@ impl SnapshotCatalog {
     /// List all snapshots across every owner directory from the stamp-coherent
     /// metadata index, sorted by creation time.
     pub fn list_all(&self) -> Result<Vec<SnapshotInfo>> {
+        self.sync_all()?;
         let mut all: Vec<SnapshotInfo> = self
             .read_index()
             .entries
@@ -814,36 +828,179 @@ impl SnapshotCatalog {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn populate_index_best_effort(&self) {
-        if let Err(error) = reject_symlink(&self.root) {
-            warn!(path = %self.root.display(), %error, "refusing symlinked snapshot catalog root");
-            return;
+    fn sync_vm_dir(&self, vm_id: &str) -> Result<()> {
+        validate_snapshot_id(vm_id)?;
+        reject_symlink(&self.root)?;
+        let vm_dir = self.vm_dir(vm_id);
+        let Some(vm_stamp) = FileStamp::probe(&vm_dir)? else {
+            let mut index = self.write_index();
+            index.vm_stamps.remove(vm_id);
+            index.entries.retain(|_, c| c.meta.vm_id != vm_id);
+            return Ok(());
+        };
+
+        let known_vm_stamp = self.read_index().vm_stamps.get(vm_id).copied();
+        if known_vm_stamp == Some(vm_stamp) {
+            let cached_for_vm: Vec<(String, FileStamp)> = self
+                .read_index()
+                .entries
+                .iter()
+                .filter(|(_, c)| c.meta.vm_id == vm_id)
+                .map(|(id, c)| (id.clone(), c.meta_stamp))
+                .collect();
+            for (snap_id, expected_stamp) in cached_for_vm {
+                let snap_dir = self.snapshot_dir(vm_id, &snap_id);
+                let meta_file = Self::meta_path(&snap_dir);
+                match FileStamp::probe(&meta_file)? {
+                    Some(stamp) if stamp == expected_stamp => {}
+                    Some(_) => match self.read_meta_stamped(vm_id, &snap_id, &snap_dir) {
+                        Ok(fresh) => {
+                            self.write_index().entries.insert(snap_id, fresh);
+                        }
+                        Err(err) => {
+                            let mut index = self.write_index();
+                            index.entries.remove(&snap_id);
+                            index.vm_stamps.remove(vm_id);
+                            return Err(err);
+                        }
+                    },
+                    None => {
+                        let mut index = self.write_index();
+                        index.entries.remove(&snap_id);
+                        index.vm_stamps.remove(vm_id);
+                        return Err(SnapshotError::from(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("missing {}", meta_file.display()),
+                        )));
+                    }
+                }
+            }
+            return Ok(());
         }
+
+        let mut seen_ids = HashSet::new();
+        let mut updates = Vec::new();
+        for entry in std::fs::read_dir(&vm_dir).map_err(SnapshotError::from)? {
+            let entry = entry.map_err(SnapshotError::from)?;
+            let path = entry.path();
+            reject_symlink(&path)?;
+            if !is_catalog_entry(&path) {
+                continue;
+            }
+            let snap_id = entry.file_name().to_string_lossy().into_owned();
+            validate_snapshot_id(&snap_id)?;
+            let meta_file = Self::meta_path(&path);
+            let current_stamp = FileStamp::probe(&meta_file)?;
+            let unchanged = self
+                .read_index()
+                .entries
+                .get(&snap_id)
+                .is_some_and(|c| c.meta.vm_id == vm_id && Some(c.meta_stamp) == current_stamp);
+            if !unchanged {
+                updates.push(self.read_meta_stamped(vm_id, &snap_id, &path)?);
+            }
+            seen_ids.insert(snap_id);
+        }
+
+        let mut index = self.write_index();
+        index
+            .entries
+            .retain(|id, c| c.meta.vm_id != vm_id || seen_ids.contains(id));
+        for fresh in updates {
+            index.entries.insert(fresh.meta.id.clone(), fresh);
+        }
+        index.vm_stamps.insert(vm_id.to_owned(), vm_stamp);
+        Ok(())
+    }
+
+    fn sync_all(&self) -> Result<()> {
+        let Some(root_stamp) = FileStamp::probe(&self.root)? else {
+            let mut index = self.write_index();
+            index.entries.clear();
+            index.vm_stamps.clear();
+            index.root_stamp = None;
+            return Ok(());
+        };
+
+        let known_root = self.read_index().root_stamp;
+        let vm_ids: Vec<String> = if known_root == Some(root_stamp) {
+            self.read_index().vm_stamps.keys().cloned().collect()
+        } else {
+            let mut live_vms = HashSet::new();
+            for entry in std::fs::read_dir(&self.root).map_err(SnapshotError::from)? {
+                let entry = entry.map_err(SnapshotError::from)?;
+                let vm_path = entry.path();
+                reject_symlink(&vm_path)?;
+                if !vm_path.is_dir() {
+                    continue;
+                }
+                let vm_id = entry.file_name().to_string_lossy().into_owned();
+                validate_snapshot_id(&vm_id)?;
+                live_vms.insert(vm_id);
+            }
+            {
+                let mut index = self.write_index();
+                index.vm_stamps.retain(|vm, _| live_vms.contains(vm));
+                index
+                    .entries
+                    .retain(|_, c| live_vms.contains(&c.meta.vm_id));
+            }
+            live_vms.into_iter().collect()
+        };
+
+        for vm_id in &vm_ids {
+            self.sync_vm_dir(vm_id)?;
+        }
+        if known_root != Some(root_stamp) {
+            self.write_index().root_stamp = Some(root_stamp);
+        }
+        Ok(())
+    }
+
+    fn populate_index_best_effort(&self) {
+        let root_stamp = match FileStamp::probe(&self.root) {
+            Ok(Some(stamp)) => stamp,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(path = %self.root.display(), %error, "refusing symlinked snapshot catalog root");
+                return;
+            }
+        };
         let Ok(vms) = std::fs::read_dir(&self.root) else {
             return;
         };
         let mut loaded = CatalogIndex::default();
+        let mut all_clean = true;
         for vm in vms.flatten() {
             let vm_path = vm.path();
-            if let Err(error) = reject_symlink(&vm_path) {
-                warn!(path = %vm_path.display(), %error, "skipping symlinked VM directory in snapshot catalog");
-                continue;
-            }
+            let vm_stamp = match FileStamp::probe(&vm_path) {
+                Ok(Some(stamp)) => stamp,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(path = %vm_path.display(), %error, "skipping symlinked VM directory in snapshot catalog");
+                    all_clean = false;
+                    continue;
+                }
+            };
             if !vm_path.is_dir() {
                 continue;
             }
             let vm_id = vm.file_name().to_string_lossy().into_owned();
             if let Err(error) = validate_snapshot_id(&vm_id) {
                 warn!(vm_id, %error, "skipping invalid VM directory name in snapshot catalog");
+                all_clean = false;
                 continue;
             }
             let Ok(entries) = std::fs::read_dir(&vm_path) else {
+                all_clean = false;
                 continue;
             };
+            let mut vm_clean = true;
             for entry in entries.flatten() {
                 let snap_dir = entry.path();
                 if let Err(error) = reject_symlink(&snap_dir) {
                     warn!(path = %snap_dir.display(), %error, "skipping symlinked snapshot directory");
+                    vm_clean = false;
                     continue;
                 }
                 if !is_catalog_entry(&snap_dir) {
@@ -861,23 +1018,37 @@ impl SnapshotCatalog {
                             %error,
                             "skipping corrupt or invalid snapshot record during catalog load"
                         );
+                        vm_clean = false;
                     }
                 }
             }
+            if vm_clean {
+                loaded.vm_stamps.insert(vm_id, vm_stamp);
+            } else {
+                all_clean = false;
+            }
+        }
+        if all_clean {
+            loaded.root_stamp = Some(root_stamp);
         }
         *self.write_index() = loaded;
     }
 
     fn scan_disk_strict(&self) -> Result<CatalogIndex> {
-        reject_symlink(&self.root)?;
-        if !self.root.exists() {
+        let Some(root_stamp) = FileStamp::probe(&self.root)? else {
             return Ok(CatalogIndex::default());
-        }
-        let mut loaded = CatalogIndex::default();
+        };
+        let mut loaded = CatalogIndex {
+            entries: HashMap::new(),
+            root_stamp: Some(root_stamp),
+            vm_stamps: HashMap::new(),
+        };
         for vm in std::fs::read_dir(&self.root).map_err(SnapshotError::from)? {
             let vm = vm.map_err(SnapshotError::from)?;
             let vm_dir = vm.path();
-            reject_symlink(&vm_dir)?;
+            let Some(vm_stamp) = FileStamp::probe(&vm_dir)? else {
+                continue;
+            };
             if !vm_dir.is_dir() {
                 continue;
             }
@@ -894,6 +1065,7 @@ impl SnapshotCatalog {
                 let cached = self.read_meta_stamped(&vm_id, &snap_id, &snap_dir)?;
                 loaded.entries.insert(cached.meta.id.clone(), cached);
             }
+            loaded.vm_stamps.insert(vm_id, vm_stamp);
         }
         Ok(loaded)
     }
@@ -1514,6 +1686,14 @@ mod tests {
             catalog_a.get("vm-1", &warm_a.id).unwrap().name.as_deref(),
             Some("initial")
         );
+        assert_eq!(catalog_a.list("vm-1").unwrap().len(), 1);
+        assert_eq!(
+            catalog_a
+                .find_latest_by_label("arcbox.warm_key", "key-1")
+                .unwrap()
+                .id,
+            warm_a.id
+        );
 
         let warm_b = publish(
             &catalog_b,
@@ -1523,7 +1703,7 @@ mod tests {
                 ..draft()
             },
         );
-        assert_eq!(catalog_a.find_by_id(&warm_b.id).unwrap().vm_id, "vm-2");
+        assert_eq!(catalog_a.list_all().unwrap().len(), 2);
 
         // Overwrite meta.json in place on disk: stamp change triggers re-read.
         let meta_a_path = SnapshotCatalog::meta_path(&catalog_a.snapshot_dir("vm-1", &warm_a.id));
@@ -1539,12 +1719,15 @@ mod tests {
             Some("mutated-on-disk")
         );
 
-        // Delete via catalog_b: catalog_a evicts stale cache entry on lookup.
+        // Delete via catalog_b: catalog_a evicts stale cache entry on lookup/list.
         catalog_b.delete("vm-1", &warm_a.id).unwrap();
         assert!(catalog_a.get("vm-1", &warm_a.id).is_err());
         assert!(catalog_a.find_by_id(&warm_a.id).is_err());
+        assert_eq!(catalog_a.list("vm-1").unwrap().len(), 0);
+        assert_eq!(catalog_a.list_all().unwrap().len(), 1);
 
         catalog_b.delete_by_id(&warm_b.id).unwrap();
         assert!(catalog_a.find_by_id(&warm_b.id).is_err());
+        assert_eq!(catalog_a.list_all().unwrap().len(), 0);
     }
 }
