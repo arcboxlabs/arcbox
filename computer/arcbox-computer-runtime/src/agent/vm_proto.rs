@@ -181,14 +181,29 @@ fn relay_blocking(
     std::thread::Builder::new()
         .name("vsock-relay-in".into())
         .spawn(move || {
-            drop(std::io::copy(&mut guest_rx, &mut near_tx));
+            if let Err(err) = std::io::copy(&mut guest_rx, &mut near_tx) {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    tracing::debug!(error = %err, "vsock-relay-in peer closed before guest EOF");
+                } else {
+                    warn!(error = %err, kind = ?err.kind(), "vsock-relay-in copy failed");
+                }
+            }
             drop(near_tx.shutdown(Shutdown::Write));
             drop(guest_rx.shutdown(Shutdown::Both));
         })?;
     std::thread::Builder::new()
         .name("vsock-relay-out".into())
         .spawn(move || {
-            drop(std::io::copy(&mut near_rx, &mut guest_tx));
+            if let Err(err) = std::io::copy(&mut near_rx, &mut guest_tx) {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
+                ) {
+                    tracing::debug!(error = %err, "vsock-relay-out peer closed");
+                } else {
+                    warn!(error = %err, kind = ?err.kind(), "vsock-relay-out copy failed");
+                }
+            }
             drop(guest_tx.shutdown(Shutdown::Write));
         })?;
     Ok(client)
@@ -369,6 +384,11 @@ mod tests {
         let vsock = ScriptedVsock::new([Err(refused()), Err(refused()), Ok(IoMode::Async)]);
         connect_to_port(&vsock, AGENT_PORT).await.unwrap();
         assert_eq!(vsock.dials(), 3);
+
+        // HV dials use IoMode::Blocking and must retry ConnectionRefused identically to VZ.
+        let hv_vsock = ScriptedVsock::new([Err(refused()), Err(refused()), Ok(IoMode::Blocking)]);
+        connect_to_port(&hv_vsock, AGENT_PORT).await.unwrap();
+        assert_eq!(hv_vsock.dials(), 3);
     }
 
     /// A VM frozen for a checkpoint is dialed again once it thaws — the
