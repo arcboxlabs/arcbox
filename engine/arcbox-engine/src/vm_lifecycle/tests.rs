@@ -431,3 +431,46 @@ async fn invalid_storage_pair_creates_a_hold_before_any_vm_boot() {
         assert_eq!(std::fs::read(&metadata).ok(), original_metadata);
     }
 }
+
+#[tokio::test]
+async fn closed_agent_scope_aborts_lifecycle_boot_without_creating_vm() {
+    let directory = tempfile::tempdir().unwrap();
+    let (machines, lifecycle) = storage_test_lifecycle(directory.path());
+    machines.close_agent_connections().unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(2), lifecycle.ensure_ready())
+        .await
+        .expect("closed agent scope must abort lifecycle boot immediately")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("socket scope is closed"),
+        "{error}"
+    );
+    assert!(machines.get(DEFAULT_MACHINE_NAME).is_none());
+}
+
+#[tokio::test]
+async fn probe_agent_stops_retrying_when_agent_scope_closes_mid_probe() {
+    let directory = tempfile::tempdir().unwrap();
+    let (machines, lifecycle) = storage_test_lifecycle(directory.path());
+    let shared = Arc::clone(&lifecycle.shared);
+
+    let closer = Arc::clone(&machines);
+    let close_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        closer.close_agent_connections().unwrap();
+    });
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        shared.probe_agent(Duration::from_secs(60), false),
+    )
+    .await
+    .expect("closing agent scope must stop probe_agent without waiting for its 60s timeout")
+    .unwrap_err();
+    close_task.await.unwrap();
+    assert!(
+        error.to_string().contains("socket scope is closed"),
+        "{error}"
+    );
+}

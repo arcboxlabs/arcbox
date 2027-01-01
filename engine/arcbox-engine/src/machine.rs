@@ -1304,6 +1304,20 @@ impl MachineManager {
         self.agent_connections.close().map_err(EngineError::from)
     }
 
+    /// Returns an error once [`Self::close_agent_connections`] has closed
+    /// operational agent admission.
+    ///
+    /// Readiness retry loops check this so host shutdown terminates them
+    /// immediately instead of retrying until their full startup deadline.
+    ///
+    /// # Errors
+    /// Returns an error if the operational agent socket scope is closed.
+    pub fn check_agent_connections_open(&self) -> Result<()> {
+        self.agent_connections
+            .check_open()
+            .map_err(EngineError::from)
+    }
+
     /// Connects to the machine's agent and pings it once.
     ///
     /// A ping is also a wall-clock sync: the request carries the host's
