@@ -32,6 +32,10 @@ impl Control {
     }
 
     /// Sends `request` and waits up to `deadline` for the answer. Blocks.
+    ///
+    /// Dropping the one-shot `conn` on return immediately after `wire::recv`
+    /// signals the VMM process's fd-handoff wait to release its copy of any
+    /// descriptor transferred via `SCM_RIGHTS`.
     pub fn call_blocking(
         &self,
         request: &Request,

@@ -13,12 +13,14 @@
 //! process's Tokio runtime through its handle.
 
 use std::fs::Permissions;
+use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use arcbox_vm_driver::{
     AfterCheckpoint, CheckpointKind, CheckpointOptions, ConsoleSpec, Error, PortForward, Result,
@@ -183,6 +185,11 @@ pub fn run(args: Args, runtime: &tokio::runtime::Runtime) -> std::io::Result<i32
     })
 }
 
+/// Maximum time [`Server::serve`] keeps a transferred descriptor open while
+/// waiting for the client to finish receiving it and close the one-shot
+/// control connection.
+const FD_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Server {
     fn serve(self: &Arc<Self>, conn: UnixStream) {
         let request = match wire::recv::<Request>(&conn) {
@@ -202,7 +209,12 @@ impl Server {
         };
         if let Err(e) = wire::send(&conn, &response, fd.as_ref().map(AsFd::as_fd)) {
             tracing::debug!("reply failed: {e}");
+            return;
         }
+        if fd.is_some() {
+            wait_for_fd_handoff(&conn, FD_HANDOFF_TIMEOUT);
+        }
+        drop(fd);
     }
 
     fn handle(self: &Arc<Self>, request: Request) -> Result<(Response, Option<OwnedFd>)> {
@@ -445,6 +457,53 @@ impl Server {
             .as_ref()
             .and_then(|vm| vm.forward.clone())
             .ok_or_else(|| absent("port forwarding"))
+    }
+}
+
+/// Waits until the peer closes the one-shot control connection (EOF) or
+/// `timeout` elapses, keeping any descriptor sent in the reply open in this
+/// process throughout.
+///
+/// On macOS XNU, closing the sender's last open descriptor for an `AF_UNIX`
+/// socket while it is still in flight in an `SCM_RIGHTS` control message
+/// leaves `fg_count == fg_msgcount == 1`. If `unp_gc()` runs during the
+/// window between `soreceive()` dequeueing the mbuf and `unp_externalize()`
+/// installing the descriptor in the receiver's table (triggered by closing
+/// the control socket or any concurrent `AF_UNIX` close on the host), XNU
+/// treats the socket as an unreachable cycle and flushes/disconnects its
+/// receive side (`SS_CANTRCVMORE`, clearing `SS_ISCONNECTED`), so the
+/// receiver immediately reads EOF (`0`) and `shutdown()` returns `ENOTCONN`
+/// while the peer end stays open.
+///
+/// Because [`crate::control::Control::call_blocking`] closes its control
+/// socket immediately after `wire::recv` returns (after `unp_externalize()`
+/// completes), waiting for EOF here preserves `fg_count > fg_msgcount` across
+/// the entire handoff without changing the wire protocol.
+fn wait_for_fd_handoff(conn: &UnixStream, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut byte = [0u8; 1];
+    let mut peer = conn;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_micros(1) {
+            tracing::debug!("timed out waiting for peer to close control socket after fd handoff");
+            return;
+        }
+        if conn.set_read_timeout(Some(remaining)).is_err() {
+            return;
+        }
+        match peer.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => {
+                // Unexpected trailing byte on a one-shot request connection;
+                // keep waiting for EOF up to `deadline`.
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                tracing::debug!("control socket fd handoff wait ended: {e}");
+                return;
+            }
+        }
     }
 }
 
@@ -745,5 +804,169 @@ mod tests {
             })),
             &EgressPolicy::Disabled,
         );
+    }
+
+    struct SocketpairHandle {
+        id: VmId,
+        events: broadcast::Sender<VmEvent>,
+        peer_tx: Mutex<std::sync::mpsc::Sender<UnixStream>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VmHandle for SocketpairHandle {
+        fn id(&self) -> &VmId {
+            &self.id
+        }
+        fn record(&self) -> VmRecord {
+            VmRecord {
+                id: self.id.clone(),
+                driver: crate::NAME.into(),
+                runtime_dir: PathBuf::new(),
+                process: None,
+            }
+        }
+        fn state(&self) -> VmState {
+            VmState::Running
+        }
+        fn events(&self) -> broadcast::Receiver<VmEvent> {
+            self.events.subscribe()
+        }
+        async fn shutdown(&self, _mode: ShutdownMode) -> Result<ExitStatus> {
+            Ok(ExitStatus::exited(0))
+        }
+        fn vsock(&self) -> Option<&dyn arcbox_vm_driver::Vsock> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arcbox_vm_driver::Vsock for SocketpairHandle {
+        async fn dial(&self, _port: u32) -> Result<arcbox_vm_driver::VsockConn> {
+            let (host, internal) = UnixStream::pair()?;
+            lock(&self.peer_tx).send(internal).unwrap();
+            Ok(arcbox_vm_driver::VsockConn {
+                fd: OwnedFd::from(host),
+                mode: arcbox_vm_driver::IoMode::Blocking,
+            })
+        }
+    }
+
+    #[test]
+    fn wait_for_fd_handoff_returns_immediately_on_peer_close() {
+        let (srv, cli) = UnixStream::pair().unwrap();
+        drop(cli);
+        let started = Instant::now();
+        wait_for_fd_handoff(&srv, Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "closed peer must release handoff immediately"
+        );
+    }
+
+    #[test]
+    fn wait_for_fd_handoff_respects_timeout_when_peer_stays_open() {
+        let (srv, _cli) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        wait_for_fd_handoff(&srv, Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(1),
+            "unexpected handoff timeout duration: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn serve_keeps_transferred_fd_open_until_peer_closes_under_unp_gc_churn() {
+        use std::io::Write as _;
+        use std::net::Shutdown;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let id = VmId::new("hv-scm-handoff").unwrap();
+        let (events_tx, _) = broadcast::channel(4);
+        let (peer_tx, peer_rx) = std::sync::mpsc::channel();
+        let (exit_tx, _exit_rx) = watch::channel(None);
+        let handle: Arc<dyn VmHandle> = Arc::new(SocketpairHandle {
+            id: id.clone(),
+            events: events_tx,
+            peer_tx: Mutex::new(peer_tx),
+        });
+        let server = Arc::new(Server {
+            id,
+            dir: PathBuf::new(),
+            driver: HvMachineDriver::new(None, None),
+            default_egress_policy: EgressPolicy::sandbox_restricted(),
+            active_egress_policy: Mutex::new(EgressPolicy::sandbox_restricted()),
+            runtime: rt.handle().clone(),
+            claimed: AtomicBool::new(true),
+            console: Mutex::new(ConsoleSpec::Off),
+            vm: Mutex::new(Some(Vm {
+                handle,
+                booted: Booted {
+                    state: VmState::Running,
+                    vsock: true,
+                    balloon: false,
+                    console: false,
+                    port_forward: false,
+                },
+                forward: None,
+            })),
+            watchers: Mutex::new(Vec::new()),
+            exit_tx,
+        });
+
+        // Churn unrelated AF_UNIX sockets concurrently to trigger XNU
+        // `unp_gc()` during the `SCM_RIGHTS` receive window.
+        let stop_churn = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_churn);
+        let churn = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let _ = UnixStream::pair();
+            }
+        });
+
+        for iter in 0..200 {
+            let (srv_conn, cli_conn) = UnixStream::pair().unwrap();
+            wire::send(&cli_conn, &Request::Dial(52), None).unwrap();
+            let srv = Arc::clone(&server);
+            let serve_thread = std::thread::spawn(move || srv.serve(srv_conn));
+
+            let (resp, fd) = wire::recv::<Response>(&cli_conn).unwrap();
+            // Closing the one-shot control connection mirrors
+            // `Control::call_blocking` and signals the server to release its
+            // copy of the transferred descriptor.
+            drop(cli_conn);
+            serve_thread.join().unwrap();
+
+            assert!(matches!(resp, Response::Fd), "iter {iter}: {resp:?}");
+            let mut rx = UnixStream::from(fd.expect("dial reply must carry fd"));
+            let mut internal = peer_rx.recv().unwrap();
+
+            rx.set_nonblocking(true).unwrap();
+            let mut probe = [0u8; 1];
+            match rx.read(&mut probe) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Ok(0) => {
+                    panic!("iter {iter}: received socket read premature EOF (XNU unp_gc race)")
+                }
+                other => panic!("iter {iter}: unexpected probe read: {other:?}"),
+            }
+
+            rx.set_nonblocking(false).unwrap();
+            rx.write_all(b"ping").unwrap();
+            let mut got = [0u8; 4];
+            internal.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"ping");
+            internal.write_all(b"pong").unwrap();
+            rx.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"pong");
+            rx.shutdown(Shutdown::Both)
+                .unwrap_or_else(|e| panic!("iter {iter}: shutdown failed (ENOTCONN?): {e}"));
+        }
+
+        stop_churn.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
     }
 }
