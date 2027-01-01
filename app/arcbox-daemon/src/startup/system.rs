@@ -133,6 +133,7 @@ async fn initialize(
     runtime: &Arc<Runtime>,
     assets: super::assets::PreparedAssets,
 ) -> Result<SystemServiceHandles> {
+    anyhow::ensure!(!ctx.shutdown.is_cancelled(), "System startup cancelled");
     // Checked before any asset download or disk image work it would waste.
     // An Apple silicon Mac without hardware virtualization still boots it,
     // on QEMU.
@@ -150,6 +151,7 @@ async fn initialize(
     assets
         .prepare_system(runtime.config(), &ctx.setup_state)
         .await?;
+    anyhow::ensure!(!ctx.shutdown.is_cancelled(), "System startup cancelled");
     if ctx.container_network_lease_slot.get().is_none()
         && let Some(lease) = super::ContainerNetworkLease::acquire(runtime.config().container.cidr)?
     {
@@ -425,5 +427,27 @@ mod tests {
         ));
         release.send(()).unwrap();
         joining.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initialize_aborts_immediately_when_shutdown_is_cancelled() {
+        let (_directory, ctx, runtime) = fixture(true).await;
+        let assets = super::super::assets::prepare(runtime.config())
+            .await
+            .unwrap();
+        ctx.shutdown.cancel();
+
+        let Err(error) =
+            tokio::time::timeout(Duration::from_secs(1), initialize(&ctx, &runtime, assets))
+                .await
+                .expect("cancelled shutdown must abort System initialization immediately")
+        else {
+            panic!("cancelled shutdown must not initialize System services");
+        };
+        assert!(
+            error.to_string().contains("System startup cancelled"),
+            "{error}"
+        );
+        assert!(ctx.shared_runtime.get().is_none());
     }
 }

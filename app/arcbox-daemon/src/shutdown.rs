@@ -14,6 +14,7 @@
 mod tests;
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -328,18 +329,61 @@ async fn cleanup_container_route(lease: Option<&crate::startup::ContainerNetwork
     }
 }
 
+fn remove_socket_file(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            warn!("Failed to remove socket {}: {}", path.display(), e);
+        }
+    }
+}
+
 fn remove_sockets(ctx: &DaemonContext) {
     for path in [&ctx.layout.docker_socket, &ctx.layout.grpc_socket] {
-        if let Err(e) = std::fs::remove_file(path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!("Failed to remove socket {}: {}", path.display(), e);
-            }
-        }
+        remove_socket_file(path);
     }
 
     // daemon.lock is deliberately kept on disk — the flock is released
     // automatically when the process exits, and the next daemon reuses the
     // file. Removing it would race with a concurrent startup.
+}
+
+/// Removes only the sockets this daemon actually bound during startup.
+fn remove_bound_sockets(handles: &StartupHandles) {
+    for slot in [&handles.bound_docker_socket, &handles.bound_grpc_socket] {
+        if let Some(path) = slot.get() {
+            remove_socket_file(path);
+        }
+    }
+}
+
+async fn join_startup_services(handles: &StartupHandles, phase: &str) {
+    if let Err(error) = handles.system_service.join().await {
+        warn!(%error, "System startup service cleanup failed");
+    }
+    if let Err(error) = handles.resolver_service.join().await {
+        warn!(%error, "resolver service cleanup failed {phase}");
+    }
+    if let Err(error) = handles.dns_service.join().await {
+        warn!(%error, "DNS service cleanup failed {phase}");
+    }
+    if let Err(error) = handles.guest_trust_service.join().await {
+        warn!(%error, "guest trust service cleanup failed {phase}");
+    }
+    if let Err(error) = handles.web_index_service.join().await {
+        warn!(%error, "web index service cleanup failed {phase}");
+    }
+    if let Err(error) = handles.tls_signer.join().await {
+        warn!(%error, "TLS signer cleanup failed {phase}");
+    }
+    if let Err(error) = handles.machine_web_service.join().await {
+        warn!(%error, "machine web service cleanup failed {phase}");
+    }
+    if let Err(error) = handles.https_access_service.join().await {
+        warn!(%error, "HTTPS access service cleanup failed {phase}");
+    }
+    if let Err(error) = handles.kubernetes_lb_service.join().await {
+        warn!(%error, "Kubernetes LoadBalancer service cleanup failed {phase}");
+    }
 }
 
 /// Tears down a daemon whose startup was interrupted by a signal.
@@ -369,45 +413,23 @@ pub async fn interrupt_startup(
     tokio::time::sleep(Duration::from_millis(200)).await;
     let disconnected = close_guest_connections(&handles.early_runtime);
     handles.shutdown.cancel();
-    if let Err(error) = handles.system_service.join().await {
-        warn!(%error, "System startup service cleanup failed");
-    }
-    if let Err(error) = handles.resolver_service.join().await {
-        warn!(%error, "resolver service cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.dns_service.join().await {
-        warn!(%error, "DNS service cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.guest_trust_service.join().await {
-        warn!(%error, "guest trust service cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.web_index_service.join().await {
-        warn!(%error, "web index service cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.tls_signer.join().await {
-        warn!(%error, "TLS signer cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.machine_web_service.join().await {
-        warn!(%error, "machine web service cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.https_access_service.join().await {
-        warn!(%error, "HTTPS access service cleanup failed during startup cancellation");
-    }
-    if let Err(error) = handles.kubernetes_lb_service.join().await {
-        warn!(%error, "Kubernetes LoadBalancer service cleanup failed during startup cancellation");
-    }
-
+    join_startup_services(handles, "during startup cancellation").await;
     handles.rpc_calls.wait().await;
+    #[cfg(target_os = "macos")]
+    crate::host_sandboxes::shutdown_runtime(&handles.early_runtime).await;
 
     // `early_runtime` is filled before the VM boots, so it covers every
-    // window in which a VM can exist; empty means nothing to tear down.
-    let Some(runtime) = handles.early_runtime.get() else {
-        info!("ArcBox daemon stopped");
-        return Ok(());
+    // window in which a VM can exist; empty means no runtime to stop, though
+    // control-plane sockets bound before `boot_runtime` still need cleanup.
+    let stopped = match handles.early_runtime.get() {
+        Some(runtime) => {
+            stop_runtime(Arc::clone(runtime), Some(STARTUP_ABORT_GRACE), signals).await
+        }
+        None => RuntimeStop::Graceful(Ok(())),
     };
-    let stopped = stop_runtime(Arc::clone(runtime), Some(STARTUP_ABORT_GRACE), signals).await;
 
     cleanup_container_route(handles.container_network_lease.get()).await;
+    remove_bound_sockets(handles);
 
     info!("ArcBox daemon stopped");
 
@@ -426,40 +448,17 @@ pub async fn abort_failed_startup(handles: &StartupHandles) {
         warn!(%error, "guest agent connection cleanup failed after startup error");
     }
     handles.shutdown.cancel();
-    if let Err(error) = handles.system_service.join().await {
-        warn!(%error, "System startup service cleanup failed");
-    }
-    if let Err(error) = handles.resolver_service.join().await {
-        warn!(%error, "resolver service cleanup failed after startup error");
-    }
-    if let Err(error) = handles.dns_service.join().await {
-        warn!(%error, "DNS service cleanup failed after startup error");
-    }
-    if let Err(error) = handles.guest_trust_service.join().await {
-        warn!(%error, "guest trust service cleanup failed after startup error");
-    }
-    if let Err(error) = handles.web_index_service.join().await {
-        warn!(%error, "web index service cleanup failed after startup error");
-    }
-    if let Err(error) = handles.tls_signer.join().await {
-        warn!(%error, "TLS signer cleanup failed after startup error");
-    }
-    if let Err(error) = handles.machine_web_service.join().await {
-        warn!(%error, "machine web service cleanup failed after startup error");
-    }
-    if let Err(error) = handles.https_access_service.join().await {
-        warn!(%error, "HTTPS access service cleanup failed after startup error");
-    }
-    if let Err(error) = handles.kubernetes_lb_service.join().await {
-        warn!(%error, "Kubernetes LoadBalancer service cleanup failed after startup error");
-    }
+    join_startup_services(handles, "after startup error").await;
     handles.rpc_calls.wait().await;
+    #[cfg(target_os = "macos")]
+    crate::host_sandboxes::shutdown_runtime(&handles.early_runtime).await;
     if let Some(runtime) = handles.early_runtime.get() {
         if let Err(error) = runtime.shutdown_force().await {
             warn!(%error, "failed to force-clean runtime after startup error");
         }
     }
     cleanup_container_route(handles.container_network_lease.get()).await;
+    remove_bound_sockets(handles);
 }
 
 async fn drain(handles: &mut ServiceHandles) {

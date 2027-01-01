@@ -35,6 +35,13 @@ pub type SharedDaemonLock = Arc<std::sync::OnceLock<Arc<DaemonLock>>>;
 /// Isolated container-network lease shared with the startup interrupt path.
 pub type SharedContainerNetworkLease = Arc<std::sync::OnceLock<ContainerNetworkLease>>;
 
+/// Socket path bound by this daemon and shared with startup cleanup paths.
+///
+/// Filled only after `bind` succeeds (which itself runs after
+/// `acquire_daemon_lease`), so interrupted or failed startups remove only
+/// sockets this daemon actually bound and never unlink another daemon's socket.
+pub type SharedBoundSocket = Arc<std::sync::OnceLock<PathBuf>>;
+
 /// Handles created before the startup pipeline runs and shared with it.
 ///
 /// A shutdown signal can arrive while the pipeline is still building the
@@ -61,6 +68,11 @@ pub struct StartupHandles {
     pub daemon_lock: SharedDaemonLock,
     /// Filled before an isolated VM boots and held through shutdown cleanup.
     pub container_network_lease: SharedContainerNetworkLease,
+    /// Filled after `control_plane::bind` succeeds so startup abort paths
+    /// remove the gRPC socket this daemon bound.
+    pub bound_grpc_socket: SharedBoundSocket,
+    /// Filled after `DockerApiServer::bind` succeeds.
+    pub bound_docker_socket: SharedBoundSocket,
     pub system_service: BackgroundTask,
     pub resolver_service: BackgroundTask,
     pub dns_service: BackgroundTask,
@@ -83,6 +95,8 @@ impl StartupHandles {
             rpc_calls: Calls::default(),
             daemon_lock: Arc::new(std::sync::OnceLock::new()),
             container_network_lease: Arc::new(std::sync::OnceLock::new()),
+            bound_grpc_socket: Arc::new(std::sync::OnceLock::new()),
+            bound_docker_socket: Arc::new(std::sync::OnceLock::new()),
             system_service: BackgroundTask::default(),
             resolver_service: BackgroundTask::default(),
             dns_service: BackgroundTask::default(),
@@ -118,6 +132,8 @@ pub struct EarlyContext {
     pub daemon_lock_slot: SharedDaemonLock,
     /// Slot filled once the selected non-default container CIDR is known.
     pub container_network_lease_slot: SharedContainerNetworkLease,
+    pub bound_grpc_socket: SharedBoundSocket,
+    pub bound_docker_socket: SharedBoundSocket,
     pub system_service: BackgroundTask,
     pub resolver_service: BackgroundTask,
     pub dns_service: BackgroundTask,
@@ -175,6 +191,8 @@ pub struct DaemonContext {
     pub rpc_calls: Calls,
     /// Holds the same-user CIDR lease until shutdown cleanup completes.
     pub container_network_lease_slot: SharedContainerNetworkLease,
+    pub bound_grpc_socket: SharedBoundSocket,
+    pub bound_docker_socket: SharedBoundSocket,
     pub system_service: BackgroundTask,
     pub resolver_service: BackgroundTask,
     pub dns_service: BackgroundTask,

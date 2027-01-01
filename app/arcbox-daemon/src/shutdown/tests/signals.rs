@@ -1,9 +1,10 @@
-//! Verify persistent signal handoff across startup and shutdown.
+//! Verify persistent signal handoff across startup/shutdown and bound-socket cleanup.
 
 use std::future::pending;
 use std::pin::pin;
 use std::task::Poll;
 
+use arcbox_api::SetupState;
 use tokio::sync::watch;
 
 use super::*;
@@ -73,6 +74,57 @@ async fn signal_in_startup_to_shutdown_gap_is_not_dropped() {
     tokio::time::timeout(Duration::from_secs(1), signals.wait_for_next())
         .await
         .expect("signal arriving between startup and shutdown::run must be observed");
+}
+
+#[tokio::test]
+async fn interrupt_and_abort_remove_only_sockets_bound_by_this_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_daemon_sock = dir.path().join("other.sock");
+    std::fs::write(&other_daemon_sock, b"").unwrap();
+
+    // Before `start_control_plane` binds a socket, nothing is recorded in
+    // `StartupHandles`, so pre-existing sockets must stay untouched.
+    let pre_bind = StartupHandles::new(Arc::new(SetupState::new()));
+    let (_tx, rx) = watch::channel(1u64);
+    let mut signals = ShutdownSignals::from_receiver(rx);
+    interrupt_startup(&pre_bind, &mut signals).await.unwrap();
+    assert!(other_daemon_sock.exists());
+
+    // After `start_control_plane` binds `arcbox.sock` (even while
+    // `early_runtime` is still `None`), both interrupt and failed-startup
+    // paths must remove every socket this daemon bound.
+    for interrupted in [true, false] {
+        let grpc_sock = dir.path().join(format!("arcbox-{interrupted}.sock"));
+        let docker_sock = dir.path().join(format!("docker-{interrupted}.sock"));
+        std::fs::write(&grpc_sock, b"").unwrap();
+        std::fs::write(&docker_sock, b"").unwrap();
+
+        let handles = StartupHandles::new(Arc::new(SetupState::new()));
+        assert!(handles.early_runtime.get().is_none());
+        handles.bound_grpc_socket.set(grpc_sock.clone()).unwrap();
+        handles
+            .bound_docker_socket
+            .set(docker_sock.clone())
+            .unwrap();
+
+        if interrupted {
+            let (_tx, rx) = watch::channel(1u64);
+            let mut signals = ShutdownSignals::from_receiver(rx);
+            interrupt_startup(&handles, &mut signals).await.unwrap();
+        } else {
+            abort_failed_startup(&handles).await;
+        }
+
+        assert!(
+            !grpc_sock.exists(),
+            "bound gRPC socket must be removed on startup exit"
+        );
+        assert!(
+            !docker_sock.exists(),
+            "bound Docker socket must be removed on startup exit"
+        );
+    }
+    assert!(other_daemon_sock.exists());
 }
 
 #[tokio::test]
