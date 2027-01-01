@@ -116,6 +116,7 @@ When asked to plan, the plan must be fully resolved before implementation begins
 - **Resource ownership**: each component manages its own resources. Servers own their sockets (remove-before-bind), the daemon owns its lock file. Never centralize cleanup of resources owned by other components — it creates ordering dependencies and race conditions.
 - **Daemon ↔ CLI contract**: `arcbox-daemon` and `arcbox-cli` share a contract via `daemon.lock` (flock-based liveness) and socket paths. When changing daemon internals (lock mechanism, socket paths, startup protocol), always check and update the CLI's matching logic.
 - **Daemon startup order is load-bearing**: the 5-phase sequence (`init_early` → `acquire_lock` → `start_grpc` → `wait_for_resources` → `init_runtime`) has specific ordering constraints. gRPC must start before slow phases so desktop clients can connect. The lock must be acquired before gRPC so the old daemon's sockets are freed. Changes to startup ordering require careful analysis of these dependencies. See `docs/daemon-lifecycle.md`.
+- **Guest share & sandbox egress boundaries are load-bearing**: guest VirtioFS mounts are tiered by `GuestShareRole` (`docs/adr/0013-guest-share-role-model.md`), sandboxes default to `EgressPolicy::SandboxRestricted` across VZ/HV/nested Firecracker (`docs/adr/0014-sandbox-egress-policy-model.md`), and every host-exclusive guest vsock port enforces `VMADDR_CID_HOST` via `accept_host_only` (`docs/adr/0015-host-only-vsock.md`).
 
 ## Testing
 
