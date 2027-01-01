@@ -158,25 +158,29 @@ impl<H: MachineHost> Connection<H> {
 impl<H: MachineHost> Handler for Connection<H> {
     type Error = russh::Error;
 
-    async fn auth_publickey_offered(
+    fn auth_publickey_offered(
         &mut self,
         user: &str,
         key: &PublicKey,
-    ) -> Result<Auth, Self::Error> {
-        Ok(auth(self.authorize(user, key).is_some()))
+    ) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
+        std::future::ready(Ok(auth(self.authorize(user, key).is_some())))
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+    fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: &PublicKey,
+    ) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
         self.target = self.authorize(user, key);
-        Ok(auth(self.target.is_some()))
+        std::future::ready(Ok(auth(self.target.is_some())))
     }
 
-    async fn channel_open_session(
+    fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<(), Self::Error> {
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         // Every message for the channel also reaches this handler's
         // callbacks, so the read half would have no reader.
         let (_, writer) = channel.split();
@@ -187,10 +191,10 @@ impl<H: MachineHost> Handler for Connection<H> {
         // that may be full.
         let outbound = Arc::clone(&self.outbound);
         tokio::spawn(async move { outbound.send(reply.accept()).await });
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
-    async fn channel_open_direct_tcpip(
+    fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<Msg>,
         host_to_connect: &str,
@@ -199,13 +203,13 @@ impl<H: MachineHost> Handler for Connection<H> {
         _originator_port: u32,
         reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<(), Self::Error> {
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         while let Ok(refused) = self.refused.1.try_recv() {
             self.sessions.remove(&refused);
         }
         let (Some(target), Ok(port)) = (&self.target, u16::try_from(port_to_connect)) else {
             tokio::spawn(reply.reject(ChannelOpenFailure::ConnectFailed));
-            return Ok(());
+            return std::future::ready(Ok(()));
         };
         let destination = Destination {
             machine: target.machine.clone(),
@@ -222,10 +226,10 @@ impl<H: MachineHost> Handler for Connection<H> {
             self.refused.0.clone(),
         );
         self.sessions.insert(id, state);
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
-    async fn pty_request(
+    fn pty_request(
         &mut self,
         channel: ChannelId,
         term: &str,
@@ -235,26 +239,26 @@ impl<H: MachineHost> Handler for Connection<H> {
         _pix_height: u32,
         _modes: &[(Pty, u32)],
         session: &mut Session,
-    ) -> Result<(), Self::Error> {
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let accepted = self
             .sessions
             .get_mut(&channel)
             .is_some_and(|state| state.request_pty(term, col_width, row_height));
-        reply(session, channel, accepted)
+        std::future::ready(reply(session, channel, accepted))
     }
 
-    async fn env_request(
+    fn env_request(
         &mut self,
         channel: ChannelId,
         variable_name: &str,
         variable_value: &str,
         session: &mut Session,
-    ) -> Result<(), Self::Error> {
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let accepted = self
             .sessions
             .get_mut(&channel)
             .is_some_and(|state| state.request_env(variable_name, variable_value));
-        reply(session, channel, accepted)
+        std::future::ready(reply(session, channel, accepted))
     }
 
     async fn shell_request(
@@ -351,13 +355,13 @@ impl<H: MachineHost> Handler for Connection<H> {
             .await
     }
 
-    async fn channel_close(
+    fn channel_close(
         &mut self,
         channel: ChannelId,
         _session: &mut Session,
-    ) -> Result<(), Self::Error> {
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         self.sessions.remove(&channel);
-        Ok(())
+        std::future::ready(Ok(()))
     }
 }
 

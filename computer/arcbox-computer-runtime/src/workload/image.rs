@@ -121,10 +121,7 @@ pub async fn pull(image: &ImageRef) -> Result<PulledImage, WorkloadError> {
         .fetch()
         .await
         .map_err(|error| WorkloadError::Image(format!("pull {image}: {error}")))?;
-    let manifest_digest = source
-        .manifest_digest()
-        .map(ToString::to_string)
-        .unwrap_or_default();
+    let manifest_digest = source.manifest_digest().map_or_default(ToString::to_string);
     let config = source.config().and_then(|config| config.config.clone());
     Ok(PulledImage {
         source,
