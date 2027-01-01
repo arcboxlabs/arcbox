@@ -129,7 +129,7 @@ impl HelperService for HelperServer {
         target: String,
     ) -> Result<(), HelperError> {
         let target: SocketTarget = target.parse().map_err(HelperError::validation)?;
-        mutations::socket::link(&target)
+        mutations::socket::link(&target, self.peer.uid())
     }
 
     async fn socket_unlink(self, _: tarpc::context::Context) -> Result<(), HelperError> {
