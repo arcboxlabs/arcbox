@@ -5,9 +5,10 @@
 //! full cleanup (port forwarding, network manager, routes, sockets).
 //!
 //! Signals arriving before startup completes are handled by
-//! [`interrupt_startup`] — `main::run` keeps a signal watcher armed for
-//! the whole startup window so a mid-boot SIGTERM cannot fall through to
-//! the default disposition and orphan the VM.
+//! [`interrupt_startup`] — `main::run` installs a single persistent
+//! [`ShutdownSignals`] watcher before startup begins so a mid-boot SIGTERM
+//! cannot fall through to the default disposition or be dropped across the
+//! startup-to-shutdown handoff.
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ use anyhow::{Context, Result};
 use arcbox_core::Runtime;
 use arcbox_docker::DockerContextManager;
 use tokio::signal;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::context::{DaemonContext, ServiceHandles, StartupHandles, SystemServiceHandles};
@@ -32,10 +34,106 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// whole boot timeout — longer than launchd's own SIGKILL patience.
 const STARTUP_ABORT_GRACE: Duration = Duration::from_secs(10);
 
+/// Persistent OS shutdown-signal watcher installed once for the daemon's
+/// lifetime.
+///
+/// Installs SIGINT and SIGTERM handlers synchronously and forwards every
+/// delivery onto a monotonic counter so no signal can be dropped while
+/// `start()` runs synchronously or during the handoff into [`run`].
+///
+/// Advancing `consumed` only when a wait resolves keeps [`Self::wait_for_next`]
+/// cancel-safe across `tokio::select!`: if `start()` finishes after a signal
+/// arrived and drops the startup wait future, [`run`] still observes that
+/// signal immediately, while a subsequent wait in [`stop_runtime`] still waits
+/// for a second signal.
+pub struct ShutdownSignals {
+    rx: watch::Receiver<u64>,
+    consumed: u64,
+}
+
+impl ShutdownSignals {
+    /// Installs the process-wide SIGINT/SIGTERM listeners and spawns the
+    /// forwarding task.
+    pub fn install() -> Result<Self> {
+        let (tx, rx) = watch::channel(0u64);
+
+        #[cfg(unix)]
+        {
+            let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+                .context("Failed to install SIGINT handler")?;
+            let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+                .context("Failed to install SIGTERM handler")?;
+
+            drop(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = tx.closed() => break,
+                        Some(()) = sigint.recv() => {}
+                        Some(()) = sigterm.recv() => {}
+                        else => break,
+                    }
+                    tx.send_modify(|count| *count = count.saturating_add(1));
+                }
+            }));
+        }
+
+        #[cfg(not(unix))]
+        {
+            drop(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = tx.closed() => break,
+                        res = signal::ctrl_c() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    tx.send_modify(|count| *count = count.saturating_add(1));
+                }
+            }));
+        }
+
+        Ok(Self { rx, consumed: 0 })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_receiver(rx: watch::Receiver<u64>) -> Self {
+        Self { rx, consumed: 0 }
+    }
+
+    /// Waits until a signal arrives that has not yet been consumed, then
+    /// marks all signals observed so far as consumed.
+    ///
+    /// Cancel-safe: dropping the future before it resolves leaves `consumed`
+    /// unchanged so a later `wait_for_next` still observes the pending signal.
+    pub async fn wait_for_next(&mut self) {
+        let current = *self.rx.borrow_and_update();
+        if current > self.consumed {
+            self.consumed = current;
+            return;
+        }
+        while self.rx.changed().await.is_ok() {
+            let current = *self.rx.borrow_and_update();
+            if current > self.consumed {
+                self.consumed = current;
+                return;
+            }
+        }
+        // Never spuriously trigger shutdown if the forwarding task exits.
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Waits for a shutdown signal, drains services, and cleans up.
-pub async fn run(ctx: Arc<DaemonContext>, mut handles: ServiceHandles) -> Result<()> {
+pub async fn run(
+    ctx: Arc<DaemonContext>,
+    mut handles: ServiceHandles,
+    mut signals: ShutdownSignals,
+) -> Result<()> {
     tokio::select! {
-        () = wait_for_signal() => {}
+        biased;
+        () = signals.wait_for_next() => {}
         () = ctx.shutdown.cancelled() => {
             warn!("internal safety condition requested daemon shutdown");
         }
@@ -86,7 +184,7 @@ pub async fn run(ctx: Arc<DaemonContext>, mut handles: ServiceHandles) -> Result
     crate::host_sandboxes::shutdown(&ctx).await;
 
     let stopped = match ctx.early_runtime.get() {
-        Some(runtime) => stop_runtime(Arc::clone(runtime), None).await,
+        Some(runtime) => stop_runtime(Arc::clone(runtime), None, &mut signals).await,
         None => RuntimeStop::Graceful(Ok(())),
     };
 
@@ -141,13 +239,17 @@ impl RuntimeStop {
 ///
 /// Retains shutdown errors and task panics until daemon cleanup completes.
 /// A forced result must exit directly because the graceful task can remain blocked.
-async fn stop_runtime(runtime: Arc<Runtime>, grace: Option<Duration>) -> RuntimeStop {
+async fn stop_runtime(
+    runtime: Arc<Runtime>,
+    grace: Option<Duration>,
+    signals: &mut ShutdownSignals,
+) -> RuntimeStop {
     println!("Stopping VMs... (press Ctrl+C again to force shutdown)");
     let graceful_runtime = Arc::clone(&runtime);
     stop_runtime_with(
         async move { graceful_runtime.shutdown().await.map_err(Into::into) },
         async move { runtime.shutdown_force().await.map_err(Into::into) },
-        wait_for_signal(),
+        signals.wait_for_next(),
         grace,
     )
     .await
@@ -250,7 +352,10 @@ fn remove_sockets(ctx: &DaemonContext) {
 /// Mirrors [`run`]'s two-signal contract: the graceful stop is bounded by
 /// [`STARTUP_ABORT_GRACE`] (or cut short by a second signal), then the VM
 /// is force-killed.
-pub async fn interrupt_startup(handles: &StartupHandles) -> Result<()> {
+pub async fn interrupt_startup(
+    handles: &StartupHandles,
+    signals: &mut ShutdownSignals,
+) -> Result<()> {
     handles.rpc_calls.close();
     println!("Finishing startup cleanup before stopping VMs...");
     info!("Shutdown signal received during startup, aborting");
@@ -300,7 +405,7 @@ pub async fn interrupt_startup(handles: &StartupHandles) -> Result<()> {
         info!("ArcBox daemon stopped");
         return Ok(());
     };
-    let stopped = stop_runtime(Arc::clone(runtime), Some(STARTUP_ABORT_GRACE)).await;
+    let stopped = stop_runtime(Arc::clone(runtime), Some(STARTUP_ABORT_GRACE), signals).await;
 
     cleanup_container_route(handles.container_network_lease.get()).await;
 
@@ -355,30 +460,6 @@ pub async fn abort_failed_startup(handles: &StartupHandles) {
         }
     }
     cleanup_container_route(handles.container_network_lease.get()).await;
-}
-
-pub async fn wait_for_signal() {
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
 }
 
 async fn drain(handles: &mut ServiceHandles) {

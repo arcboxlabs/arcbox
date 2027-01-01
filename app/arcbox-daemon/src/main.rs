@@ -216,6 +216,11 @@ fn sentry_environment() -> Option<String> {
 }
 
 async fn run(args: DaemonArgs) -> Result<()> {
+    // Install the persistent signal watcher once before startup begins so no
+    // SIGINT/SIGTERM can hit the default disposition, be dropped while
+    // `start()` executes synchronously, or fall into a gap between `start()`
+    // and `shutdown::run()`.
+    let mut signals = shutdown::ShutdownSignals::install()?;
     let setup_state = Arc::new(SetupState::new());
     let host = arcbox_engine::host_virtualization();
     if !host.available {
@@ -224,11 +229,11 @@ async fn run(args: DaemonArgs) -> Result<()> {
     setup_state.set_hardware_virtualization_available(host.available);
     let handles = context::StartupHandles::new(setup_state);
 
-    // The signal watcher must be armed for the whole startup window: the
-    // pipeline boots the VM, and without a handler the default SIGTERM
-    // disposition kills the process mid-boot, orphaning the VM and the
-    // Virtualization.framework helpers holding its disk images.
     let ready = tokio::select! {
+        biased;
+        () = signals.wait_for_next() => {
+            return shutdown::interrupt_startup(&handles, &mut signals).await;
+        }
         ready = start(args, handles.clone()) => match ready {
             Ok(ready) => ready,
             Err(e) => {
@@ -243,12 +248,9 @@ async fn run(args: DaemonArgs) -> Result<()> {
                 return Err(e);
             }
         },
-        () = shutdown::wait_for_signal() => {
-            return shutdown::interrupt_startup(&handles).await;
-        }
     };
 
-    shutdown::run(ready.ctx, ready.handles).await
+    shutdown::run(ready.ctx, ready.handles, signals).await
 }
 
 async fn start(args: DaemonArgs, handles: context::StartupHandles) -> Result<startup::ReadyDaemon> {
