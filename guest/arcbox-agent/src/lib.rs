@@ -7,6 +7,7 @@ mod rpc;
 
 #[cfg(target_os = "linux")]
 pub mod config;
+pub mod container_ca;
 pub mod containerd;
 pub mod dns;
 pub mod dns_server;
