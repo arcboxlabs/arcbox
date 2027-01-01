@@ -19,6 +19,8 @@
 //! `unenroll`/`restart` can drive it from another invocation of this CLI, or
 //! from the desktop app, while it runs.
 
+#![allow(unknown_lints, clippy::unused_async_trait_impl)]
+
 // The local control-plane API (agent.sock) is a Unix domain socket with no
 // Windows equivalent implemented, so this crate targets macOS and Linux
 // only. A single, clear message here beats a scattered trail of
