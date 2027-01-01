@@ -8,6 +8,8 @@
 
 use crate::handlers;
 use crate::handlers::CaInjectionCache;
+#[cfg(test)]
+use crate::handlers::CaTestHooks;
 use crate::proxy;
 use crate::proxy::{GuestConnector, ProxyState};
 use crate::trace::trace_id_middleware;
@@ -28,6 +30,9 @@ pub struct AppState {
     pub proxy: Arc<ProxyState>,
     /// Bounded cache tracking per-container injected CA fingerprints.
     pub(crate) ca_cache: Arc<CaInjectionCache>,
+    /// Test-only hooks for deterministic CA root and guest-agent injection tests.
+    #[cfg(test)]
+    pub(crate) ca_test_hooks: Arc<CaTestHooks>,
 }
 
 impl AppState {
@@ -38,6 +43,8 @@ impl AppState {
             runtime,
             proxy,
             ca_cache: Arc::new(CaInjectionCache::new()),
+            #[cfg(test)]
+            ca_test_hooks: Arc::new(CaTestHooks::default()),
         }
     }
 }

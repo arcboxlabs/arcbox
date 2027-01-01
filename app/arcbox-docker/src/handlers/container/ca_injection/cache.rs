@@ -101,6 +101,15 @@ impl CaInjectionCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
     fn insert(&self, vm_generation: u64, container_id: &str, entry: CaCacheEntry) {
         if container_id.is_empty() {
             return;
@@ -143,5 +152,40 @@ impl Inner {
         }
         self.lru_order.retain(|id| id != container_id);
         self.lru_order.push_back(container_id.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_cache_evicts_lru_and_resets_on_vm_generation_advance() {
+        let cache = CaInjectionCache::with_capacity(2);
+        cache.record_injected(1, "c1", "fp-1".into(), Vec::new());
+        cache.record_opted_out(1, "c2");
+        assert_eq!(cache.len(), 2);
+
+        // Touch `c1` so `c2` becomes the least-recently-used entry.
+        assert_eq!(
+            cache.lookup(1, "c1"),
+            Some(CaCacheEntry::Injected {
+                fingerprint: "fp-1".into(),
+                warnings: Vec::new(),
+            })
+        );
+        cache.record_injected(1, "c3", "fp-3".into(), vec!["warn".into()]);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.lookup(1, "c2").is_none());
+        assert!(cache.lookup(1, "c1").is_some());
+        assert!(cache.lookup(1, "c3").is_some());
+
+        cache.remove("c1");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.lookup(1, "c1").is_none());
+
+        // Advancing VM restart generation drops stale entries from old guests.
+        assert!(cache.lookup(2, "c3").is_none());
+        assert_eq!(cache.len(), 0);
     }
 }

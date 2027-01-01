@@ -24,6 +24,7 @@ use crate::proxy::{
 pub(super) struct Data {
     pub bundle: Vec<u8>,
     pub writes: usize,
+    pub archive_requests: usize,
     pub symlink: Option<String>,
     pub reject_write: bool,
     /// Archive requests still to answer with 500, as dockerd does while
@@ -66,6 +67,7 @@ impl Guest {
         let data = Arc::new(Mutex::new(Data {
             bundle: b"original roots\n".to_vec(),
             writes: 0,
+            archive_requests: 0,
             symlink: None,
             reject_write: false,
             busy_archives: 0,
@@ -161,6 +163,20 @@ fn respond(request: Request<bytes::Bytes>, data: &Mutex<Data>) -> (Response, Opt
     let mut response = Response::builder().status(200);
     let body = if path == "/_ping" {
         Body::from("OK")
+    } else if path == "/containers/create" {
+        assert_eq!(method, Method::POST);
+        data.operations.push(path);
+        response = response.status(201);
+        Body::from(json!({"Id": data.metadata["Id"], "Warnings": null}).to_string())
+    } else if method == Method::DELETE
+        && matches!(
+            path.as_str(),
+            "/containers/test" | "/containers/canonical-test"
+        )
+    {
+        data.operations.push(path);
+        response = response.status(204);
+        Body::empty()
     } else if path == "/containers/test/json" || path == "/containers/canonical-test/json" {
         if data.oversized_inspect {
             Body::from(vec![b' '; 4 * 1024 * 1024 + 1])
@@ -196,6 +212,7 @@ fn respond(request: Request<bytes::Bytes>, data: &Mutex<Data>) -> (Response, Opt
         Body::empty()
     } else {
         assert!(path == "/containers/test/archive" || path == "/containers/canonical-test/archive");
+        data.archive_requests += 1;
         let target = percent_decode_str(
             query
                 .strip_prefix("path=")

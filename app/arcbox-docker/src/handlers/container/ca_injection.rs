@@ -49,6 +49,32 @@ const UNAVAILABLE: &str =
     "ArcBox CA injection is pending: the current, valid public CA is not published.";
 const MAX_CONTAINER_START_BODY_BYTES: usize = 1024 * 1024;
 
+#[cfg(test)]
+#[derive(Clone)]
+enum ActiveRootOverride {
+    Pem(Vec<u8>),
+    Missing,
+}
+
+/// Test-only overrides for active CA root loading.
+#[cfg(test)]
+#[derive(Default)]
+pub struct CaTestHooks {
+    active_root: std::sync::Mutex<Option<ActiveRootOverride>>,
+}
+
+#[cfg(test)]
+impl CaTestHooks {
+    pub(crate) fn set_active_root(&self, pem: Option<Vec<u8>>) {
+        let state = pem.map_or(ActiveRootOverride::Missing, ActiveRootOverride::Pem);
+        *self.active_root.lock().unwrap() = Some(state);
+    }
+
+    fn active_root(&self) -> Option<ActiveRootOverride> {
+        self.active_root.lock().unwrap().clone()
+    }
+}
+
 struct ActiveCa {
     pem: Vec<u8>,
     fingerprint: String,
@@ -221,12 +247,23 @@ pub(super) async fn reconcile(state: &AppState, id: &str) -> Result<Vec<String>>
 async fn active_root_loader(
     state: &AppState,
 ) -> impl FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static {
+    #[cfg(test)]
+    let root_override = state.ca_test_hooks.active_root();
     let tls_dir = state.runtime.config().data_dir.join("tls");
     let published = tokio::fs::read(tls_dir.join("ca.pem")).await;
-    move || match published {
-        Ok(pem) => published_root(&tls_dir, pem),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    move || {
+        #[cfg(test)]
+        if let Some(overridden) = root_override {
+            return Ok(match overridden {
+                ActiveRootOverride::Pem(pem) => Some(pem),
+                ActiveRootOverride::Missing => None,
+            });
+        }
+        match published {
+            Ok(pem) => published_root(&tls_dir, pem),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

@@ -20,6 +20,8 @@ pub(crate) use proxying::{
 };
 
 pub(crate) use build::build_image;
+#[cfg(test)]
+pub(crate) use container::CaTestHooks;
 pub(crate) use container::{
     CaInjectionCache, create_container, kill_container, remove_container, rename_container,
     restart_container, start_container, stop_container,

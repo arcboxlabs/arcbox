@@ -3,6 +3,8 @@ mod guest;
 pub(super) mod lifecycle;
 
 pub use ca_injection::CaInjectionCache;
+#[cfg(test)]
+pub use ca_injection::CaTestHooks;
 
 use super::{proxy_to_system_vm, require_amd64_runtime};
 use crate::api::AppState;

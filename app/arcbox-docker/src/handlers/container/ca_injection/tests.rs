@@ -1,6 +1,7 @@
 //! Isolated guest protocol checks; no host trust changes.
 
 mod concurrency;
+mod dedup;
 mod guest;
 mod native;
 mod real_docker;
