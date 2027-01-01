@@ -37,11 +37,11 @@ mod types;
 use crate::error::{FsError, Result};
 use crate::fuse::{
     FATTR_ATIME, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_SIZE, FATTR_UID, FUSE_NO_FH,
-    FuseAccessIn, FuseAttr, FuseAttrOut, FuseCreateIn, FuseDirent, FuseEntryOut, FuseFallocateIn,
-    FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetxattrIn, FuseGetxattrOut, FuseInHeader,
-    FuseLinkIn, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseMknodIn, FuseOpcode, FuseOpenIn,
-    FuseOpenOut, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRenameIn, FuseSetattrIn,
-    FuseSetxattrIn, FuseStatfsOut, FuseWriteIn, FuseWriteOut,
+    FuseAccessIn, FuseAttr, FuseAttrOut, FuseBatchForgetIn, FuseCreateIn, FuseDirent, FuseEntryOut,
+    FuseFallocateIn, FuseFlushIn, FuseForgetIn, FuseForgetOne, FuseFsyncIn, FuseGetxattrIn,
+    FuseGetxattrOut, FuseInHeader, FuseLinkIn, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseMknodIn,
+    FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRenameIn,
+    FuseSetattrIn, FuseSetxattrIn, FuseStatfsOut, FuseWriteIn, FuseWriteOut,
 };
 use crate::passthrough::PassthroughFs;
 
@@ -172,6 +172,7 @@ impl FuseDispatcher {
             FuseOpcode::Destroy => self.handle_destroy(&ctx, &mut response),
             FuseOpcode::Lookup => self.handle_lookup(&ctx, body, &mut response),
             FuseOpcode::Forget => self.handle_forget(&ctx, body, &mut response),
+            FuseOpcode::BatchForget => self.handle_batch_forget(body, &mut response),
             FuseOpcode::Getattr => self.handle_getattr(&ctx, body, &mut response),
             FuseOpcode::Setattr => self.handle_setattr(&ctx, body, &mut response),
             FuseOpcode::Readlink => self.handle_readlink(&ctx, &mut response),

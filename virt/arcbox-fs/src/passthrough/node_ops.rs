@@ -45,12 +45,13 @@ impl PassthroughFs {
 
         // Create file handle
         let handle = self.alloc_handle();
+        let handle_data = self.make_handle_data(file, inode, flags);
         {
             let mut handles = self
                 .handles
                 .write()
                 .map_err(|_| FsError::Cache("failed to acquire handle lock".to_string()))?;
-            handles.insert(handle, HandleData { file, inode, flags });
+            handles.insert(handle, handle_data);
         }
 
         Ok((inode, Self::metadata_to_attr(inode, &metadata), handle))

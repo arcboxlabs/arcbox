@@ -66,6 +66,22 @@ pub mod open_flags {
     }
 }
 
+/// `fallocate(2)` mode flags carried in `FUSE_FALLOCATE` (Linux UAPI values).
+pub mod falloc_flags {
+    /// Do not extend logical file size past EOF.
+    pub const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+    /// Deallocate space in range (must be paired with `FALLOC_FL_KEEP_SIZE`).
+    pub const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
+    /// Remove a range of a file without leaving a hole.
+    pub const FALLOC_FL_COLLAPSE_RANGE: u32 = 0x08;
+    /// Convert a range of a file to zeros.
+    pub const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
+    /// Insert space within a file, shifting existing data.
+    pub const FALLOC_FL_INSERT_RANGE: u32 = 0x20;
+    /// Unshare shared extents within a range.
+    pub const FALLOC_FL_UNSHARE_RANGE: u32 = 0x40;
+}
+
 // FUSE init flags
 pub const FUSE_ASYNC_READ: u32 = 1 << 0;
 pub const FUSE_POSIX_LOCKS: u32 = 1 << 1;

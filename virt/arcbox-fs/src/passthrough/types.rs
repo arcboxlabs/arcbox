@@ -102,12 +102,16 @@ impl FileType {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(super) struct HandleData {
-    /// The open file.
-    pub(super) file: File,
+    /// Shared open file allowing concurrent lock-free `pread`/`pwrite`.
+    pub(super) file: std::sync::Arc<File>,
     /// Inode this handle refers to.
     pub(super) inode: u64,
-    /// Open flags.
+    /// Open flags supplied by the guest.
     pub(super) flags: u32,
+    /// Whether the host fd was opened with `O_APPEND` (without writeback cache).
+    pub(super) host_append: bool,
+    /// Whether the handle permits write operations (`O_WRONLY` or `O_RDWR`).
+    pub(super) writable: bool,
 }
 
 /// Handle data for an open directory.

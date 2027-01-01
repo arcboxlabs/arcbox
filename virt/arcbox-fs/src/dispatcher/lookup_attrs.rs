@@ -39,6 +39,32 @@ impl FuseDispatcher {
         let _ = response;
     }
 
+    pub(super) fn handle_batch_forget(&self, body: &[u8], response: &mut ResponseBuilder) {
+        let _ = response;
+        let hdr_size = size_of::<FuseBatchForgetIn>();
+        if body.len() < hdr_size {
+            return;
+        }
+
+        // SAFETY: FuseBatchForgetIn is a repr(C) header; read_unaligned handles arbitrary offset.
+        let batch_in =
+            unsafe { std::ptr::read_unaligned(body.as_ptr().cast::<FuseBatchForgetIn>()) };
+        let entries = &body[hdr_size..];
+        let entry_size = size_of::<FuseForgetOne>();
+        let max_entries = entries.len() / entry_size;
+        let count = (batch_in.count as usize).min(max_entries);
+
+        for i in 0..count {
+            let offset = i * entry_size;
+            // SAFETY: `offset + entry_size <= entries.len()` is bounded by `max_entries`,
+            // and `read_unaligned` handles arbitrary byte alignment.
+            let item = unsafe {
+                std::ptr::read_unaligned(entries[offset..].as_ptr().cast::<FuseForgetOne>())
+            };
+            self.fs.forget(item.nodeid, item.nlookup);
+        }
+    }
+
     pub(super) fn handle_getattr(
         &self,
         ctx: &RequestContext,

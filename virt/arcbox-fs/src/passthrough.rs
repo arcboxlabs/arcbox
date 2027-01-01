@@ -24,12 +24,12 @@ use crate::error::{FsError, Result};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub use types::{DirEntry, FileType, PassthroughConfig};
 use types::{DirHandleData, HandleData, InodeData};
@@ -303,6 +303,20 @@ impl PassthroughFs {
         }
         if flags & O_TRUNC != 0 {
             opts.truncate(true);
+        }
+    }
+
+    fn make_handle_data(&self, file: File, inode: u64, flags: u32) -> HandleData {
+        use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY};
+        let writeback = self.writeback_cache.load(Ordering::Relaxed);
+        let writable = matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR);
+        let host_append = (flags & O_APPEND) != 0 && !writeback;
+        HandleData {
+            file: Arc::new(file),
+            inode,
+            flags,
+            host_append,
+            writable,
         }
     }
 }
