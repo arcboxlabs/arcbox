@@ -916,4 +916,232 @@ mod tests {
 
         assert!(write_zeroes_byte_ranges(&gm, 512, 32, &buffers).is_err());
     }
+
+    #[test]
+    fn missing_status_descriptor_never_clobbers_gpa_zero() {
+        let mut mem = vec![0xAAu8; 4096];
+        let ctx = test_context(&mut mem, -1, 8);
+        let chain = arcbox_virtio::DescChain {
+            head_idx: 3,
+            descriptors: [
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x100,
+                    len: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x200,
+                    len: 512,
+                    flags: 0, // read-only data, no writable status descriptor!
+                    next: 0,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let item = parse_chain(&ctx, &chain).unwrap();
+        assert_eq!(item.status_gpa, None);
+        let (head, used_len) = process_item(&ctx, &item);
+        assert_eq!((head, used_len), (3, 0));
+        assert_eq!(mem[0], 0xAA, "GPA 0 must remain untouched");
+    }
+
+    #[test]
+    fn merged_data_and_status_descriptor_preserves_sector_alignment_and_rejects_overflow() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        temp.write_all(&vec![0x5Au8; 4096]).unwrap();
+        temp.as_file().sync_all().unwrap();
+
+        let mut mem = vec![0u8; 4096];
+        // Header at 0x100: type = Read (0), sector = 0.
+        let ctx = test_context(&mut mem, temp.as_file().as_raw_fd(), 8);
+        let chain = arcbox_virtio::DescChain {
+            head_idx: 1,
+            descriptors: [
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x100,
+                    len: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x200,
+                    len: 513, // 512B sector + 1B trailing status in one writable desc
+                    flags: 2,
+                    next: 0,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        mem[0x200 + 512] = 0xFF;
+        let item = parse_chain(&ctx, &chain).unwrap();
+        assert_eq!(item.status_gpa, Some(0x200 + 512));
+        assert_eq!(item.total_data_len, 512);
+        let (_, used_len) = process_item(&ctx, &item);
+        assert_eq!(used_len, 513);
+        assert!(mem[0x200..0x200 + 512].iter().all(|&b| b == 0x5A));
+        assert_eq!(mem[0x200 + 512], 0);
+
+        // Overflowing total_data_len across descriptors is rejected safely.
+        let overflow_chain = arcbox_virtio::DescChain {
+            head_idx: 2,
+            descriptors: [
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x100,
+                    len: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x200,
+                    len: u32::MAX,
+                    flags: 1,
+                    next: 2,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x300,
+                    len: 1,
+                    flags: 2,
+                    next: 0,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert!(parse_chain(&ctx, &overflow_chain).is_none());
+    }
+
+    #[test]
+    fn write_and_read_chunk_past_iov_max() {
+        use std::os::unix::io::AsRawFd;
+
+        let segs = (libc::IOV_MAX as usize) + 26;
+        let total_bytes = segs * 512;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        temp.as_file().set_len(total_bytes as u64).unwrap();
+
+        let mut mem = vec![0u8; total_bytes * 2 + 16];
+        for i in 0..segs {
+            let start = i * 512;
+            mem[start..start + 512].fill((i & 0xFF) as u8);
+        }
+        let ctx = test_context(
+            &mut mem,
+            temp.as_file().as_raw_fd(),
+            (total_bytes / 512) as u64,
+        );
+
+        let write_bufs: Vec<(u64, u32, bool)> =
+            (0..segs).map(|i| ((i * 512) as u64, 512, false)).collect();
+        let w_item = work_item(
+            BlkRequestType::Write,
+            0,
+            write_bufs,
+            Some((total_bytes * 2) as u64),
+        );
+        assert_eq!(process_write(&ctx, &w_item), 0);
+
+        let read_base = total_bytes;
+        let read_bufs: Vec<(u64, u32, bool)> = (0..segs)
+            .map(|i| ((read_base + i * 512) as u64, 512, true))
+            .collect();
+        let r_item = work_item(
+            BlkRequestType::Read,
+            0,
+            read_bufs,
+            Some((total_bytes * 2) as u64),
+        );
+        assert_eq!(process_read(&ctx, &r_item), 0);
+        assert_eq!(
+            &mem[..total_bytes],
+            &mem[read_base..read_base + total_bytes]
+        );
+    }
+
+    #[test]
+    fn drain_queue_coalesces_batch_interrupt_and_flush_barrier_wakes() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Batch SPI coalescing: 4 unsupported requests in one avail batch -> 1 SPI.
+        let mut mem = vec![0u8; 0x4000];
+        let irq_fires = Arc::new(AtomicUsize::new(0));
+        let irq_fires_cb = Arc::clone(&irq_fires);
+        let mmio_state = Arc::new(RwLock::new(VirtioMmioState::new(2, 0)));
+        {
+            let mut s = mmio_state.write().unwrap();
+            s.status = arcbox_virtio::DeviceStatus::DRIVER_OK;
+            s.queue_desc[0] = 0x100;
+            s.queue_driver[0] = 0x400;
+            s.queue_device[0] = 0x800;
+            s.queue_num[0] = 16;
+            s.queue_ready[0] = true;
+        }
+        for req in 0..4u16 {
+            let hdr_addr = 0x1000usize + usize::from(req) * 32;
+            let status_addr = hdr_addr + 16;
+            mem[hdr_addr..hdr_addr + 4].copy_from_slice(&99u32.to_le_bytes()); // Unsupported
+            let d0 = 0x100 + usize::from(req) * 32;
+            let d1 = d0 + 16;
+            mem[d0..d0 + 8].copy_from_slice(&(hdr_addr as u64).to_le_bytes());
+            mem[d0 + 8..d0 + 12].copy_from_slice(&16u32.to_le_bytes());
+            mem[d0 + 12..d0 + 14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+            mem[d0 + 14..d0 + 16].copy_from_slice(&(req * 2 + 1).to_le_bytes());
+            mem[d1..d1 + 8].copy_from_slice(&(status_addr as u64).to_le_bytes());
+            mem[d1 + 8..d1 + 12].copy_from_slice(&1u32.to_le_bytes());
+            mem[d1 + 12..d1 + 14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+            let avail_slot = 0x400 + 4 + usize::from(req) * 2;
+            mem[avail_slot..avail_slot + 2].copy_from_slice(&(req * 2).to_le_bytes());
+        }
+        mem[0x402..0x404].copy_from_slice(&4u16.to_le_bytes()); // avail.idx = 4
+        // used_event at avail + 4 + 2 * 16 = 0x424 -> 0 (wants interrupt on batch).
+        mem[0x424..0x426].copy_from_slice(&0u16.to_le_bytes());
+
+        let ctx = BlkWorkerContext {
+            // SAFETY: `mem` outlives `ctx` and is not mutated concurrently.
+            guest_mem: unsafe { GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) },
+            raw_fd: -1,
+            blk_size: 512,
+            capacity_sectors: 8,
+            read_only: false,
+            device_id: "test".to_string(),
+            mmio_state: Arc::clone(&mmio_state),
+            completion: IoCompletion::new(
+                mmio_state,
+                32,
+                Arc::new(move |_, level| {
+                    if level {
+                        irq_fires_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }),
+            ),
+            running: Arc::new(AtomicBool::new(true)),
+            flush_barrier: Arc::new(FlushBarrier::new()),
+            queue_idx: 0,
+        };
+        drain_queue(&ctx);
+        assert_eq!(u16::from_le_bytes([mem[0x802], mem[0x803]]), 4);
+        assert_eq!(
+            irq_fires.load(Ordering::SeqCst),
+            1,
+            "4 completions in one batch must coalesce into 1 SPI assertion"
+        );
+
+        // 2. FlushBarrier Condvar wakeup.
+        let barrier = Arc::new(FlushBarrier::new());
+        barrier.enter_io();
+        let barrier_waiter = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            barrier_waiter.wait_idle();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!waiter.is_finished());
+        barrier.exit_io();
+        waiter.join().unwrap();
+    }
 }
