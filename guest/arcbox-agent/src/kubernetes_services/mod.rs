@@ -5,6 +5,8 @@
 //! and `ERROR` / `410 Gone` relist triggers) without spawning `k3s kubectl`.
 
 pub mod kubeconfig;
+#[cfg(test)]
+mod watch_tests;
 pub mod watcher;
 
 use std::collections::BTreeMap;
