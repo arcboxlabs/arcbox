@@ -46,6 +46,8 @@ pub struct VirtioNet {
     /// `OnceLock` rather than `Mutex<Option<_>>` so the TX hot path reads
     /// both fields without acquiring a lock.
     pub(super) port: OnceLock<NetPort>,
+    /// Reusable zero-allocation TX batch scratch (`BatchDgram` + staging arena).
+    tx_batch: Mutex<tx_segment::TxBatchScratch>,
 }
 
 impl VirtioNet {
@@ -135,6 +137,7 @@ impl VirtioNet {
             rx_bytes: 0,
             ctx: None,
             port: OnceLock::new(),
+            tx_batch: Mutex::new(tx_segment::TxBatchScratch::new()),
         }
     }
 
@@ -241,6 +244,7 @@ impl VirtioNet {
 
 mod hot_path;
 mod tx_rx;
+mod tx_segment;
 mod virtio_device;
 
 #[cfg(test)]

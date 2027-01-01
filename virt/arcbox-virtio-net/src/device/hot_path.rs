@@ -1,3 +1,4 @@
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use arcbox_virtio_core::QueueConfig;
@@ -5,18 +6,17 @@ use arcbox_virtio_core::QueueConfig;
 use crate::header::VirtioNetHeader;
 
 use super::VirtioNet;
+use super::tx_segment::{FrameRef, TX_BATCH_CAP};
 
 impl VirtioNet {
-    /// Drains the TX virtqueue: walks descriptor chains starting from the
-    /// current TX cursor up to the guest's latest `avail_idx`, concatenates
-    /// each chain's read-flagged descriptors into a packet, runs `finalize`
-    /// to complete any guest-requested checksum offload, strips the
-    /// virtio-net header, and writes the raw Ethernet frame to the bound
-    /// host fd. Publishes completions to the used ring itself and returns
-    /// whether any chain was drained, so the caller can fire the IRQ.
+    /// Drains the TX virtqueue using zero-allocation `ChainIter` traversal and
+    /// batched `BatchDgram::send_batch` (`sendmsg_x` on macOS).
     ///
-    /// `finalize` is injected so arcbox-virtio doesn't depend on
-    /// arcbox-net's checksum helpers.
+    /// Contiguous guest-RAM frames that require neither checksum offload nor L2
+    /// GSO segmentation are submitted zero-copy straight from guest memory;
+    /// multi-descriptor, checksum-offloaded, or GSO-segmented frames use a
+    /// pre-allocated reusable scratch arena.
+    #[allow(clippy::too_many_lines)]
     pub fn drain_tx_queue<F>(&self, qcfg: &QueueConfig, finalize: F) -> bool
     where
         F: Fn(&mut [u8]),
@@ -33,101 +33,132 @@ impl VirtioNet {
         let host_fd = port.host_fd;
         let event_idx = (self.acked_features & arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX) != 0;
 
-        // The queue is the sole accessor of these rings for this call; `ctx.mem`
-        // wraps the VM-lifetime guest RAM mapping. Every chain a drain pops is
-        // completed before it returns, so the avail cursor is the guest-visible
-        // used.idx. Keeping it in guest RAM rather than on the host is what
-        // lets a restored device resume it.
-        let mut queue = arcbox_virtio_core::SplitQueue::new(ctx.mem.clone(), 1, qcfg, event_idx);
+        let mut queue = arcbox_virtio_core::SplitQueue::from_borrowed(&ctx.mem, 1, qcfg, event_idx);
         queue.set_last_avail_idx(queue.used_idx());
 
+        let mut scratch = self.tx_batch.lock().unwrap_or_else(PoisonError::into_inner);
+        let scratch = &mut *scratch;
         let mut notify = false;
-        // Drain in a TOCTOU loop: after publishing avail_event the guest may
-        // have queued more and suppressed its kick on the stale value, so
-        // re-check the avail ring and drain again.
+
         loop {
-            let mut completions = Vec::new();
-            while let Some(chain) = queue.pop_avail() {
-                let total_bytes = chain
-                    .descriptors
-                    .iter()
-                    .filter(|d| !d.is_write())
-                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
-                let Some(total_bytes) = total_bytes.filter(|&n| n <= Self::MAX_TX_CHAIN_BYTES)
-                else {
+            scratch.completions.clear();
+            scratch.frames.clear();
+            scratch.arena.clear();
+
+            while let Some(head_idx) = queue.next_avail_head() {
+                if scratch.frames.len() >= TX_BATCH_CAP {
+                    scratch.flush(host_fd, queue.mem());
+                }
+
+                // Pass 1: zero-alloc chain inspection — validate total read-only
+                // byte count, read the 12-byte VirtioNetHeader, and detect
+                // single-slice contiguous Ethernet payloads for zero-copy TX.
+                let mut total_bytes = 0usize;
+                let mut hdr_bytes = [0u8; VirtioNetHeader::SIZE];
+                let mut hdr_filled = 0usize;
+                let mut single_frame: Option<(usize, usize)> = None;
+                let mut multi_frame_slices = false;
+                let mut invalid = false;
+
+                for desc in queue.chain_iter(head_idx) {
+                    if desc.is_write() || desc.len == 0 {
+                        continue;
+                    }
+                    let dlen = desc.len as usize;
+                    let Ok(dgpa) = usize::try_from(desc.addr) else {
+                        invalid = true;
+                        break;
+                    };
+                    let Some(next_total) = total_bytes.checked_add(dlen) else {
+                        invalid = true;
+                        break;
+                    };
+                    if next_total > Self::MAX_TX_CHAIN_BYTES {
+                        invalid = true;
+                        break;
+                    }
+                    let Some(slice) = queue.mem().slice(dgpa, dlen) else {
+                        invalid = true;
+                        break;
+                    };
+                    total_bytes = next_total;
+
+                    let consumed = if hdr_filled < VirtioNetHeader::SIZE {
+                        let take = (VirtioNetHeader::SIZE - hdr_filled).min(dlen);
+                        hdr_bytes[hdr_filled..hdr_filled + take].copy_from_slice(&slice[..take]);
+                        hdr_filled += take;
+                        take
+                    } else {
+                        0
+                    };
+                    let rem = dlen - consumed;
+                    if rem > 0 {
+                        if single_frame.is_none() && !multi_frame_slices {
+                            single_frame = Some((dgpa + consumed, rem));
+                        } else {
+                            single_frame = None;
+                            multi_frame_slices = true;
+                        }
+                    }
+                }
+
+                if invalid {
                     tracing::warn!(
-                        "VirtioNet TX: chain {} exceeds max byte budget ({} bytes), dropping",
-                        chain.head_idx,
+                        "VirtioNet TX: chain {} invalid or exceeds {} bytes, dropping",
+                        head_idx,
                         Self::MAX_TX_CHAIN_BYTES,
                     );
-                    completions.push((chain.head_idx, 0));
+                    scratch.completions.push((head_idx, 0));
                     continue;
-                };
-
-                // TX descriptors are read-only (guest → host data).
-                let mut packet_data = Vec::with_capacity(total_bytes);
-                for desc in &chain.descriptors {
-                    if !desc.is_write() {
-                        if let Some(data) = queue.mem().slice(desc.addr as usize, desc.len as usize)
-                        {
-                            packet_data.extend_from_slice(data);
-                        }
-                    }
                 }
 
-                let total_len = packet_data.len() as u32;
-                finalize(&mut packet_data);
-
-                // Strip the virtio-net header (after checksum offload), then
-                // write the frame to the host fd with a brief EAGAIN/ENOBUFS
-                // retry: the datapath peer can lag a few frames under bulk
-                // bursts, and silent loss collapses guest TCP throughput.
-                if packet_data.len() > VirtioNetHeader::SIZE {
-                    let frame = &packet_data[VirtioNetHeader::SIZE..];
-                    let mut retries = 0;
-                    loop {
-                        // SAFETY: `host_fd` is owned via `NetPort`; `frame` is a
-                        // valid slice of `packet_data` for the write's duration.
-                        let n = unsafe {
-                            libc::write(host_fd, frame.as_ptr().cast::<libc::c_void>(), frame.len())
-                        };
-                        if n >= 0 {
-                            break;
-                        }
-                        let err = std::io::Error::last_os_error();
-                        match err.raw_os_error() {
-                            Some(libc::EAGAIN | libc::ENOBUFS) if retries < 64 => {
-                                std::thread::yield_now();
-                                retries += 1;
-                            }
-                            Some(libc::EAGAIN | libc::ENOBUFS) => break,
-                            _ => {
-                                tracing::warn!("VirtioNet TX write failed: {err}");
-                                break;
-                            }
-                        }
-                    }
+                if total_bytes <= VirtioNetHeader::SIZE {
+                    scratch.completions.push((head_idx, total_bytes as u32));
+                    continue;
                 }
 
-                completions.push((chain.head_idx, total_len));
+                let hdr = VirtioNetHeader::from_bytes(&hdr_bytes).unwrap_or_default();
+                let needs_csum = (hdr.flags & VirtioNetHeader::FLAG_NEEDS_CSUM) != 0;
+
+                if !needs_csum && let Some((gpa, len)) = single_frame {
+                    scratch.frames.push(FrameRef::Guest { gpa, len });
+                    scratch.completions.push((head_idx, total_bytes as u32));
+                    continue;
+                }
+
+                // Staged path: checksum offload or multi-descriptor frame.
+                scratch.ensure_arena_room(host_fd, queue.mem(), total_bytes);
+                let pkt_start = scratch.arena.len();
+                for desc in queue.chain_iter(head_idx) {
+                    if !desc.is_write()
+                        && desc.len > 0
+                        && let Some(s) = queue.mem().slice(desc.addr as usize, desc.len as usize)
+                    {
+                        scratch.arena.extend_from_slice(s);
+                    }
+                }
+                let pkt_end = scratch.arena.len();
+                if needs_csum {
+                    finalize(&mut scratch.arena[pkt_start..pkt_end]);
+                }
+                scratch.frames.push(FrameRef::Arena {
+                    offset: pkt_start + VirtioNetHeader::SIZE,
+                    len: (pkt_end - pkt_start) - VirtioNetHeader::SIZE,
+                });
+                scratch.completions.push((head_idx, total_bytes as u32));
             }
 
-            // Publish the completions to the used ring (push_used_batch carries a
-            // full StoreLoad barrier). Net interrupts on any completed TX buffer.
-            if !completions.is_empty() {
+            scratch.flush(host_fd, queue.mem());
+
+            if !scratch.completions.is_empty() {
                 notify = true;
             }
-            queue.push_used_batch(&completions);
+            queue.push_used_batch(&scratch.completions);
 
-            // Refresh avail_event even on an empty drain — the ABX-386 fix so a
-            // stale value can't make an EVENT_IDX guest suppress its TX kick.
-            // Only when negotiated: the field sits past the used ring otherwise.
             if event_idx {
                 queue.write_avail_event();
             }
 
-            // Close the TOCTOU window: SeqCst orders the avail_event store before
-            // re-reading avail.idx; if the guest queued more, drain again.
             std::sync::atomic::fence(Ordering::SeqCst);
             if !queue.has_avail() {
                 break;
