@@ -21,3 +21,5 @@ pub mod egress;
 pub mod http_connect;
 pub mod inbound_relay;
 pub mod socks5;
+
+pub use egress::{EgressAction, EgressPolicy};

@@ -15,7 +15,10 @@
 //! ```
 
 mod icmp;
+pub mod policy;
 mod udp;
+
+pub use policy::{EgressAction, EgressPolicy};
 
 use std::net::Ipv4Addr;
 
