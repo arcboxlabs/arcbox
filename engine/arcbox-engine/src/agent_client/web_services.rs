@@ -58,25 +58,48 @@ impl AgentClient {
         request: ListGuestWebServicesRequest,
         cancelled: &CancellationToken,
     ) -> Result<ListGuestWebServicesResponse> {
+        let (_, response) = self
+            .list_guest_web_services_keepalive(request, cancelled)
+            .await?;
+        Ok(response)
+    }
+
+    /// Lists guest web routes while returning the admitted [`AgentClient`] so
+    /// periodic directory refreshes reuse a single persistent vsock connection
+    /// without repeating connect + ping handshakes on every poll (`P-05`).
+    ///
+    /// On error or cancellation the connection is consumed and closed so frame
+    /// boundaries can never desynchronize across retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the agent request fails or is cancelled.
+    pub async fn list_guest_web_services_keepalive(
+        self,
+        request: ListGuestWebServicesRequest,
+        cancelled: &CancellationToken,
+    ) -> Result<(Self, ListGuestWebServicesResponse)> {
         let payload = request.encode_to_vec();
         let blocking_payload = payload.clone();
         self.cancellable(
             cancelled,
             move |mut client| {
-                client.unary_rpc_blocking(
+                let response = client.unary_rpc_blocking(
                     MessageType::ListGuestWebServicesRequest,
                     &blocking_payload,
                     MessageType::ListGuestWebServicesResponse,
-                )
+                )?;
+                Ok((client, response))
             },
             move |mut client| async move {
-                client
+                let response = client
                     .unary_rpc(
                         MessageType::ListGuestWebServicesRequest,
                         &payload,
                         MessageType::ListGuestWebServicesResponse,
                     )
-                    .await
+                    .await?;
+                Ok((client, response))
             },
         )
         .await
@@ -235,6 +258,75 @@ mod tests {
                 }
                 peer.join().unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalive_reuses_single_handshake_across_sequential_directory_queries() {
+        for blocking in [false, true] {
+            let (host, mut guest) = UnixStream::pair().unwrap();
+            guest
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let peer = std::thread::spawn(move || {
+                // Only ONE Ping handshake occurs for both queries on the reused stream.
+                drop(receive(&mut guest, MessageType::PingRequest));
+                guest
+                    .write_all(&wire::build_message(
+                        MessageType::PingResponse,
+                        "",
+                        &AgentPingResponse {
+                            protocol_version: arcbox_constants::wire::AGENT_PROTOCOL_VERSION,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap();
+                for expected_host in ["first.arcbox.local", "second.arcbox.local"] {
+                    let payload = receive(&mut guest, MessageType::ListGuestWebServicesRequest);
+                    let req = ListGuestWebServicesRequest::decode_from_slice(&payload).unwrap();
+                    assert_eq!(req.hostname, expected_host);
+                    guest
+                        .write_all(&wire::build_message(
+                            MessageType::ListGuestWebServicesResponse,
+                            "",
+                            &ListGuestWebServicesResponse::default().encode_to_vec(),
+                        ))
+                        .unwrap();
+                }
+            });
+
+            let client = if blocking {
+                AgentClient::from_fd_blocking(3, host.into_raw_fd())
+            } else {
+                AgentClient::from_fd_async(3, host.into_raw_fd())
+            }
+            .unwrap();
+            let cancelled = CancellationToken::new();
+            let (client, first) = client
+                .list_guest_web_services_keepalive(
+                    ListGuestWebServicesRequest {
+                        hostname: "first.arcbox.local".into(),
+                        ..Default::default()
+                    },
+                    &cancelled,
+                )
+                .await
+                .unwrap();
+            assert_eq!(first, ListGuestWebServicesResponse::default());
+            let (client, second) = client
+                .list_guest_web_services_keepalive(
+                    ListGuestWebServicesRequest {
+                        hostname: "second.arcbox.local".into(),
+                        ..Default::default()
+                    },
+                    &cancelled,
+                )
+                .await
+                .unwrap();
+            assert_eq!(second, ListGuestWebServicesResponse::default());
+            drop(client);
+            peer.join().unwrap();
         }
     }
 }
