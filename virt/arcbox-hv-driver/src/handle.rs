@@ -180,9 +180,11 @@ impl VmHandle for HvHandle {
 #[async_trait]
 impl Vsock for HvHandle {
     /// The descriptor is one end of the VMM process's socketpair into the
-    /// guest's vsock device, passed over the control socket. Like the
-    /// in-process machine, a guest without a listener answers with a
-    /// reset, which reads as EOF.
+    /// guest's vsock device, passed over the control socket once the guest
+    /// completes the handshake (`OP_RESPONSE`). A guest without a listener
+    /// answers with `OP_RST`, which crosses the control socket as
+    /// `Error::Io(ErrorKind::ConnectionRefused)` so callers retry identically
+    /// to VZ and Firecracker.
     async fn dial(&self, port: u32) -> Result<VsockConn> {
         self.inner.require_running()?;
         match self

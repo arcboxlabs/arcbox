@@ -403,6 +403,15 @@ impl HvMachine {
         self.hv_reset_requested.store(false, Ordering::SeqCst);
     }
 
+    /// Enqueues a host-initiated vsock `OP_REQUEST` to `port` in the guest and
+    /// returns a handle that completes when the guest replies.
+    pub(in crate::vmm) fn start_connect_vsock(
+        &self,
+        port: u32,
+    ) -> Result<super::PendingVsockConnect> {
+        self.start_connect_vsock_hv(port)
+    }
+
     /// Opens a host-initiated vsock connection to `port` in the guest.
     pub(in crate::vmm) fn connect_vsock(&self, port: u32) -> Result<std::os::unix::io::RawFd> {
         self.connect_vsock_hv(port)

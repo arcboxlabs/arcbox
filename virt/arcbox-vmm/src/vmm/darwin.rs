@@ -331,14 +331,35 @@ impl Vmm {
         vm.wait_for_stopped(timeout).map_err(VmmError::Hypervisor)
     }
 
+    /// Allocates an HV vsock connection and enqueues `OP_REQUEST` without
+    /// waiting for the guest handshake.
+    ///
+    /// Used by `hv_driver::HvHandle::dial` so it can release its `Vmm` mutex
+    /// before blocking on the guest's `OP_RESPONSE` / `OP_RST` reply.
+    pub(crate) fn start_hv_vsock_connect(
+        &self,
+        port: u32,
+    ) -> Result<super::darwin_hv::PendingVsockConnect> {
+        if self.state != VmmState::Running {
+            return Err(VmmError::invalid_state(format!(
+                "cannot connect vsock: VMM is {:?}",
+                self.state
+            )));
+        }
+        let Machine::Hv(ref hv) = self.machine else {
+            return Err(VmmError::Unsupported(
+                "start_hv_vsock_connect requires the HV backend".to_string(),
+            ));
+        };
+        hv.start_connect_vsock(port)
+    }
+
     /// Connects to a vsock port on the guest VM.
     ///
-    /// For the HV backend, this blocks until the vCPU thread has injected
-    /// the OP_REQUEST into guest memory (up to 30s). After return, the guest
-    /// will respond with RST or RESPONSE — the caller handles both via
-    /// read() returning EOF (RST) or data (RESPONSE + subsequent OP_RW).
-    ///
-    /// For the VZ backend, the fd is immediately usable.
+    /// On both the HV and VZ backends this waits for the guest handshake
+    /// (`OP_RESPONSE` / `OP_RST`, bounded by a 10 s timeout) and maps a guest
+    /// rejection (`OP_RST`) on HV to `ErrorKind::ConnectionRefused` so callers
+    /// can retry transiently refused ports cleanly.
     pub fn connect_vsock(&self, port: u32) -> Result<std::os::unix::io::RawFd> {
         if self.state != VmmState::Running {
             return Err(VmmError::invalid_state(format!(

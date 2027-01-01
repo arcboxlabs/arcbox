@@ -501,6 +501,10 @@ impl HvMachine {
             dm.clear_blk_workers();
             dm.clear_fs_workers();
             dm.clear_balloon_workers();
+            dm.vsock_connections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close();
             dm.wake_vsock_rx();
             dm.wake_console_rx();
         }

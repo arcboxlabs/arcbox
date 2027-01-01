@@ -15,7 +15,6 @@
 //! The machine is always stopped before it drops, also on the last
 //! reference's drop: its io workers hold guest memory (ABX-415).
 
-use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -370,24 +369,44 @@ impl Checkpoint for HvHandle {
     }
 }
 
+/// Adapts a [`VmmError`](crate::error::VmmError) from a vsock dial into the
+/// driver port's [`Error`], preserving `std::io::Error` (notably
+/// `ConnectionRefused` on guest `OP_RST`) so callers retry identically to VZ
+/// and Firecracker.
+struct DialError {
+    port: u32,
+    source: crate::error::VmmError,
+}
+
+impl From<DialError> for Error {
+    fn from(err: DialError) -> Self {
+        match err.source {
+            crate::error::VmmError::Common(arcbox_error::CommonError::Io(io)) => Self::Io(io),
+            other => driver_error(format!("vsock dial port {}", err.port), other),
+        }
+    }
+}
+
 #[async_trait]
 impl Vsock for HvHandle {
-    /// Returns as soon as the request is queued for the guest. A guest
-    /// without a listener answers with a reset, which the caller reads as
-    /// EOF on the returned socket; the dial itself never reports
-    /// `ConnectionRefused`.
+    /// Connects to `port` in the guest and waits for the vsock handshake
+    /// (`OP_RESPONSE` / `OP_RST`). A guest without a listener answers with
+    /// `OP_RST`, which this maps to `Error::Io(ErrorKind::ConnectionRefused)`
+    /// so callers retry identically to VZ and Firecracker.
     async fn dial(&self, port: u32) -> Result<VsockConn> {
         self.inner.require(VmState::Running, "running")?;
-        let inner = Arc::clone(&self.inner);
-        // The dial blocks until a vCPU has queued the request.
-        let raw = tokio::task::spawn_blocking(move || inner.with_vmm(|m| m.connect_vsock(port)))
+        let pending = self
+            .inner
+            .with_vmm(|m| m.start_hv_vsock_connect(port))
+            .ok_or_else(|| driver_error("vsock", std::io::Error::other("machine stopped")))?
+            .map_err(|source| DialError { port, source })?;
+        // Release `self.inner.vmm` before blocking on the guest handshake so
+        // concurrent dials execute in parallel and VM stop/teardown never
+        // deadlocks against an in-flight dial.
+        let fd = tokio::task::spawn_blocking(move || pending.wait_default())
             .await
             .map_err(|e| driver_error("vsock task", e))?
-            .ok_or_else(|| driver_error("vsock", std::io::Error::other("machine stopped")))?
-            .map_err(|e| driver_error(format!("vsock dial port {port}"), e))?;
-        // SAFETY: `connect_vsock` hands over a fresh descriptor that nothing
-        // else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            .map_err(|source| DialError { port, source })?;
         Ok(VsockConn {
             fd,
             mode: IoMode::Blocking,
@@ -418,5 +437,33 @@ impl DebugSnapshot for HvHandle {
     fn snapshot(&self) -> serde_json::Value {
         let snapshot = self.inner.with_vmm(Vmm::debug_snapshot).unwrap_or_default();
         serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dial_error_preserves_connection_refused_and_wraps_non_io_errors() {
+        let refused: Error = DialError {
+            port: 52,
+            source: crate::error::VmmError::from(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "guest reset",
+            )),
+        }
+        .into();
+        match refused {
+            Error::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused),
+            other => panic!("expected Error::Io(ConnectionRefused), got {other:?}"),
+        }
+
+        let dev_err: Error = DialError {
+            port: 52,
+            source: crate::error::VmmError::Device("not ready".into()),
+        }
+        .into();
+        assert!(matches!(dev_err, Error::Driver { driver: "hv", .. }));
     }
 }

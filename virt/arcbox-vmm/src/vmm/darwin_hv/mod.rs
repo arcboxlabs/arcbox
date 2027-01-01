@@ -53,6 +53,7 @@ pub(super) use pl011::Pl011;
 use pl011::{PL011_BASE, PL011_DR, PL011_FR, PL011_SIZE};
 pub(super) use pl031::Pl031;
 pub use psci::CpuPower;
+pub use vsock::PendingVsockConnect;
 
 /// Shared registry of vCPU thread handles.
 ///
