@@ -11,19 +11,16 @@ impl PassthroughFs {
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<(u64, crate::fuse::FuseAttr)> {
         let path = self.get_path(parent, name)?;
 
-        // Fast path: check negative cache first
-        if let Some(ref cache) = self.negative_cache {
-            if cache.contains(&path) {
-                tracing::trace!(path = %path.display(), "negative cache hit");
-                return Err(FsError::not_found(path.display().to_string()));
-            }
+        if let Some(ref cache) = self.negative_cache
+            && cache.contains(&path)
+        {
+            tracing::trace!(path = %path.display(), "negative cache hit");
+            return Err(FsError::not_found(path.display().to_string()));
         }
 
-        // Perform actual lookup
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Add to negative cache
                 if let Some(ref cache) = self.negative_cache {
                     tracing::trace!(path = %path.display(), "adding to negative cache");
                     cache.insert(path.clone());
@@ -34,65 +31,60 @@ impl PassthroughFs {
         };
 
         let file_type = FileType::from_mode(metadata.mode());
-        let relative = self.relative_path(&path);
+        let rel_path = self.relative_path(&path);
+        let key = InodeKey {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
 
-        // Check if we already have this inode
+        // Fast O(1) read-lock path when (dev, ino) and alias path are already tracked.
         {
-            let inodes = self
+            let table = self
                 .inodes
                 .read()
                 .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            for (&ino, data) in inodes.iter() {
-                if data.path == relative {
-                    data.inc_ref();
-                    return Ok((ino, Self::metadata_to_attr(ino, &metadata)));
-                }
+            if let Some(&ino) = table.key_index.get(&key)
+                && let Some(data) = table.entries.get(&ino)
+                && data.paths.iter().any(|p| p == &rel_path)
+            {
+                data.inc_ref();
+                return Ok((ino, Self::metadata_to_attr(ino, &metadata)));
             }
         }
 
-        // Create new inode
-        let kernel_ino = metadata.ino();
-        let inode = self.alloc_inode();
-        {
-            let mut inodes = self
-                .inodes
-                .write()
-                .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            inodes.insert(inode, InodeData::new(relative, file_type, kernel_ino));
-        }
+        let inode = self.register_inode_key(rel_path, file_type, key)?;
 
         Ok((inode, Self::metadata_to_attr(inode, &metadata)))
     }
 
-    /// Decrements the reference count of an inode.
+    /// Decrements the reference count of an inode atomically.
     ///
-    /// When the count reaches zero, the inode is removed from the table.
+    /// When the count reaches zero, acquires the write lock, re-verifies that
+    /// no concurrent lookup incremented the count, and removes the inode from
+    /// all tables and reverse indexes.
     pub fn forget(&self, inode: u64, nlookup: u64) {
-        if inode == Self::ROOT_INODE {
+        if inode == Self::ROOT_INODE || nlookup == 0 {
             return;
         }
 
-        let should_remove = {
-            let inodes = match self.inodes.read() {
-                Ok(i) => i,
-                Err(_) => return,
+        let reached_zero = {
+            let Ok(table) = self.inodes.read() else {
+                return;
             };
-            if let Some(data) = inodes.get(&inode) {
-                for _ in 0..nlookup {
-                    if data.dec_ref() == 1 {
-                        return;
-                    }
-                }
-                data.refcount.load(Ordering::Relaxed) == 0
-            } else {
-                false
-            }
+            let Some(data) = table.entries.get(&inode) else {
+                return;
+            };
+            let prev = data
+                .refcount
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    Some(current.saturating_sub(nlookup))
+                })
+                .unwrap_or(0);
+            prev <= nlookup
         };
 
-        if should_remove {
-            if let Ok(mut inodes) = self.inodes.write() {
-                inodes.remove(&inode);
-            }
+        if reached_zero && let Ok(mut table) = self.inodes.write() {
+            table.remove_if_unreferenced(Self::ROOT_INODE, inode);
         }
     }
 

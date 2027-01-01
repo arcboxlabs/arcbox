@@ -1,46 +1,7 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
-
-/// Inode data stored for each known file/directory.
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(super) struct InodeData {
-    /// Path relative to root.
-    pub(super) path: PathBuf,
-    /// Reference count (for FUSE forget).
-    pub(super) refcount: AtomicU64,
-    /// File type from stat mode.
-    pub(super) file_type: FileType,
-    /// Host kernel inode number (`st_ino`) at registration time.
-    ///
-    /// Used by `DaxFsExt::open_inode_for_dax` for TOCTOU detection: after
-    /// opening the file by path we compare the opened fd's `st_ino` against
-    /// this value. A mismatch means the directory entry was swapped (renamed)
-    /// between our path-to-inode resolution and the open call.
-    pub(super) kernel_ino: u64,
-}
-
-impl InodeData {
-    pub(super) fn new(path: PathBuf, file_type: FileType, kernel_ino: u64) -> Self {
-        Self {
-            path,
-            refcount: AtomicU64::new(1),
-            file_type,
-            kernel_ino,
-        }
-    }
-
-    pub(super) fn inc_ref(&self) {
-        self.refcount.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn dec_ref(&self) -> u64 {
-        self.refcount.fetch_sub(1, Ordering::Relaxed)
-    }
-}
 
 /// File type enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +38,6 @@ impl FileType {
         }
     }
 
-    #[allow(dead_code)]
-    fn is_dir(self) -> bool {
-        self == Self::Directory
-    }
-
     /// Converts to dirent type (DT_*).
     #[must_use]
     pub fn to_dirent_type(self) -> u32 {
@@ -103,7 +59,7 @@ impl FileType {
 #[allow(dead_code)]
 pub(super) struct HandleData {
     /// Shared open file allowing concurrent lock-free `pread`/`pwrite`.
-    pub(super) file: std::sync::Arc<File>,
+    pub(super) file: Arc<File>,
     /// Inode this handle refers to.
     pub(super) inode: u64,
     /// Open flags supplied by the guest.
@@ -116,6 +72,7 @@ pub(super) struct HandleData {
 
 /// Handle data for an open directory.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(super) struct DirHandleData {
     /// Inode this handle refers to.
     pub(super) inode: u64,

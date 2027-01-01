@@ -33,36 +33,25 @@ impl PassthroughFs {
             let metadata = entry.metadata().map_err(FsError::io)?;
             let file_type = FileType::from_mode(metadata.mode());
 
-            // Look up or create inode for this entry
+            // Look up or create inode for this entry via O(1) reverse index
             let entry_path = entry.path();
             let relative = self.relative_path(&entry_path);
+            let key = InodeKey {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            };
             let entry_ino = {
-                let inodes = self
+                let table = self
                     .inodes
                     .read()
                     .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-                let mut found_ino = None;
-                for (&ino, data) in inodes.iter() {
-                    if data.path == relative {
-                        found_ino = Some(ino);
-                        break;
-                    }
-                }
-                found_ino
+                table.key_index.get(&key).copied()
             };
 
             let ino = if let Some(ino) = entry_ino {
                 ino
             } else {
-                // Create new inode
-                let kernel_ino = metadata.ino();
-                let new_ino = self.alloc_inode();
-                let mut inodes = self
-                    .inodes
-                    .write()
-                    .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-                inodes.insert(new_ino, InodeData::new(relative, file_type, kernel_ino));
-                new_ino
+                self.register_inode_key(relative, file_type, key)?
             };
 
             entries.push(DirEntry {

@@ -13,7 +13,6 @@
 mod directories;
 mod file_handles;
 mod inode_ops;
-#[allow(dead_code)]
 mod inode_table;
 mod metadata;
 mod node_ops;
@@ -23,6 +22,8 @@ mod types;
 
 use crate::cache::{NegativeCache, NegativeCacheConfig};
 use crate::error::{FsError, Result};
+pub(crate) use inode_table::InodeKey;
+use inode_table::InodeTable;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -34,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use types::{DirEntry, FileType, PassthroughConfig};
-use types::{DirHandleData, HandleData, InodeData};
+use types::{DirHandleData, HandleData};
 
 /// Passthrough filesystem.
 ///
@@ -44,8 +45,8 @@ use types::{DirHandleData, HandleData, InodeData};
 pub struct PassthroughFs {
     /// Root directory path on host.
     root: PathBuf,
-    /// Inode to data mapping.
-    inodes: RwLock<HashMap<u64, InodeData>>,
+    /// Synchronized inode table and `O(1)` reverse indexes.
+    inodes: RwLock<InodeTable>,
     /// Next inode number.
     next_inode: AtomicU64,
     /// File handle to data mapping.
@@ -89,7 +90,6 @@ impl PassthroughFs {
                 root.display()
             )));
         }
-
         let negative_cache = if config.negative_cache_enabled {
             Some(NegativeCache::new(NegativeCacheConfig {
                 max_entries: config.negative_cache_max_entries,
@@ -106,26 +106,21 @@ impl PassthroughFs {
         // a kernel_ino of 0 would cause every subsequent DAX TOCTOU check on
         // the root inode to silently pass (any real st_ino is non-zero), turning
         // the guard into a no-op and masking rename-based attacks on the root.
-        let root_kernel_ino = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(&root)
-                .map(|m| m.ino())
-                .map_err(|e| {
-                    FsError::io(std::io::Error::new(
-                        e.kind(),
-                        format!("failed to stat root path '{}': {e}", root.display()),
-                    ))
-                })?
-        };
-        let mut inodes = HashMap::new();
-        inodes.insert(
-            Self::ROOT_INODE,
-            InodeData::new(PathBuf::new(), FileType::Directory, root_kernel_ino),
-        );
+        let root_key = std::fs::symlink_metadata(&root)
+            .map(|m| InodeKey {
+                dev: m.dev(),
+                ino: m.ino(),
+            })
+            .map_err(|e| {
+                FsError::io(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to stat root path '{}': {e}", root.display()),
+                ))
+            })?;
 
         Ok(Self {
             root,
-            inodes: RwLock::new(inodes),
+            inodes: RwLock::new(InodeTable::with_root(Self::ROOT_INODE, root_key)),
             next_inode: AtomicU64::new(Self::ROOT_INODE + 1),
             handles: RwLock::new(HashMap::new()),
             dir_handles: RwLock::new(HashMap::new()),
@@ -164,27 +159,28 @@ impl PassthroughFs {
             return Ok(self.root.clone());
         }
 
-        let inodes = self
+        let table = self
             .inodes
             .read()
             .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
 
-        let data = inodes.get(&inode).ok_or(FsError::InvalidHandle(inode))?;
-        Ok(self.root.join(&data.path))
+        let data = table
+            .entries
+            .get(&inode)
+            .ok_or(FsError::InvalidHandle(inode))?;
+        let rel = data
+            .primary_path()
+            .ok_or_else(|| FsError::io(std::io::Error::from_raw_os_error(libc::ENOENT)))?;
+        Ok(self.root.join(rel))
     }
 
-    /// Returns the host kernel `st_ino` that was recorded when this inode was
-    /// first registered (at `lookup` / `create` / `mkdir` / `mknod` time).
-    ///
-    /// Used by `DaxFsExt::open_inode_for_dax` to detect TOCTOU swaps: if the
-    /// opened fd's `st_ino` differs from this value the directory entry was
-    /// renamed between resolution and open.
-    pub(crate) fn kernel_ino_for(&self, inode: u64) -> Option<u64> {
-        let inodes = self
+    /// Returns the host `(st_dev, st_ino)` and file type recorded when `inode` was registered.
+    pub(crate) fn inode_identity(&self, inode: u64) -> Option<(InodeKey, FileType)> {
+        let table = self
             .inodes
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inodes.get(&inode).map(|d| d.kernel_ino)
+        table.entries.get(&inode).map(|d| (d.key, d.file_type))
     }
 
     /// Constructs the full host path for a given parent inode and name.
@@ -198,7 +194,12 @@ impl PassthroughFs {
         // SETUPMAPPING). This is the single choke point for every name-taking
         // opcode (lookup/create/mkdir/mknod/link/symlink/unlink/rmdir/rename).
         let bytes = name.as_encoded_bytes();
-        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        if bytes.is_empty()
+            || bytes == b"."
+            || bytes == b".."
+            || bytes.contains(&b'/')
+            || bytes.contains(&0)
+        {
             return Err(FsError::InvalidPath(format!(
                 "unsafe FUSE name: {}",
                 name.display()
@@ -208,13 +209,19 @@ impl PassthroughFs {
             return Ok(self.root.join(name));
         }
 
-        let inodes = self
+        let table = self
             .inodes
             .read()
             .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
 
-        let parent_data = inodes.get(&parent).ok_or(FsError::InvalidHandle(parent))?;
-        Ok(self.root.join(&parent_data.path).join(name))
+        let parent_data = table
+            .entries
+            .get(&parent)
+            .ok_or(FsError::InvalidHandle(parent))?;
+        let parent_rel = parent_data
+            .primary_path()
+            .ok_or_else(|| FsError::io(std::io::Error::from_raw_os_error(libc::ENOENT)))?;
+        Ok(self.root.join(parent_rel).join(name))
     }
 
     /// Gets the relative path from full path.
@@ -280,7 +287,7 @@ impl PassthroughFs {
         self.inodes
             .write()
             .map_err(poisoned)?
-            .retain(|&inode, _| inode == Self::ROOT_INODE);
+            .retain_only_root(Self::ROOT_INODE);
         Ok(())
     }
 
@@ -306,6 +313,19 @@ impl PassthroughFs {
         if flags & O_TRUNC != 0 {
             opts.truncate(true);
         }
+    }
+
+    fn register_inode_key(
+        &self,
+        rel_path: PathBuf,
+        file_type: FileType,
+        key: InodeKey,
+    ) -> Result<u64> {
+        let mut table = self
+            .inodes
+            .write()
+            .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
+        Ok(table.register_or_inc(|| self.alloc_inode(), rel_path, file_type, key))
     }
 
     fn make_handle_data(&self, file: File, inode: u64, flags: u32) -> HandleData {

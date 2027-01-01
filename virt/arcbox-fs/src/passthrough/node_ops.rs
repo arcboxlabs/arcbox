@@ -30,18 +30,11 @@ impl PassthroughFs {
 
         // Create inode
         let relative = self.relative_path(&path);
-        let kernel_ino = metadata.ino();
-        let inode = self.alloc_inode();
-        {
-            let mut inodes = self
-                .inodes
-                .write()
-                .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            inodes.insert(
-                inode,
-                InodeData::new(relative, FileType::Regular, kernel_ino),
-            );
-        }
+        let key = InodeKey {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        let inode = self.register_inode_key(relative, FileType::Regular, key)?;
 
         // Create file handle
         let handle = self.alloc_handle();
@@ -79,19 +72,11 @@ impl PassthroughFs {
 
         let metadata = std::fs::symlink_metadata(&path).map_err(FsError::io)?;
         let relative = self.relative_path(&path);
-        let kernel_ino = metadata.ino();
-        let inode = self.alloc_inode();
-
-        {
-            let mut inodes = self
-                .inodes
-                .write()
-                .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            inodes.insert(
-                inode,
-                InodeData::new(relative, FileType::Directory, kernel_ino),
-            );
-        }
+        let key = InodeKey {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        let inode = self.register_inode_key(relative, FileType::Directory, key)?;
 
         Ok((inode, Self::metadata_to_attr(inode, &metadata)))
     }
@@ -116,19 +101,11 @@ impl PassthroughFs {
 
         let metadata = std::fs::symlink_metadata(&path).map_err(FsError::io)?;
         let relative = self.relative_path(&path);
-        let kernel_ino = metadata.ino();
-        let inode = self.alloc_inode();
-
-        {
-            let mut inodes = self
-                .inodes
-                .write()
-                .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            inodes.insert(
-                inode,
-                InodeData::new(relative, FileType::Symlink, kernel_ino),
-            );
-        }
+        let key = InodeKey {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        let inode = self.register_inode_key(relative, FileType::Symlink, key)?;
 
         Ok((inode, Self::metadata_to_attr(inode, &metadata)))
     }
@@ -154,16 +131,14 @@ impl PassthroughFs {
 
         // Hard link shares the same inode
         let metadata = std::fs::symlink_metadata(&new_path).map_err(FsError::io)?;
+        let new_rel = self.relative_path(&new_path);
 
-        // Increment reference count
         {
-            let inodes = self
+            let mut table = self
                 .inodes
-                .read()
+                .write()
                 .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            if let Some(data) = inodes.get(&inode) {
-                data.inc_ref();
-            }
+            table.add_link_alias(inode, new_rel);
         }
 
         Ok((inode, Self::metadata_to_attr(inode, &metadata)))
@@ -203,16 +178,11 @@ impl PassthroughFs {
         let metadata = std::fs::symlink_metadata(&path).map_err(FsError::io)?;
         let file_type = FileType::from_mode(metadata.mode());
         let relative = self.relative_path(&path);
-        let kernel_ino = metadata.ino();
-        let inode = self.alloc_inode();
-
-        {
-            let mut inodes = self
-                .inodes
-                .write()
-                .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            inodes.insert(inode, InodeData::new(relative, file_type, kernel_ino));
-        }
+        let key = InodeKey {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        let inode = self.register_inode_key(relative, file_type, key)?;
 
         Ok((inode, Self::metadata_to_attr(inode, &metadata)))
     }
@@ -226,10 +196,10 @@ impl PassthroughFs {
     pub fn unlink(&self, parent: u64, name: &OsStr) -> Result<()> {
         let path = self.get_path(parent, name)?;
         std::fs::remove_file(&path).map_err(FsError::io)?;
-
-        // The old path should now return ENOENT, so we could add it to
-        // negative cache, but since the file is gone, it's cleaner to
-        // just let it be discovered naturally.
+        let rel = self.relative_path(&path);
+        if let Ok(mut table) = self.inodes.write() {
+            table.detach_path(&rel);
+        }
         Ok(())
     }
 
@@ -241,7 +211,12 @@ impl PassthroughFs {
     /// - [`FsError::InvalidHandle`] if the parent inode is invalid
     pub fn rmdir(&self, parent: u64, name: &OsStr) -> Result<()> {
         let path = self.get_path(parent, name)?;
-        std::fs::remove_dir(&path).map_err(FsError::io)
+        std::fs::remove_dir(&path).map_err(FsError::io)?;
+        let rel = self.relative_path(&path);
+        if let Ok(mut table) = self.inodes.write() {
+            table.detach_path(&rel);
+        }
+        Ok(())
     }
 
     /// Renames a file or directory.
@@ -267,21 +242,16 @@ impl PassthroughFs {
         self.invalidate_negative_cache(&old_path);
         self.invalidate_negative_cache(&new_path);
 
-        // Update inode path if we have it cached
+        // Update inode path and descendants if cached
         let old_relative = self.relative_path(&old_path);
         let new_relative = self.relative_path(&new_path);
 
         {
-            let mut inodes = self
+            let mut table = self
                 .inodes
                 .write()
                 .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-            for data in inodes.values_mut() {
-                if data.path == old_relative {
-                    data.path = new_relative;
-                    break;
-                }
-            }
+            table.cascade_rename(&old_relative, &new_relative, false);
         }
 
         Ok(())
