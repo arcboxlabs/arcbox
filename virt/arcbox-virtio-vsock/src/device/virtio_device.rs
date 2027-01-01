@@ -123,9 +123,26 @@ impl VirtioDevice for VirtioVsock {
 
         let mut completions = Vec::new();
         while let Some(chain) = queue.pop_avail() {
+            let total_bytes = chain
+                .descriptors
+                .iter()
+                .filter(|d| !d.is_write())
+                .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+            let Some(total_bytes) = total_bytes.filter(|&n| n <= Self::MAX_PKT_CHAIN_BYTES) else {
+                tracing::warn!(
+                    "Vsock TX: chain {} exceeds max packet size ({} bytes), dropping",
+                    chain.head_idx,
+                    Self::MAX_PKT_CHAIN_BYTES,
+                );
+                queue.push_used(chain.head_idx, 0);
+                queue.write_avail_event();
+                completions.push((chain.head_idx, 0));
+                continue;
+            };
+
             // Walk the descriptor chain to extract the vsock packet (TX
             // descriptors are read-only, guest→host data).
-            let mut packet_data = Vec::new();
+            let mut packet_data = Vec::with_capacity(total_bytes);
             for desc in &chain.descriptors {
                 if !desc.is_write() {
                     if let Some(data) = queue.mem().slice(desc.addr as usize, desc.len as usize) {

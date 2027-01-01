@@ -167,6 +167,9 @@ impl VirtioVsock {
     pub const HOST_CID: u64 = HOST_CID;
     /// Reserved CID.
     pub const RESERVED_CID: u64 = RESERVED_CID;
+    /// Maximum per-chain TX byte budget (`64 KiB + virtio_vsock_hdr`).
+    /// Prevents a single malicious descriptor chain from triggering large host allocations.
+    pub const MAX_PKT_CHAIN_BYTES: usize = 65_536 + VsockHeader::SIZE;
 
     /// Creates a new vsock device.
     #[must_use]
@@ -518,14 +521,30 @@ impl VirtioVsock {
                 .ok_or_else(|| VirtioError::NotReady("TX queue not ready".into()))?;
 
             while let Some((head_idx, chain)) = queue.pop_avail() {
-                let mut data = Vec::new();
+                let descs: Vec<_> = chain.copied().collect();
+                let total_bytes = descs
+                    .iter()
+                    .filter(|d| !d.is_write_only())
+                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+                let Some(total_bytes) = total_bytes.filter(|&n| n <= Self::MAX_PKT_CHAIN_BYTES)
+                else {
+                    tracing::warn!(
+                        "Vsock TX: descriptor chain {} exceeds max packet size ({} bytes), dropping",
+                        head_idx,
+                        Self::MAX_PKT_CHAIN_BYTES
+                    );
+                    raw_packets.push((head_idx, Vec::new()));
+                    continue;
+                };
 
-                for desc in chain {
+                let mut data = Vec::with_capacity(total_bytes);
+                for desc in descs {
                     if !desc.is_write_only() {
                         // Read-only buffers contain the guest-produced packet.
                         let start = desc.addr as usize;
-                        let end = start + desc.len as usize;
-                        if end <= memory.len() {
+                        if let Some(end) = start.checked_add(desc.len as usize)
+                            && end <= memory.len()
+                        {
                             data.extend_from_slice(&memory[start..end]);
                         }
                     }

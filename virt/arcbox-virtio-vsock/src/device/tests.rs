@@ -696,36 +696,74 @@ fn next_rx_capacity_reads_the_next_chains_writable_bytes_without_consuming_it() 
     let write = arcbox_virtio_core::queue::flags::WRITE;
     let next = arcbox_virtio_core::queue::flags::NEXT;
 
+    let qcfg = QueueConfig {
+        desc_addr: desc_addr as u64,
+        avail_addr: avail_addr as u64,
+        used_addr: used_addr as u64,
+        size: q_size as u16,
+        ready: true,
+        gpa_base: 0,
+    };
+    // SAFETY: `memory` outlives `w1` and is only mutated between calls.
+    let w1 =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0) };
     // Empty ring: nothing to land in.
-    assert_eq!(
-        VirtioVsock::next_rx_capacity(&mut memory, desc_addr, avail_addr, used_addr, q_size, 0),
-        0
-    );
+    assert_eq!(VirtioVsock::next_rx_capacity(&w1, &qcfg), 0);
 
     // One 3776-byte buffer, as the driver posts.
     write_descriptor(&mut memory, desc_addr, 0, 0x8000, 3776, write, 0);
     avail_ring_push(&mut memory, avail_addr, q_size, 0);
-    assert_eq!(
-        VirtioVsock::next_rx_capacity(&mut memory, desc_addr, avail_addr, used_addr, q_size, 0),
-        3776
-    );
+    assert_eq!(VirtioVsock::next_rx_capacity(&w1, &qcfg), 3776);
     // Reading again consumes nothing.
-    assert_eq!(
-        VirtioVsock::next_rx_capacity(&mut memory, desc_addr, avail_addr, used_addr, q_size, 0),
-        3776
-    );
+    assert_eq!(VirtioVsock::next_rx_capacity(&w1, &qcfg), 3776);
 
     // A chain sums its writable descriptors and skips read-only ones.
     let mut memory2 = vec![0u8; 0x10000];
     let (d2, a2, u2) = setup_virtqueue_layout(&mut memory2, 0x4000, q_size);
+    let qcfg2 = QueueConfig {
+        desc_addr: d2 as u64,
+        avail_addr: a2 as u64,
+        used_addr: u2 as u64,
+        size: q_size as u16,
+        ready: true,
+        gpa_base: 0,
+    };
     write_descriptor(&mut memory2, d2, 0, 0x8000, 100, next, 1);
     write_descriptor(&mut memory2, d2, 1, 0x9000, 1000, write | next, 2);
     write_descriptor(&mut memory2, d2, 2, 0xa000, 24, write, 0);
     avail_ring_push(&mut memory2, a2, q_size, 0);
-    assert_eq!(
-        VirtioVsock::next_rx_capacity(&mut memory2, d2, a2, u2, q_size, 0),
-        1024
+    // SAFETY: `memory2` outlives `w2`.
+    let w2 =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory2.as_mut_ptr(), memory2.len(), 0) };
+    assert_eq!(VirtioVsock::next_rx_capacity(&w2, &qcfg2), 1024);
+
+    // Oversized TX chain (> MAX_PKT_CHAIN_BYTES) completes with 0 length without OOM.
+    let mut vsock = VirtioVsock::new(VsockConfig::default());
+    let mut memory3 = vec![0u8; 0x8000];
+    let (d3, a3, u3) = setup_virtqueue_layout(&mut memory3, 0x1000, q_size);
+    write_descriptor(
+        &mut memory3,
+        d3,
+        0,
+        0x4000,
+        (VirtioVsock::MAX_PKT_CHAIN_BYTES + 1) as u32,
+        0,
+        0,
     );
+    avail_ring_push(&mut memory3, a3, q_size, 0);
+    let qcfg3 = QueueConfig {
+        desc_addr: d3 as u64,
+        avail_addr: a3 as u64,
+        used_addr: u3 as u64,
+        size: q_size as u16,
+        ready: true,
+        gpa_base: 0,
+    };
+    // SAFETY: `memory3` outlives `w3`.
+    let w3 =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory3.as_mut_ptr(), memory3.len(), 0) };
+    let done = <VirtioVsock as VirtioDevice>::process_queue(&mut vsock, 1, &w3, &qcfg3).unwrap();
+    assert_eq!(done, vec![(0, 0)]);
 }
 
 /// The Linux driver's RX buffer: `SKB_WITH_OVERHEAD(4 KiB)` on a 4 KiB-page
