@@ -51,6 +51,7 @@ pub mod timer_wheel;
 #[cfg(target_os = "macos")]
 pub mod darwin;
 
+pub use arcbox_proxy::EgressPolicy;
 pub use error::{NetError, Result};
 
 /// Network mode.

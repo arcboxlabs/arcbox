@@ -34,29 +34,40 @@ pub(super) fn handle_intercepted_frame(
     let frame = &intercepted.frame;
     match intercepted.kind {
         InterceptedKind::Dhcp => {
-            handle_dhcp(
-                frame,
-                guest_tx,
-                dhcp_server,
+            if egress.egress_policy().allows_gateway_udp_service(
+                Ipv4Addr::BROADCAST.into(),
+                67,
                 gateway_ip,
-                gateway_mac,
-                guest_mac,
-                mtu,
-            );
+            ) {
+                handle_dhcp(
+                    frame,
+                    guest_tx,
+                    dhcp_server,
+                    gateway_ip,
+                    gateway_mac,
+                    guest_mac,
+                    mtu,
+                );
+            }
         }
         InterceptedKind::Dns => {
-            handle_dns(
-                frame,
-                guest_tx,
-                dns_forwarder,
-                dns_reply_tx,
-                dns_log,
-                cancel,
-                gateway_ip,
-                gateway_mac,
-                guest_mac,
-                mtu,
-            );
+            if egress
+                .egress_policy()
+                .allows_gateway_udp_service(gateway_ip.into(), 53, gateway_ip)
+            {
+                handle_dns(
+                    frame,
+                    guest_tx,
+                    dns_forwarder,
+                    dns_reply_tx,
+                    dns_log,
+                    cancel,
+                    gateway_ip,
+                    gateway_mac,
+                    guest_mac,
+                    mtu,
+                );
+            }
         }
         InterceptedKind::Udp | InterceptedKind::Icmp => {
             egress.handle_outbound(frame, guest_mac);

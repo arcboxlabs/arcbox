@@ -96,6 +96,10 @@ pub struct NetworkDatapath {
     /// resolved from the operator's policy. `None` connects everything
     /// directly.
     pub proxy_env: Option<ProxyEnvironment>,
+    /// Outbound egress policy enforced across TCP, UDP, ICMP, and gateway DNS.
+    pub egress_policy: arcbox_proxy::EgressPolicy,
+    /// When `true`, uses the compact Sandbox packet pool preset on [`FrameClassifier`].
+    pub compact_pool: bool,
     /// Requests from [`DatapathControl`] handles (see [`Self::control`]).
     control_rx: mpsc::UnboundedReceiver<control::Command>,
     control_tx: mpsc::UnboundedSender<control::Command>,
@@ -123,6 +127,7 @@ impl NetworkDatapath {
         cancel: CancellationToken,
         mtu: usize,
     ) -> Self {
+        let egress_policy = egress.egress_policy().clone();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         Self {
             guest_fd,
@@ -140,6 +145,8 @@ impl NetworkDatapath {
             frame_sink: None,
             conn_sink: None,
             proxy_env: None,
+            egress_policy,
+            compact_pool: false,
             control_rx,
             control_tx,
         }
@@ -156,6 +163,19 @@ impl NetworkDatapath {
     /// Tunnels guest egress through `env`'s proxy, honouring its bypass list.
     pub fn set_proxy_env(&mut self, env: ProxyEnvironment) {
         self.proxy_env = Some(env);
+    }
+
+    /// Configures the outbound [`EgressPolicy`](arcbox_proxy::EgressPolicy) on
+    /// both [`HostEgress`] and the [`TcpBridge`] created by [`Self::run`].
+    pub fn set_egress_policy(&mut self, policy: arcbox_proxy::EgressPolicy) {
+        self.egress.set_egress_policy(policy.clone());
+        self.egress_policy = policy;
+    }
+
+    /// Selects the compact Sandbox packet pool (`256` × `2 KiB` + `32` × `64 KiB`)
+    /// when `compact` is `true`.
+    pub fn set_compact_pool(&mut self, compact: bool) {
+        self.compact_pool = compact;
     }
 
     /// Attaches a frame sink for host-to-guest RX injection.
@@ -199,6 +219,8 @@ impl NetworkDatapath {
             frame_sink,
             conn_sink,
             proxy_env,
+            egress_policy,
+            compact_pool,
             mut control_rx,
             control_tx,
         } = self;
@@ -217,11 +239,17 @@ impl NetworkDatapath {
         let mut source = FdFrameSource::new(guest_raw_fd);
 
         // Frame classifier — fed frames via the source; it owns no fd.
-        let mut device = FrameClassifier::new(gateway_ip, mtu);
+        let mut device = if compact_pool {
+            FrameClassifier::compact(gateway_ip, mtu)
+        } else {
+            FrameClassifier::new(gateway_ip, mtu)
+        };
         device.set_gateway_mac(gateway_mac);
 
         // TCP shim: handshake synthesizer + fast-path data plane.
         let mut tcp_bridge = TcpBridge::new(gateway_ip);
+        egress.set_egress_policy(egress_policy.clone());
+        tcp_bridge.set_egress_policy(egress_policy);
 
         // Enable large frame mode when using the channel-based FrameSink
         // (no socketpair 2048-byte datagram limit). This sends entire
