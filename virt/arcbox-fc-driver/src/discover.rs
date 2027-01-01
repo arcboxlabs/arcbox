@@ -65,19 +65,16 @@ fn process_is_firecracker(pid: u32) -> bool {
         clippy::cast_possible_wrap,
         reason = "Firecracker pid fits platform pid_t"
     )]
-    if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err() {
-        return false;
-    }
+    let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok();
     #[cfg(target_os = "linux")]
     {
-        match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            Ok(comm) => comm.trim_end().starts_with("firecracker"),
-            Err(_) => false,
-        }
+        alive
+            && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|comm| comm.trim_end().starts_with("firecracker"))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        alive
     }
 }
 

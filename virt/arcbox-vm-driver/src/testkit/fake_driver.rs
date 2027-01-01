@@ -245,8 +245,7 @@ impl FakeDriver {
     pub fn shutdowns(&self, vm: &VmId) -> Vec<ShutdownMode> {
         self.inner
             .registered(vm)
-            .map(|vm| vm.shutdowns())
-            .unwrap_or_default()
+            .map_or_default(|vm| vm.shutdowns())
     }
 
     /// End `vm` as if its VMM process had been killed out from under
