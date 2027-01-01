@@ -169,7 +169,8 @@ fn run_iptables(executable: &Path, verb: &str, spec: &[String]) -> io::Result<bo
     let output = std::process::Command::new(executable)
         .args(["-w", "2", verb, "INPUT"])
         .args(spec)
-        .output()?;
+        .output()
+        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", executable.display())))?;
     if output.status.success() {
         return Ok(true);
     }
@@ -240,5 +241,17 @@ mod tests {
         assert_eq!(removals, 4);
         guard.remove_with(|_, _| panic!("must not remove twice"));
         guard.cleaned.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn missing_executable_error_names_the_tool_path() {
+        let missing = Path::new("/nonexistent/arcbox-test/iptables");
+        let err = run_iptables(missing, "-C", &["-j".into(), "ACCEPT".into()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string()
+                .contains("/nonexistent/arcbox-test/iptables"),
+            "error must name missing executable path: {err}"
+        );
     }
 }
