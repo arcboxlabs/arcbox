@@ -155,6 +155,20 @@ impl HostEgress {
         self.inbound.cleanup();
     }
 
+    /// Total number of tracked outbound and inbound UDP flows (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub fn active_flow_count(&self) -> usize {
+        self.udp.flow_count() + self.inbound.udp_flow_count()
+    }
+
+    /// Returns true if any UDP flow is currently tracked (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub fn has_active_flows(&self) -> bool {
+        self.active_flow_count() > 0
+    }
+
     /// Expire a specific flow by address (called from timer wheel).
     ///
     /// This is the timer-wheel-driven counterpart to `maintenance()`.

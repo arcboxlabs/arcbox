@@ -184,9 +184,15 @@ impl InboundRelay {
         }
 
         let ip_start = ETH_HEADER_LEN;
-        let protocol = frame[ip_start + 9];
-
         let ihl = ((frame[ip_start] & 0x0F) as usize) * 4;
+        if ihl < 20 {
+            return false;
+        }
+        let flags_frag = u16::from_be_bytes([frame[ip_start + 6], frame[ip_start + 7]]);
+        if (flags_frag & 0x3FFF) != 0 {
+            return false;
+        }
+        let protocol = frame[ip_start + 9];
         let l4_start = ip_start + ihl;
 
         match protocol {
@@ -329,6 +335,12 @@ impl InboundRelay {
     // -----------------------------------------------------------------------
     // Maintenance
     // -----------------------------------------------------------------------
+
+    /// Number of active inbound UDP associations (`O(1)`).
+    #[inline]
+    pub(crate) fn udp_flow_count(&self) -> usize {
+        self.udp_flows.len()
+    }
 
     /// Removes expired UDP flows.
     pub(crate) fn cleanup(&mut self) {

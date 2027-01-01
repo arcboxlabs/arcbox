@@ -90,10 +90,15 @@ async fn build_udp_transport(
     }
 }
 
+/// Maximum concurrent outbound UDP flows tracked before LRU eviction.
+const MAX_UDP_FLOWS: usize = 4096;
+
 /// Per-flow UDP state.
 struct UdpFlow {
     /// Last time traffic was seen on this flow.
     last_active: Instant,
+    /// Monotonic access sequence for deterministic LRU eviction.
+    last_seq: u64,
     /// Channel to send subsequent payloads to the flow's host socket task.
     payload_tx: mpsc::Sender<Vec<u8>>,
 }
@@ -102,6 +107,8 @@ struct UdpFlow {
 pub(super) struct UdpProxy {
     /// Active flows keyed by (src_ip, src_port, dst_ip, dst_port).
     flows: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), UdpFlow>,
+    max_flows: usize,
+    next_seq: u64,
     reply_tx: mpsc::Sender<Vec<u8>>,
     gateway_mac: [u8; 6],
     /// Gateway IP — connections to this IP are translated to loopback
@@ -126,6 +133,8 @@ impl UdpProxy {
     ) -> Self {
         Self {
             flows: HashMap::new(),
+            max_flows: MAX_UDP_FLOWS,
+            next_seq: 0,
             reply_tx,
             gateway_mac,
             gateway_ip,
@@ -135,6 +144,11 @@ impl UdpProxy {
         }
     }
 
+    #[inline]
+    pub(super) fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
     /// Proxies a UDP packet from the guest to the host network.
     pub(super) fn proxy_udp(
         &mut self,
@@ -142,18 +156,37 @@ impl UdpProxy {
         guest_mac: [u8; 6],
         cancel: CancellationToken,
     ) {
-        // Parse IP + UDP headers from the frame.
-        if frame.len() < ETH_HEADER_LEN + 28 {
+        // Parse and validate Ethernet + IPv4 + UDP headers.
+        if frame.len() < ETH_HEADER_LEN + 28 || frame[12..14] != [0x08, 0x00] {
             return;
         }
 
         let ip_start = ETH_HEADER_LEN;
-        let ihl = ((frame[ip_start] & 0x0F) as usize) * 4;
-        let l4_start = ip_start + ihl;
-
-        if frame.len() < l4_start + 8 {
+        if (frame[ip_start] >> 4) != 4 || frame[ip_start + 9] != 17 {
             return;
         }
+        let ihl = ((frame[ip_start] & 0x0F) as usize) * 4;
+        if ihl < 20 {
+            return;
+        }
+
+        // Drop fragmented IPv4 packets (MF=0x2000 or non-zero fragment offset
+        // 0x1FFF): non-initial fragments carry raw payload at `l4_start` rather
+        // than a UDP header, and `FrameClassifier` reassembles valid datagrams
+        // upstream before dispatching to `HostEgress`.
+        let flags_frag = u16::from_be_bytes([frame[ip_start + 6], frame[ip_start + 7]]);
+        if (flags_frag & 0x3FFF) != 0 {
+            return;
+        }
+
+        let ip_total_len = u16::from_be_bytes([frame[ip_start + 2], frame[ip_start + 3]]) as usize;
+        let Some(ip_end) = ip_start.checked_add(ip_total_len) else {
+            return;
+        };
+        if ip_total_len < ihl + 8 || ip_end > frame.len() {
+            return;
+        }
+        let l4_start = ip_start + ihl;
 
         let src_ip = Ipv4Addr::new(
             frame[ip_start + 12],
@@ -171,7 +204,7 @@ impl UdpProxy {
         let dst_port = u16::from_be_bytes([frame[l4_start + 2], frame[l4_start + 3]]);
         let udp_len = u16::from_be_bytes([frame[l4_start + 4], frame[l4_start + 5]]) as usize;
 
-        if udp_len < 8 || l4_start + udp_len > frame.len() {
+        if udp_len < 8 || l4_start + udp_len > ip_end {
             return;
         }
 
@@ -180,7 +213,9 @@ impl UdpProxy {
 
         // Existing flow: send payload through its channel.
         if let Some(flow) = self.flows.get_mut(&flow_key) {
+            self.next_seq = self.next_seq.wrapping_add(1);
             flow.last_active = Instant::now();
+            flow.last_seq = self.next_seq;
             if flow.payload_tx.try_send(payload).is_err() {
                 // Task exited or channel full — remove stale flow so it
                 // gets recreated on the next packet.
@@ -189,13 +224,30 @@ impl UdpProxy {
             return;
         }
 
+        if self.flows.len() >= self.max_flows {
+            self.cleanup_stale_flows();
+            while self.flows.len() >= self.max_flows {
+                let Some(lru_key) = self
+                    .flows
+                    .iter()
+                    .min_by_key(|(_, f)| f.last_seq)
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                self.flows.remove(&lru_key);
+            }
+        }
+
         // New flow: create a channel and spawn a task that owns the socket.
         let (payload_tx, mut payload_rx) = mpsc::channel::<Vec<u8>>(64);
+        self.next_seq = self.next_seq.wrapping_add(1);
 
         self.flows.insert(
             flow_key,
             UdpFlow {
                 last_active: Instant::now(),
+                last_seq: self.next_seq,
                 payload_tx,
             },
         );
@@ -298,11 +350,12 @@ impl UdpProxy {
         });
     }
 
-    /// Removes flows inactive for more than 60 seconds.
+    /// Removes flows inactive for more than 60 seconds or whose task exited.
     pub(super) fn cleanup_stale_flows(&mut self) {
         let now = Instant::now();
-        self.flows
-            .retain(|_, flow| now.duration_since(flow.last_active).as_secs() < 60);
+        self.flows.retain(|_, flow| {
+            !flow.payload_tx.is_closed() && now.duration_since(flow.last_active).as_secs() < 60
+        });
     }
 }
 
@@ -393,13 +446,15 @@ mod tests {
             Ipv4Addr::new(8, 8, 8, 8),
             53,
         );
+        let (payload_tx, _rx) = mpsc::channel::<Vec<u8>>(1);
         proxy.flows.insert(
             key,
             UdpFlow {
                 last_active: Instant::now()
                     .checked_sub(std::time::Duration::from_secs(120))
                     .unwrap(),
-                payload_tx: mpsc::channel(1).0,
+                last_seq: 1,
+                payload_tx,
             },
         );
         assert_eq!(proxy.flows.len(), 1);
@@ -526,5 +581,59 @@ mod tests {
     #[tokio::test]
     async fn udp_proxy_uses_ipv6_socks5_control_endpoint() {
         udp_proxy_through_socks5(std::net::Ipv6Addr::LOCALHOST.into()).await;
+    }
+
+    #[tokio::test]
+    async fn udp_proxy_drops_ipv4_fragments_and_evicts_lru_flows_at_capacity() {
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let gw_ip = Ipv4Addr::new(10, 0, 2, 1);
+        let gw_mac = [0x02, 0, 0, 0, 0, 1];
+        let guest_mac = [0x02, 0, 0, 0, 0, 99];
+        let mut proxy = UdpProxy::new(reply_tx, gw_mac, gw_ip, 1500);
+        proxy.max_flows = 2;
+
+        // Both initial MF=1 fragment (`0x2000`) and non-initial fragment (`0x0001`)
+        // must be dropped without creating flows.
+        for frag in [0x2000u16, 0x0001u16, 0x2005u16] {
+            let mut frame = make_udp_frame(Ipv4Addr::new(10, 0, 2, 2), gw_ip, 9000, 9999, b"frag");
+            frame[ETH_HEADER_LEN + 6..ETH_HEADER_LEN + 8].copy_from_slice(&frag.to_be_bytes());
+            proxy.proxy_udp(&frame, guest_mac, CancellationToken::new());
+            assert_eq!(proxy.flow_count(), 0);
+        }
+
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = CancellationToken::new();
+
+        let f1 = make_udp_frame(Ipv4Addr::new(10, 0, 2, 2), gw_ip, 10001, port, b"one");
+        let f2 = make_udp_frame(Ipv4Addr::new(10, 0, 2, 2), gw_ip, 10002, port, b"two");
+        let f3 = make_udp_frame(Ipv4Addr::new(10, 0, 2, 2), gw_ip, 10003, port, b"three");
+
+        proxy.proxy_udp(&f1, guest_mac, cancel.clone());
+        proxy.proxy_udp(&f2, guest_mac, cancel.clone());
+        assert_eq!(proxy.flow_count(), 2);
+
+        // Touch flow 10001 so flow 10002 becomes LRU.
+        proxy.proxy_udp(&f1, guest_mac, cancel.clone());
+        proxy.proxy_udp(&f3, guest_mac, cancel.clone());
+
+        assert_eq!(proxy.flow_count(), 2);
+        assert!(
+            proxy
+                .flows
+                .contains_key(&(Ipv4Addr::new(10, 0, 2, 2), 10001, gw_ip, port))
+        );
+        assert!(
+            !proxy
+                .flows
+                .contains_key(&(Ipv4Addr::new(10, 0, 2, 2), 10002, gw_ip, port)),
+            "LRU UDP flow 10002 must be evicted"
+        );
+        assert!(
+            proxy
+                .flows
+                .contains_key(&(Ipv4Addr::new(10, 0, 2, 2), 10003, gw_ip, port))
+        );
+        cancel.cancel();
     }
 }
