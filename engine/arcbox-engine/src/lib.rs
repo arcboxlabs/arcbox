@@ -18,6 +18,7 @@ pub mod vm;
 pub mod vm_lifecycle;
 
 pub use error::{EngineError, Result};
+pub use machine::GuestShareRole;
 
 // The platform vocabulary the layers above compose with. They reach the
 // hypervisor through here, which is what keeps `arcbox-vmm` and

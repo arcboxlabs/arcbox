@@ -45,6 +45,7 @@ mod host_hold;
 mod maintenance;
 #[cfg(target_os = "macos")]
 mod serial;
+pub mod shares;
 mod stop_owner;
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,7 @@ mod web_ports;
 pub use clone::clone_file;
 pub use host_hold::HostHold;
 pub use maintenance::StorageMaintenance;
+pub use shares::{GuestShareRole, guest_share_role_for, vm_shared_dirs_for_role};
 use transfer::DataDisk;
 pub use web_ports::{MachineWebPorts, WebPortPolicy};
 
