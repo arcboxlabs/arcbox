@@ -92,6 +92,8 @@ pub struct Vmm {
     skip_hypervisor_stop: bool,
     /// Selects the compact per-VM NAT packet pool instead of the daemon-sized pool.
     compact_network_pool: bool,
+    /// Outbound egress policy for the user-mode NAT datapath.
+    egress_policy: arcbox_net::EgressPolicy,
     /// Typed VM handle — Virtualization.framework managed VM.
     #[cfg(target_os = "macos")]
     darwin_vm: Option<arcbox_hypervisor::darwin::DarwinVm>,
@@ -196,6 +198,7 @@ impl Vmm {
             event_loop: None,
             skip_hypervisor_stop: false,
             compact_network_pool: false,
+            egress_policy: arcbox_net::EgressPolicy::Permissive,
             #[cfg(target_os = "macos")]
             darwin_vm: None,
             #[cfg(target_os = "linux")]
@@ -253,6 +256,25 @@ impl Vmm {
     #[must_use]
     pub const fn compact_network_pool(&self) -> bool {
         self.compact_network_pool
+    }
+
+    /// Sets the outbound egress policy for the VM's user-mode NAT datapath
+    /// (`EgressPolicy::Permissive` by default for the System VM and Distro
+    /// Machines). Must be called before `initialize()`.
+    pub fn set_egress_policy(&mut self, policy: arcbox_net::EgressPolicy) {
+        #[cfg(target_os = "macos")]
+        match self.machine {
+            Machine::Vz => {}
+            Machine::Hv(ref mut hv) => hv.set_egress_policy(policy.clone()),
+            Machine::Qemu(ref mut qemu) => qemu.set_egress_policy(policy.clone()),
+        }
+        self.egress_policy = policy;
+    }
+
+    /// Returns the outbound egress policy configured for this VM.
+    #[must_use]
+    pub const fn egress_policy(&self) -> &arcbox_net::EgressPolicy {
+        &self.egress_policy
     }
 
     /// Sets the shared DNS context from the host-side `NetworkManager`.

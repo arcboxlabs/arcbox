@@ -22,7 +22,7 @@ impl HvMachine {
         device_manager: &mut crate::device::DeviceManager,
         primary_net_id: crate::device::DeviceId,
     ) -> Result<()> {
-        use arcbox_net::darwin::guest_nat::{self, GuestNat};
+        use arcbox_net::darwin::guest_nat::{self, GuestNat, GuestNatOptions};
 
         // 1. Create a SOCK_DGRAM socketpair for L2 Ethernet frame exchange.
         let mut fds: [libc::c_int; 2] = [0; 2];
@@ -135,11 +135,15 @@ impl HvMachine {
             mut datapath,
             inbound,
             cancel,
-        } = GuestNat::new(
+        } = GuestNat::with_options(
             host_fd,
             net_mtu,
             self.shared_dns.as_ref(),
             self.proxy_env.clone(),
+            GuestNatOptions {
+                egress_policy: self.egress_policy.clone(),
+                compact_pool: self.compact_network_pool,
+            },
         );
         self.net_cancel = Some(cancel);
         self.net_control = Some(datapath.control());

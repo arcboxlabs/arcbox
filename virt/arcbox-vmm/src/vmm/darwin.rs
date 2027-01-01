@@ -211,8 +211,15 @@ impl Vmm {
         // UDP datagrams to it (ABX-428); guest-bound TCP segments are bounded
         // by the peer's advertised MSS (TcpBridge peer_mss).
         let net_mtu = arcbox_hypervisor::darwin::desired_network_mtu();
-        let nic =
-            darwin_net::GuestNic::new(net_mtu, self.shared_dns.as_ref(), self.proxy_env.clone())?;
+        let nic = darwin_net::GuestNic::new(
+            net_mtu,
+            self.shared_dns.as_ref(),
+            self.proxy_env.clone(),
+            arcbox_net::darwin::guest_nat::GuestNatOptions {
+                egress_policy: self.egress_policy.clone(),
+                compact_pool: self.compact_network_pool,
+            },
+        )?;
         self.net_cancel = Some(nic.cancel);
         self.inbound_listener_manager = Some(nic.inbound);
 

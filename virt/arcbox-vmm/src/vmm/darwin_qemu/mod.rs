@@ -47,6 +47,7 @@ pub struct QemuMachine {
     shared_dns: Option<arcbox_net::dns::SharedDns>,
     proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
     compact_network_pool: bool,
+    egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy,
     /// This run's pidfile, under [`QemuHost::run_dir`].
     pidfile: PathBuf,
     /// Built by `initialize`, spent by `start`.
@@ -98,6 +99,7 @@ impl QemuMachine {
             shared_dns: None,
             proxy_env: None,
             compact_network_pool: false,
+            egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy::Permissive,
             pidfile,
             launch: None,
             consoles: None,
@@ -136,6 +138,18 @@ impl QemuMachine {
         self.compact_network_pool
     }
 
+    /// Sets the outbound egress policy. Must be called before [`Self::initialize`].
+    pub fn set_egress_policy(&mut self, policy: arcbox_net::darwin::guest_nat::EgressPolicy) {
+        self.egress_policy = policy;
+    }
+
+    /// Returns the outbound egress policy.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn egress_policy(&self) -> &arcbox_net::darwin::guest_nat::EgressPolicy {
+        &self.egress_policy
+    }
+
     /// Creates every channel into the guest and renders the command line.
     pub fn initialize(&mut self) -> Result<()> {
         if !self.host.binary.is_file() {
@@ -166,8 +180,15 @@ impl QemuMachine {
         let net_fd = if self.config.networking {
             // Untagged frames at the default MTU; QEMU's dgram netdev
             // carries no virtio-net header, as VZ's file handle does not.
-            let nic =
-                darwin_net::GuestNic::new(1500, self.shared_dns.as_ref(), self.proxy_env.clone())?;
+            let nic = darwin_net::GuestNic::new(
+                1500,
+                self.shared_dns.as_ref(),
+                self.proxy_env.clone(),
+                arcbox_net::darwin::guest_nat::GuestNatOptions {
+                    egress_policy: self.egress_policy.clone(),
+                    compact_pool: self.compact_network_pool,
+                },
+            )?;
             self.net_cancel = Some(nic.cancel);
             self.inbound_listener_manager = Some(nic.inbound);
             let fd = nic.guest_fd.as_raw_fd();

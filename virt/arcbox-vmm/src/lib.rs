@@ -93,6 +93,7 @@ pub mod vsock_manager {
 
 #[cfg(target_os = "macos")]
 pub use arcbox_hypervisor::darwin::SerialReaders;
+pub use arcbox_net::EgressPolicy;
 pub use boot::{BootParams, KernelLoader, KernelType};
 pub use builder::{VmBuilder, VmInstance};
 pub use device::{

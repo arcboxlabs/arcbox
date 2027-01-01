@@ -131,7 +131,8 @@ pub fn run(args: Args, runtime: &tokio::runtime::Runtime) -> std::io::Result<i32
     let server = Arc::new(Server {
         id: args.id,
         dir: args.socket.parent().map_or_default(PathBuf::from),
-        driver: HvMachineDriver::new(None, proxy),
+        driver: HvMachineDriver::new(None, proxy)
+            .with_default_egress_policy((&default_policy).into()),
         active_egress_policy: Mutex::new(default_policy.clone()),
         default_egress_policy: default_policy,
         runtime: runtime.handle().clone(),
@@ -317,6 +318,7 @@ impl Server {
 
     fn record_egress_policy(&self, policy: Option<EgressPolicy>) {
         let resolved = policy.unwrap_or_else(|| self.default_egress_policy.clone());
+        self.driver.set_egress_policy((&resolved).into());
         *lock(&self.active_egress_policy) = resolved;
     }
 
@@ -628,5 +630,120 @@ mod tests {
 
         let (event, _) = wire::recv::<Event>(&watcher_client).unwrap();
         assert_eq!(event, Event::Exited(ExitStatus::exited(7)));
+    }
+
+    #[test]
+    fn server_threads_default_and_override_egress_policy_into_hv_driver_on_boot_and_restore() {
+        use arcbox_vm_driver::{
+            BootSpec, CheckpointFormat, CheckpointImage, IsolationSpec, RestoreSpec, VmSpec,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), Permissions::from_mode(0o700)).unwrap();
+        let kernel_path = temp.path().join("vmlinux");
+        std::fs::write(&kernel_path, b"").unwrap();
+        let id = VmId::new("hv-wire-egress").unwrap();
+        let spec = VmSpec {
+            id: id.clone(),
+            cpus: 2,
+            memory_mib: 256,
+            boot: BootSpec::Kernel {
+                image: kernel_path,
+                cmdline: "console=hvc0".into(),
+                initrd: None,
+            },
+            disks: Vec::new(),
+            nics: Vec::new(),
+            vsock: None,
+            shares: Vec::new(),
+            console: ConsoleSpec::Off,
+            balloon: false,
+            entropy: false,
+            dirty_tracking: false,
+            isolation: IsolationSpec::None,
+            rosetta: false,
+            nested_virt: false,
+            debug_console: None,
+        };
+        let ckpt_dir = temp.path().join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        std::fs::set_permissions(&ckpt_dir, Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(ckpt_dir.join("vm.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+        let image = CheckpointImage {
+            dir: ckpt_dir,
+            format: CheckpointFormat::new(arcbox_vmm::hv_driver::FORMAT),
+            kind: CheckpointKind::Full,
+        };
+        let (exit_tx, _exit_rx) = watch::channel(None);
+        let server = Arc::new(Server {
+            id: id.clone(),
+            dir: temp.path().to_path_buf(),
+            driver: HvMachineDriver::new(None, None),
+            default_egress_policy: EgressPolicy::sandbox_restricted(),
+            active_egress_policy: Mutex::new(EgressPolicy::sandbox_restricted()),
+            runtime: rt.handle().clone(),
+            claimed: AtomicBool::new(false),
+            console: Mutex::new(ConsoleSpec::Off),
+            vm: Mutex::new(None),
+            watchers: Mutex::new(Vec::new()),
+            exit_tx,
+        });
+        let assert_round_trip = |req: Request, expected: &EgressPolicy| {
+            let (srv_conn, cli_conn) = UnixStream::pair().unwrap();
+            wire::send(&cli_conn, &req, None).unwrap();
+            server.serve(srv_conn);
+            let _ = wire::recv::<Response>(&cli_conn).unwrap();
+            assert_eq!(&server.effective_egress_policy(), expected);
+            assert_eq!(
+                server.driver.last_configured_egress_policy(),
+                Some(expected.into())
+            );
+        };
+
+        let restricted = EgressPolicy::sandbox_restricted();
+        let custom = EgressPolicy::sandbox_restricted()
+            .with_allow_host_ports([8080])
+            .with_allow_local_network(true);
+        assert_round_trip(
+            Request::Boot(Box::new(BootRequest {
+                spec: spec.clone(),
+                egress_policy: None,
+            })),
+            &restricted,
+        );
+        assert_round_trip(
+            Request::Boot(Box::new(BootRequest {
+                spec,
+                egress_policy: Some(custom.clone()),
+            })),
+            &custom,
+        );
+
+        let restore_spec = RestoreSpec {
+            id,
+            nics: Vec::new(),
+            disks: Vec::new(),
+            isolation: IsolationSpec::None,
+        };
+        assert_round_trip(
+            Request::Restore(Box::new(RestoreRequest {
+                image: image.clone(),
+                spec: restore_spec.clone(),
+                egress_policy: None,
+            })),
+            &restricted,
+        );
+        assert_round_trip(
+            Request::Restore(Box::new(RestoreRequest {
+                image,
+                spec: restore_spec,
+                egress_policy: Some(EgressPolicy::Disabled),
+            })),
+            &EgressPolicy::Disabled,
+        );
     }
 }

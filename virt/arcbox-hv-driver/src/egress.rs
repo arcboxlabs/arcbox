@@ -119,3 +119,27 @@ impl EgressPolicy {
         serde_json::to_string(self)
     }
 }
+
+impl From<&EgressPolicy> for arcbox_vmm::hv_driver::EgressPolicy {
+    fn from(policy: &EgressPolicy) -> Self {
+        match policy {
+            EgressPolicy::Permissive => Self::Permissive,
+            EgressPolicy::SandboxRestricted {
+                allow_host,
+                allow_host_ports,
+                allow_local_network,
+            } => Self::SandboxRestricted {
+                allow_host: *allow_host,
+                allow_host_ports: allow_host_ports.clone(),
+                allow_local_network: *allow_local_network,
+            },
+            EgressPolicy::Disabled => Self::Disabled,
+        }
+    }
+}
+
+impl From<EgressPolicy> for arcbox_vmm::hv_driver::EgressPolicy {
+    fn from(policy: EgressPolicy) -> Self {
+        Self::from(&policy)
+    }
+}

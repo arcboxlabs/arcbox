@@ -52,6 +52,8 @@ pub struct HvMachine {
     pub(super) proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
     /// Selects the compact per-VM NAT packet pool when true.
     pub(super) compact_network_pool: bool,
+    /// Outbound egress policy for the primary NAT datapath.
+    pub(super) egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy,
     /// Kernel entry address for the custom HV VMM path (stored during
     /// `initialize_darwin_hv`, consumed by `start_darwin_hv`).
     pub(super) hv_kernel_entry: Option<u64>,
@@ -215,6 +217,7 @@ impl HvMachine {
             shared_dns: None,
             proxy_env: None,
             compact_network_pool: false,
+            egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy::Permissive,
             hv_kernel_entry: None,
             hv_fdt_addr: None,
             hv_vcpu_threads: Vec::new(),
@@ -278,6 +281,23 @@ impl HvMachine {
     #[allow(dead_code)]
     pub(in crate::vmm) const fn compact_network_pool(&self) -> bool {
         self.compact_network_pool
+    }
+
+    /// Sets the outbound egress policy for the primary NAT datapath.
+    /// Must be called before [`Self::initialize`].
+    pub(in crate::vmm) fn set_egress_policy(
+        &mut self,
+        policy: arcbox_net::darwin::guest_nat::EgressPolicy,
+    ) {
+        self.egress_policy = policy;
+    }
+
+    /// Returns the outbound egress policy for the primary NAT datapath.
+    #[allow(dead_code)]
+    pub(in crate::vmm) const fn egress_policy(
+        &self,
+    ) -> &arcbox_net::darwin::guest_nat::EgressPolicy {
+        &self.egress_policy
     }
 
     /// Builds the VM, guest memory, devices and the boot image.
