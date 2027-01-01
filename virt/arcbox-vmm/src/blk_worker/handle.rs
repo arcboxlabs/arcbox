@@ -1,6 +1,7 @@
 //! Guest memory writer, queue handles, and flush barrier for `blk_worker`.
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// Safe wrapper around a raw guest memory pointer for the worker thread.
 ///
@@ -128,16 +129,24 @@ impl BlkWorkerHandle {
 }
 
 /// Shared flush barrier across all queues of a device.
-/// Used to implement VIRTIO_BLK_T_FLUSH correctly with multi-queue:
-/// flush must wait for all in-flight I/O across all queues to complete.
+///
+/// Implements `VIRTIO_BLK_T_FLUSH` synchronization across multi-queue workers:
+/// normal I/O enters/exits lock-free when no flush is waiting, while a flush
+/// sleeps on a `Condvar` until `in_flight` drains to zero.
 pub struct FlushBarrier {
     pub in_flight: AtomicU32,
+    waiters: AtomicU32,
+    wait_lock: Mutex<()>,
+    cvar: Condvar,
 }
 
 impl Default for FlushBarrier {
     fn default() -> Self {
         Self {
             in_flight: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            wait_lock: Mutex::new(()),
+            cvar: Condvar::new(),
         }
     }
 }
@@ -145,5 +154,45 @@ impl Default for FlushBarrier {
 impl FlushBarrier {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records an in-flight mutating or read I/O operation.
+    #[inline]
+    pub fn enter_io(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Completes an in-flight I/O operation, waking any sleeping flush worker
+    /// when `in_flight` transitions from `1` to `0`.
+    #[inline]
+    pub fn exit_io(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.waiters.load(Ordering::SeqCst) > 0
+        {
+            let _guard = self
+                .wait_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Sleeps until all currently in-flight I/O operations across queues finish.
+    pub fn wait_idle(&self) {
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self
+            .wait_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        while self.in_flight.load(Ordering::SeqCst) > 0 {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
