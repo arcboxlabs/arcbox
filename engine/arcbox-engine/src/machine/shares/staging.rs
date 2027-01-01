@@ -69,7 +69,7 @@ fn prepare_system_share(data_dir: &Path) -> Result<PathBuf> {
         guest::TLS_CA_CERT,
     )?;
     prepare_system_logs(data_dir, &root.join(guest::LOG))?;
-    fs::create_dir_all(root.join("storage"))?;
+    super::storage_manifest::sync_system_storage_manifests(data_dir, &root.join("storage"))?;
     Ok(root)
 }
 

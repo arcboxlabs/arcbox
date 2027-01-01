@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 use arcbox_constants::cmdline::MACHINE_NAME_KEY;
 use chrono::Utc;
 
-use super::{MachineInfo, MachineManager, MachineState, reserve_hostname, vm_shared_dirs};
+use super::{
+    GuestShareRole, MachineInfo, MachineManager, MachineState, prepare_guest_shares,
+    reserve_hostname, vm_shared_dirs_for_role,
+};
 use crate::error::{EngineError, Result};
 use crate::vm::{BlockDeviceConfig, VmConfig};
 
@@ -49,13 +52,18 @@ impl MachineManager {
         std::fs::create_dir_all(&machine_dir)?;
         let disk = machine_dir.join(DATA_DISK);
         let built = clone_file(&src_disk, &disk).and_then(|()| {
+            prepare_guest_shares(&self.data_dir, GuestShareRole::DistroMachine)?;
             let info = cloned_record(src, name, &hostname, &src_disk, &disk);
             let vm_id = self.vm_manager.create(VmConfig {
                 cpus: info.cpus,
                 memory_mb: info.memory_mb,
                 kernel: info.kernel.clone(),
                 cmdline: info.cmdline.clone(),
-                shared_dirs: vm_shared_dirs(&self.data_dir, &info.mounts),
+                shared_dirs: vm_shared_dirs_for_role(
+                    &self.data_dir,
+                    GuestShareRole::DistroMachine,
+                    &info.mounts,
+                ),
                 block_devices: info.block_devices.clone(),
                 backend: info.backend,
                 nested_virt: info.nested_virt,

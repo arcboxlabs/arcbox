@@ -410,6 +410,7 @@ impl LifecycleShared {
     }
 
     fn prepare_storage(&self) -> Result<()> {
+        crate::machine::shares::reconcile_system_storage_manifests_to_host(&self.data_dir)?;
         let directory = self.data_dir.join(arcbox_constants::paths::host::DATA);
         if let Err(error) = arcbox_storage::prepare_pair(
             &directory.join(&self.data_image_filename),
@@ -431,6 +432,10 @@ impl LifecycleShared {
             })?;
             return Err(EngineError::config(error.to_string()));
         }
+        crate::machine::prepare_guest_shares(
+            &self.data_dir,
+            crate::machine::GuestShareRole::SystemVm,
+        )?;
         Ok(())
     }
     /// Creates the default machine with EROFS rootfs and no initramfs.
@@ -578,7 +583,7 @@ impl LifecycleShared {
         );
 
         let guest_manifest = arcbox_storage::manifest_path(
-            &std::path::Path::new("/arcbox/data").join(&self.data_image_filename),
+            &std::path::Path::new("/arcbox/storage").join(&self.data_image_filename),
         );
         cmdline = cmdline
             .split_whitespace()

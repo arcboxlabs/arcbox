@@ -13,8 +13,10 @@
 use std::path::{Path, PathBuf};
 
 mod staging;
+mod storage_manifest;
 
 pub use staging::prepare_guest_shares;
+pub(crate) use storage_manifest::reconcile_system_storage_manifests_to_host;
 
 use arcbox_constants::paths::{share_agent_dir, share_system_dir};
 use arcbox_constants::virtiofs::{

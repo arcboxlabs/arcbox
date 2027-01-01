@@ -5,13 +5,12 @@
 
 use crate::error::{EngineError, Result};
 use crate::persistence::MachinePersistence;
-use crate::vm::{HostNetwork, SharedDirConfig, VmConfig, VmId, VmIncarnation, VmManager};
+use crate::vm::{HostNetwork, VmConfig, VmId, VmIncarnation, VmManager};
 use arcbox_connect::v1::{EnsureMachineExportRequest, EnsureMachineExportResponse};
 // Only the macOS `connect_agent` dials the agent port — the vsock helper it
 // rides is macOS-only.
 #[cfg(target_os = "macos")]
 use arcbox_constants::ports::AGENT_PORT;
-use arcbox_constants::virtiofs::{MOUNT_PRIVATE, MOUNT_USERS, TAG_ARCBOX, TAG_PRIVATE, TAG_USERS};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -55,7 +54,9 @@ mod web_ports;
 pub use clone::clone_file;
 pub use host_hold::HostHold;
 pub use maintenance::StorageMaintenance;
-pub use shares::{GuestShareRole, guest_share_role_for, vm_shared_dirs_for_role};
+pub use shares::{
+    GuestShareRole, guest_share_role_for, prepare_guest_shares, vm_shared_dirs_for_role,
+};
 use transfer::DataDisk;
 pub use web_ports::{MachineWebPorts, WebPortPolicy};
 
@@ -327,32 +328,6 @@ fn mount_tag(index: usize) -> String {
     format!("m{index}")
 }
 
-/// The VirtioFS shares every machine gets, plus one per user mount.
-///
-/// The `arcbox` tag shares the data directory (boot assets, logs, runtime);
-/// `users` shares `/Users` so macOS paths work transparently in the guest
-/// (`docker run -v /Users/foo/project:/app` just works), and `private`
-/// shares `/private` for the symlink targets under it. User mounts follow
-/// as `m0`, `m1`, …, the tags the cmdline mount table names.
-fn vm_shared_dirs(data_dir: &std::path::Path, mounts: &[MachineMount]) -> Vec<SharedDirConfig> {
-    let mut shared_dirs = vec![SharedDirConfig::new(
-        data_dir.to_string_lossy().to_string(),
-        TAG_ARCBOX,
-    )];
-    if std::path::Path::new(MOUNT_USERS).is_dir() {
-        shared_dirs.push(SharedDirConfig::new(MOUNT_USERS, TAG_USERS));
-    }
-    if std::path::Path::new(MOUNT_PRIVATE).is_dir() {
-        shared_dirs.push(SharedDirConfig::new(MOUNT_PRIVATE, TAG_PRIVATE));
-    }
-    for (i, mount) in mounts.iter().enumerate() {
-        let mut share = SharedDirConfig::new(mount.host_path.clone(), mount_tag(i));
-        share.read_only = mount.read_only;
-        shared_dirs.push(share);
-    }
-    shared_dirs
-}
-
 /// Checks that `name` is free to register and returns the hostname it would
 /// get.
 ///
@@ -489,14 +464,28 @@ impl MachineManager {
             }
 
             // Reconstruct VmConfig from persisted data, including the
-            // machine's own VirtioFS shares (tags must match what the
+            // machine's role-tiered VirtioFS shares (tags must match what the
             // persisted cmdline mount table references).
+            let role = guest_share_role_for(
+                &persisted.name,
+                persisted.cmdline.as_deref(),
+                persisted.distro.as_deref(),
+                persisted.disk_path.is_some() || persisted.distro.is_some(),
+            );
+            if let Err(error) = prepare_guest_shares(&data_dir, role) {
+                tracing::warn!(
+                    machine = %persisted.name,
+                    ?role,
+                    %error,
+                    "Failed to stage isolated VirtioFS share during reload"
+                );
+            }
             let vm_config = VmConfig {
                 cpus: persisted.cpus,
                 memory_mb: persisted.memory_mb,
                 kernel: persisted.kernel.clone(),
                 cmdline: persisted.cmdline.clone(),
-                shared_dirs: vm_shared_dirs(&data_dir, &persisted.mounts),
+                shared_dirs: vm_shared_dirs_for_role(&data_dir, role, &persisted.mounts),
                 block_devices: persisted.block_devices.clone(),
                 backend: persisted.backend,
                 nested_virt: persisted.nested_virt,
@@ -693,7 +682,9 @@ impl MachineManager {
                 validate_mount(mount)?;
             }
         }
-        let shared_dirs = vm_shared_dirs(&self.data_dir, &config.mounts);
+        let role = config.share_role();
+        prepare_guest_shares(&self.data_dir, role)?;
+        let shared_dirs = vm_shared_dirs_for_role(&self.data_dir, role, &config.mounts);
 
         // Distro machines boot the pulled rootfs image (behind the boot shim
         // when configured) with a sparse per-machine data disk; plain VMs
@@ -876,8 +867,32 @@ impl MachineManager {
         self.start_reserved_process(name)
     }
 
+    /// Stages the isolated `VirtioFS` share root for `role` under `data_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if staging or manifest migration fails.
+    pub fn prepare_guest_shares(&self, role: GuestShareRole) -> Result<PathBuf> {
+        prepare_guest_shares(&self.data_dir, role)
+    }
+
+    fn prepare_machine_shares(&self, name: &str) -> Result<()> {
+        let role = {
+            let machines = self
+                .machines
+                .read()
+                .map_err(|_| EngineError::LockPoisoned)?;
+            machines
+                .get(name)
+                .ok_or_else(|| EngineError::not_found(name.to_owned()))?
+                .share_role()
+        };
+        prepare_guest_shares(&self.data_dir, role)?;
+        Ok(())
+    }
+
     fn start_reserved_process(self: &Arc<Self>, name: &str) -> Result<(bool, VmIncarnation)> {
         self.verify_storage_pair(name)?;
+        self.prepare_machine_shares(name)?;
         let (vm_id, cid) = self.assign_cid_for_start(name)?;
         let expected = self.vm_manager.start(&vm_id, self.host_network.clone())?;
         let is_machine_vm = self.publish_or_stop(name, &vm_id, &expected, cid)?;
@@ -1687,6 +1702,7 @@ impl MachineManager {
     pub fn reboot(&self, name: &str) -> Result<()> {
         let _storage = self.storage_permit(name)?;
         self.verify_storage_pair(name)?;
+        self.prepare_machine_shares(name)?;
         let vm_id = {
             let machines = self
                 .machines
