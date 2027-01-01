@@ -22,15 +22,56 @@ pub async fn start(ctx: &DaemonContext, runtime: &Arc<Runtime>) {
         .start(run(
             RuntimeSource::new(Arc::clone(runtime)),
             runtime.subscribe_system_vm_state(),
+            runtime.network_manager().subscribe_dns_registry(),
             ctx.shutdown.clone(),
         ))
         .await;
+}
+
+/// Exponential backoff for `web_index` keepalive polling.
+///
+/// Consecutive unsettled (`Ok(false)`) and settled (`Ok(true)`) polls both back
+/// off toward [`STEADY_POLL_INTERVAL`]; real state transitions (settled→unsettled,
+/// VM restart, authority change, error, or cancel) reset to [`POLL_INTERVAL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PollBackoff {
+    delay: Duration,
+    last_settled: Option<bool>,
+}
+
+impl PollBackoff {
+    const fn new() -> Self {
+        Self {
+            delay: POLL_INTERVAL,
+            last_settled: None,
+        }
+    }
+
+    const fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    fn reset(&mut self) {
+        self.delay = POLL_INTERVAL;
+        self.last_settled = None;
+    }
+
+    fn record(&mut self, settled: bool) -> Duration {
+        self.delay = match (self.last_settled, settled) {
+            (None | Some(true), false) => POLL_INTERVAL,
+            (Some(false), false) | (Some(true), true) => (self.delay * 2).min(STEADY_POLL_INTERVAL),
+            (None | Some(false), true) => (POLL_INTERVAL * 2).min(STEADY_POLL_INTERVAL),
+        };
+        self.last_settled = Some(settled);
+        self.delay
+    }
 }
 
 trait IndexSource: Send + Sync {
     fn refresh(&self, cancelled: &CancellationToken) -> impl Future<Output = Result<bool>> + Send;
     fn withdraw(&self) -> impl Future<Output = ()> + Send;
     fn disconnect(&self);
+    fn authority_revision(&self) -> u64;
 }
 
 struct RuntimeSource {
@@ -75,6 +116,16 @@ impl IndexSource for RuntimeSource {
             .lock()
             .expect("web_index agent cache lock poisoned") = None;
     }
+
+    fn authority_revision(&self) -> u64 {
+        self.runtime
+            .network_manager()
+            .dns_registry()
+            .read()
+            .expect("DNS registry lock poisoned")
+            .instance_authorities()
+            .0
+    }
 }
 
 async fn refresh(source: &impl IndexSource, cancelled: &CancellationToken) -> Result<bool> {
@@ -82,16 +133,40 @@ async fn refresh(source: &impl IndexSource, cancelled: &CancellationToken) -> Re
     source.refresh(cancelled).await
 }
 
+/// Waits until the host DNS instance-authority revision advances, ignoring
+/// unrelated DNS registry churn (such as container starts/stops).
+async fn wait_authority_change(
+    changes: &mut watch::Receiver<u64>,
+    source: &impl IndexSource,
+    seen_authority: &mut u64,
+) {
+    loop {
+        if changes.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        // Drop the watch borrow before acquiring the DNS registry lock.
+        let _ = *changes.borrow_and_update();
+        let current = source.authority_revision();
+        if current != *seen_authority {
+            *seen_authority = current;
+            return;
+        }
+    }
+}
+
 async fn run(
     source: impl IndexSource,
     mut vm: watch::Receiver<VmLifecycleState>,
+    mut dns_changes: watch::Receiver<u64>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let mut poll_delay = POLL_INTERVAL;
+    let _ = *dns_changes.borrow_and_update();
+    let mut seen_authority = source.authority_revision();
+    let mut backoff = PollBackoff::new();
     while !shutdown.is_cancelled() {
         let ready = vm.borrow_and_update().is_ready();
         if !ready {
-            poll_delay = POLL_INTERVAL;
+            backoff.reset();
             source.disconnect();
             source.withdraw().await;
         } else {
@@ -110,20 +185,17 @@ async fn run(
                 result = &mut operation => Some(result),
             };
             match result {
-                Some(Ok(true)) => {
-                    poll_delay = (poll_delay * 2).min(STEADY_POLL_INTERVAL);
-                }
-                Some(Ok(false)) => {
-                    poll_delay = POLL_INTERVAL;
+                Some(Ok(settled)) => {
+                    backoff.record(settled);
                 }
                 Some(Err(error)) => {
-                    poll_delay = POLL_INTERVAL;
+                    backoff.reset();
                     source.disconnect();
                     source.withdraw().await;
                     tracing::debug!(%error, "guest index refresh failed");
                 }
                 None => {
-                    poll_delay = POLL_INTERVAL;
+                    backoff.reset();
                     source.disconnect();
                     cancelled.cancel();
                     // The request may hold the commit lock; poll its cleanup while withdrawing.
@@ -145,10 +217,13 @@ async fn run(
                 if changed.is_err() {
                     break;
                 }
-                poll_delay = POLL_INTERVAL;
+                backoff.reset();
                 source.disconnect();
             }
-            () = tokio::time::sleep(poll_delay), if active => {}
+            () = wait_authority_change(&mut dns_changes, &source, &mut seen_authority), if active => {
+                backoff.reset();
+            }
+            () = tokio::time::sleep(backoff.delay()), if active => {}
         }
     }
     source.disconnect();
@@ -159,7 +234,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::{Mutex, Notify};
 
     #[derive(Default)]
@@ -172,6 +247,7 @@ mod tests {
         joined: AtomicBool,
         published: AtomicBool,
         settled: AtomicBool,
+        authority_rev: AtomicU64,
         attempts: AtomicUsize,
         disconnects: AtomicUsize,
         fail: AtomicBool,
@@ -204,6 +280,29 @@ mod tests {
         fn disconnect(&self) {
             self.disconnects.fetch_add(1, Ordering::SeqCst);
         }
+
+        fn authority_revision(&self) -> u64 {
+            self.authority_rev.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn poll_backoff_schedule_and_resets() {
+        let mut backoff = PollBackoff::new();
+        assert_eq!(backoff.delay(), POLL_INTERVAL);
+        let unsettled: Vec<u64> = (0..7).map(|_| backoff.record(false).as_secs()).collect();
+        assert_eq!(unsettled, [2, 4, 8, 16, 32, 60, 60]);
+        let settled: Vec<u64> = (0..6).map(|_| backoff.record(true).as_secs()).collect();
+        assert_eq!(settled, [4, 8, 16, 32, 60, 60]);
+        assert_eq!(backoff.record(false), POLL_INTERVAL);
+        assert_eq!(backoff.record(false), Duration::from_secs(4));
+        assert_eq!(backoff.record(false), Duration::from_secs(8));
+        backoff.reset();
+        assert_eq!(backoff.delay(), POLL_INTERVAL);
+        assert_eq!(backoff.record(false), POLL_INTERVAL);
+        assert_eq!(backoff.record(false), Duration::from_secs(4));
+        backoff.reset();
+        assert_eq!(backoff.record(true), Duration::from_secs(4));
     }
 
     #[tokio::test]
@@ -225,8 +324,9 @@ mod tests {
         source.published.store(true, Ordering::SeqCst);
         source.fail.store(true, Ordering::SeqCst);
         let (sender, vm) = watch::channel(VmLifecycleState::Stopped);
+        let (_dns_tx, dns_rx) = watch::channel(0u64);
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run(source.clone(), vm, shutdown.clone()));
+        let task = tokio::spawn(run(source.clone(), vm, dns_rx, shutdown.clone()));
         source.withdrawn.notified().await;
         assert!(!source.published.load(Ordering::SeqCst));
         assert_eq!(source.attempts.load(Ordering::SeqCst), 0);
@@ -252,8 +352,9 @@ mod tests {
             source.pending.store(true, Ordering::SeqCst);
             source.published.store(true, Ordering::SeqCst);
             let (sender, vm) = watch::channel(VmLifecycleState::Running);
+            let (_dns_tx, dns_rx) = watch::channel(0u64);
             let shutdown = CancellationToken::new();
-            let task = tokio::spawn(run(source.clone(), vm, shutdown.clone()));
+            let task = tokio::spawn(run(source.clone(), vm, dns_rx, shutdown.clone()));
             source.started.notified().await;
             match stop {
                 "shutdown" => shutdown.cancel(),
@@ -280,8 +381,9 @@ mod tests {
     async fn fast_initial_convergence_backs_off_once_settled_and_resets_on_vm_change() {
         let source = Arc::new(Source::default());
         let (sender, vm) = watch::channel(VmLifecycleState::Stopped);
+        let (_dns_tx, dns_rx) = watch::channel(0u64);
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run(source.clone(), vm, shutdown.clone()));
+        let task = tokio::spawn(run(source.clone(), vm, dns_rx, shutdown.clone()));
         source.withdrawn.notified().await;
 
         // Stopped VM sleeps at 0 Hz (0 attempts over 1 hour).
@@ -289,33 +391,29 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(source.attempts.load(Ordering::SeqCst), 0);
 
-        // Unsettled route (`settled == false`) polls at fast 2s cadence.
+        // Initial unsettled poll sleeps 2s so a soon-ready guest converges quickly.
         sender.send_replace(VmLifecycleState::Running);
         source.started.notified().await;
         tokio::task::yield_now().await;
         assert_eq!(source.attempts.load(Ordering::SeqCst), 1);
 
-        tokio::time::sleep(POLL_INTERVAL).await;
-        tokio::task::yield_now().await;
-        assert_eq!(source.attempts.load(Ordering::SeqCst), 2);
-
         // Once settled (`settled == true`), cadence backs off (4s -> 8s -> 16s -> 32s -> 60s).
         source.settled.store(true, Ordering::SeqCst);
         tokio::time::sleep(POLL_INTERVAL).await;
         tokio::task::yield_now().await;
-        assert_eq!(source.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(source.attempts.load(Ordering::SeqCst), 2);
 
-        // 2s later: still parked because backoff is now 4s!
+        // 2s later: still parked because backoff is now 4s.
+        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), 2);
+
+        // Another 2s (total 4s): attempt 3 fires and advances backoff to 8s.
         tokio::time::sleep(POLL_INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(source.attempts.load(Ordering::SeqCst), 3);
 
-        // Another 2s (total 4s): attempt 4 fires and advances backoff to 8s.
-        tokio::time::sleep(POLL_INTERVAL).await;
-        tokio::task::yield_now().await;
-        assert_eq!(source.attempts.load(Ordering::SeqCst), 4);
-
-        // Advance through steady-state (1 hour = 3600s): at 60s cap, <= ~65 polls total instead of 1800!
+        // Advance through steady-state (1 hour = 3600s): at 60s cap, <= ~65 polls total instead of 1800.
         tokio::time::sleep(Duration::from_secs(3600)).await;
         tokio::task::yield_now().await;
         let steady_attempts = source.attempts.load(Ordering::SeqCst);
@@ -336,6 +434,67 @@ mod tests {
         tokio::time::sleep(POLL_INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(source.attempts.load(Ordering::SeqCst), after_reset + 1);
+
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsettled_polls_back_off_and_wake_immediately_on_authority_change() {
+        let source = Arc::new(Source::default());
+        let (_vm_tx, vm) = watch::channel(VmLifecycleState::Running);
+        let (dns_tx, dns_rx) = watch::channel(0u64);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run(source.clone(), vm, dns_rx, shutdown.clone()));
+
+        source.started.notified().await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), 1);
+
+        // 2s -> attempt 2; next delay is 4s so +2s stays parked, +4s fires attempt 3.
+        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), 3);
+
+        // 1 hour unsettled caps at 60s (~60 polls instead of 1800).
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+        let unsettled = source.attempts.load(Ordering::SeqCst);
+        assert!((60..=70).contains(&unsettled), "got {unsettled} attempts");
+
+        // Unrelated DNS churn must not wake; authority revision change wakes and resets to 2s.
+        dns_tx.send_replace(1);
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), unsettled);
+
+        source.authority_rev.store(1, Ordering::SeqCst);
+        dns_tx.send_replace(2);
+        source.started.notified().await;
+        tokio::task::yield_now().await;
+        let after_wake = source.attempts.load(Ordering::SeqCst);
+        assert_eq!(after_wake, unsettled + 1);
+
+        source.settled.store(true, Ordering::SeqCst);
+        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), after_wake + 1);
+
+        // Settled -> unsettled resets delay back to 2s.
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        tokio::task::yield_now().await;
+        source.settled.store(false, Ordering::SeqCst);
+        tokio::time::sleep(STEADY_POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let after_drop = source.attempts.load(Ordering::SeqCst);
+        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.attempts.load(Ordering::SeqCst), after_drop + 1);
 
         shutdown.cancel();
         task.await.unwrap().unwrap();
