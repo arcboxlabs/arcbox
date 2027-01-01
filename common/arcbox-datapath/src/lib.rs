@@ -35,7 +35,19 @@ pub const DEFAULT_RING_CAPACITY: usize = 4096;
 /// Default packet pool capacity.
 pub const DEFAULT_POOL_CAPACITY: usize = 8192;
 
-/// Maximum packet size (MTU + headers).
+/// Default jumbo/TSO tier capacity in [`TieredPacketPool`].
+pub const DEFAULT_LARGE_POOL_CAPACITY: usize = 256;
+
+/// Compact 2 KiB tier capacity for Sandbox and memory-constrained processes.
+pub const COMPACT_SMALL_POOL_CAPACITY: usize = 256;
+
+/// Compact 64 KiB tier capacity for Sandbox and memory-constrained processes.
+pub const COMPACT_LARGE_POOL_CAPACITY: usize = 32;
+
+/// Standard MTU frame buffer payload size (2 KiB tier).
+pub const SMALL_PACKET_SIZE: usize = 2048;
+
+/// Maximum packet size (64 KiB TSO/jumbo tier; 65,600 B total slot stride).
 pub const MAX_PACKET_SIZE: usize = 65535;
 
 /// Cache line padding to prevent false sharing.
