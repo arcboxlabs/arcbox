@@ -394,4 +394,52 @@ async fn runtime_source_publishes_only_current_system_claims() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn sleeps_at_zero_hz_without_observers_and_resumes_immediately_on_attach() {
+    let setup = Arc::new(SetupState::new());
+    status(&setup, TrustState::Untrusted);
+    let source = Recording::default();
+    let (vm_tx, vm) = watch::channel(VmLifecycleState::Running);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(observe(
+        source.clone(),
+        setup.https_access.clone(),
+        vm,
+        VmLifecycleState::is_ready,
+        shutdown.clone(),
+    ));
+
+    // Even with a Running VM, untrusted CA, and VM state pulses over 1 hour, 0 observers => 0 calls.
+    settle(Duration::from_secs(1800)).await;
+    vm_tx.send_replace(VmLifecycleState::Running);
+    settle(Duration::from_secs(1800)).await;
+    assert_eq!(source.calls(), []);
+
+    // Attaching an observer activates guest observation immediately (0 ms) and renews at 1 Hz.
+    let client = watch(setup.clone()).await;
+    settle(Duration::ZERO).await;
+    assert_eq!(source.calls().len(), 1);
+    assert!(source.calls()[0].enabled);
+
+    settle(POLL_INTERVAL * 3).await;
+    let during_watch = source.calls().len();
+    assert!(
+        during_watch >= 4,
+        "expected 1 Hz renewals, got {during_watch}"
+    );
+
+    // Dropping the last observer immediately disables the guest lease and returns to 0 Hz sleep.
+    drop(client);
+    settle(Duration::ZERO).await;
+    let after_drop = source.calls();
+    assert!(!after_drop.last().unwrap().enabled);
+    let quiet_count = after_drop.len();
+
+    settle(Duration::from_secs(3600)).await;
+    assert_eq!(source.calls().len(), quiet_count);
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
 mod lifecycle;

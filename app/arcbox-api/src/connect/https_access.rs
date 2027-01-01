@@ -18,24 +18,85 @@ struct State {
     acknowledged: Option<String>,
 }
 
+/// Tracks state transitions on [`HttpsAccess`] without counting as an authorization client.
+#[derive(Clone, Debug)]
+pub struct HttpsAccessActivity(watch::Receiver<State>);
+
+impl HttpsAccessActivity {
+    /// Marks the current [`HttpsAccess`] state as seen.
+    pub fn mark_seen(&mut self) {
+        let _ = self.0.borrow_and_update();
+    }
+
+    /// Waits until [`HttpsAccess`] state mutates.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying [`HttpsAccess`] sender was dropped.
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.0.changed().await
+    }
+}
+
+struct ObserverGuard(watch::Sender<usize>);
+
+impl ObserverGuard {
+    fn new(observers: watch::Sender<usize>) -> Self {
+        observers.send_modify(|count| *count += 1);
+        Self(observers)
+    }
+}
+
+impl Drop for ObserverGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 /// Tracks browser-originated requests while a login-session client observes them.
 #[derive(Clone, Debug)]
 pub struct HttpsAccess {
     state: watch::Sender<State>,
+    observers: watch::Sender<usize>,
 }
 
 impl Default for HttpsAccess {
     fn default() -> Self {
         let (state, _) = watch::channel(State::default());
-        Self { state }
+        let (observers, _) = watch::channel(0);
+        Self { state, observers }
     }
 }
 
 impl HttpsAccess {
+    /// Returns the number of active `WatchHttpsAccess` observer streams.
+    #[must_use]
+    pub fn observer_count(&self) -> usize {
+        *self.observers.borrow()
+    }
+
+    /// Returns `true` when at least one `WatchHttpsAccess` observer stream is attached.
+    #[must_use]
+    pub fn has_observers(&self) -> bool {
+        self.observer_count() > 0
+    }
+
+    /// Subscribes to active observer count changes (`0` vs `> 0`) so background
+    /// loops can sleep at `0 Hz` while no Desktop observer is attached.
+    #[must_use]
+    pub fn subscribe_observers(&self) -> watch::Receiver<usize> {
+        self.observers.subscribe()
+    }
+
+    /// Subscribes to trust-cycle state changes without registering as an observer.
+    #[must_use]
+    pub fn subscribe_activity(&self) -> HttpsAccessActivity {
+        HttpsAccessActivity(self.state.subscribe())
+    }
+
     /// Returns the current trust cycle while a GUI can authorize a valid certificate.
     pub fn observing_cycle(&self) -> Option<String> {
         let state = self.state.borrow();
-        (self.state.receiver_count() > 0 && state.untrusted && !state.suppressed)
+        (self.has_observers() && state.untrusted && !state.suppressed)
             .then(|| state.observation_id.clone())
     }
 
@@ -75,7 +136,7 @@ impl HttpsAccess {
 
     /// Publishes a validated Mac access and merges concurrent requests for the same root.
     pub fn record(&self, hostname: &str, observation_id: &str) {
-        if self.state.receiver_count() == 0 {
+        if !self.has_observers() {
             return;
         }
         self.state.send_if_modified(|state| {
@@ -138,7 +199,9 @@ impl HttpsAccess {
 
     pub(super) fn watch(&self) -> ServiceStream<LocalHttpsAccess> {
         let mut receiver = self.state.subscribe();
+        let guard = ObserverGuard::new(self.observers.clone());
         Box::pin(async_stream::stream! {
+            let _guard = guard;
             let mut previous = None;
             loop {
                 let pending = receiver.borrow_and_update().pending.clone().unwrap_or_default();
@@ -350,8 +413,42 @@ mod tests {
             .unwrap();
         assert!(access.observing_cycle().is_none());
         assert_eq!(access.state.receiver_count(), 1);
+        assert_eq!(access.observer_count(), 1);
         drop(stream);
         assert_eq!(access.state.receiver_count(), 0);
+        assert_eq!(access.observer_count(), 0);
+        assert!(access.observing_cycle().is_none());
+    }
+
+    #[tokio::test]
+    async fn observer_notifications_ignore_internal_activity_subscribers() {
+        let access = HttpsAccess::default();
+        let mut observers = access.subscribe_observers();
+        let _activity = access.subscribe_activity();
+        access.update_status(&untrusted("root"));
+        assert!(!access.has_observers());
+        assert_eq!(*observers.borrow_and_update(), 0);
+        assert!(access.observing_cycle().is_none());
+
+        let first = access.watch();
+        observers.changed().await.unwrap();
+        assert_eq!(*observers.borrow_and_update(), 1);
+        assert!(access.has_observers());
+        assert!(access.observing_cycle().is_some());
+
+        let second = access.watch();
+        observers.changed().await.unwrap();
+        assert_eq!(*observers.borrow_and_update(), 2);
+
+        drop(first);
+        observers.changed().await.unwrap();
+        assert_eq!(*observers.borrow_and_update(), 1);
+        assert!(access.has_observers());
+
+        drop(second);
+        observers.changed().await.unwrap();
+        assert_eq!(*observers.borrow_and_update(), 0);
+        assert!(!access.has_observers());
         assert!(access.observing_cycle().is_none());
     }
 }

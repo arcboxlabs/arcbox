@@ -7,7 +7,6 @@ use arcbox_api::HttpsAccess;
 use arcbox_connect::v1::{ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse};
 use arcbox_core::{Runtime, runtime::CapturedWebGuest};
 use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -89,15 +88,21 @@ async fn observe<T: Send + Sync>(
     shutdown: CancellationToken,
 ) {
     let mut active = None;
-    let mut poll = tokio::time::interval(POLL_INTERVAL);
-    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut observers = access.subscribe_observers();
+    let mut activity = access.subscribe_activity();
     loop {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            changed = vm.changed() => if changed.is_err() { break; },
-            _ = poll.tick() => {}
+        if *observers.borrow_and_update() == 0 {
+            disable(&mut source, active.take(), &mut vm).await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                changed = observers.changed() => if changed.is_err() { break; },
+            }
+            continue;
         }
+
+        let cycle_started = tokio::time::Instant::now();
+        activity.mark_seen();
         let ready = is_ready(&vm.borrow_and_update());
         let cycle = ready.then(|| access.observing_cycle()).flatten();
         let target = match cycle {
@@ -113,51 +118,69 @@ async fn observe<T: Send + Sync>(
         if active != target {
             disable(&mut source, active.take(), &mut vm).await;
         }
-        let Some((observation_id, expected)) = target else {
-            continue;
-        };
-        let host_addresses = match source.host_addresses(&expected) {
-            Ok(addresses) => addresses,
-            Err(error) => {
-                debug!(%error, "cannot observe Mac HTTPS access");
-                disable(&mut source, active.take(), &mut vm).await;
-                continue;
-            }
-        };
-        active = Some((observation_id.clone(), expected.clone()));
-        let response = reconcile(
-            &mut source,
-            &expected,
-            ReconcileHttpsAccessRequest {
-                observation_id: observation_id.clone(),
-                host_addresses,
-                enabled: true,
-                ..Default::default()
-            },
-            &shutdown,
-            &mut vm,
-        )
-        .await;
-        match response {
-            Ok(response) if response.sequence > 0 => {
-                let ready = is_ready(&vm.borrow());
-                if ready && !shutdown.is_cancelled() {
-                    let recorded = source.with_claim(&expected, &response.hostname, |address| {
-                        if !shutdown.is_cancelled()
-                            && response.destination_ip.parse::<IpAddr>() == Ok(address)
-                        {
-                            access.record(&response.hostname, &observation_id);
+        if let Some((observation_id, expected)) = target {
+            match source.host_addresses(&expected) {
+                Ok(host_addresses) => {
+                    active = Some((observation_id.clone(), expected.clone()));
+                    let response = reconcile(
+                        &mut source,
+                        &expected,
+                        ReconcileHttpsAccessRequest {
+                            observation_id: observation_id.clone(),
+                            host_addresses,
+                            enabled: true,
+                            ..Default::default()
+                        },
+                        &shutdown,
+                        &mut vm,
+                    )
+                    .await;
+                    match response {
+                        Ok(response) if response.sequence > 0 => {
+                            let ready = is_ready(&vm.borrow());
+                            if ready && !shutdown.is_cancelled() {
+                                let recorded =
+                                    source.with_claim(&expected, &response.hostname, |address| {
+                                        if !shutdown.is_cancelled()
+                                            && response.destination_ip.parse::<IpAddr>()
+                                                == Ok(address)
+                                        {
+                                            access.record(&response.hostname, &observation_id);
+                                        }
+                                    });
+                                if let Err(error) = recorded {
+                                    debug!(%error, "ignored HTTPS access from a retired VM");
+                                }
+                            }
                         }
-                    });
-                    if let Err(error) = recorded {
-                        debug!(%error, "ignored HTTPS access from a retired VM");
+                        Ok(_) => {}
+                        Err(error) => {
+                            debug!(
+                                %error,
+                                "HTTPS access observation failed; guest lease will expire"
+                            );
+                        }
                     }
                 }
+                Err(error) => {
+                    debug!(%error, "cannot observe Mac HTTPS access");
+                    disable(&mut source, active.take(), &mut vm).await;
+                }
             }
-            Ok(_) => {}
-            Err(error) => {
-                debug!(%error, "HTTPS access observation failed; guest lease will expire");
-            }
+        }
+
+        let should_poll =
+            *observers.borrow() > 0 && is_ready(&vm.borrow()) && access.observing_cycle().is_some();
+        if !should_poll {
+            disable(&mut source, active.take(), &mut vm).await;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            changed = observers.changed() => if changed.is_err() { break; },
+            changed = vm.changed() => if changed.is_err() { break; },
+            changed = activity.changed(), if !should_poll => if changed.is_err() { break; },
+            () = tokio::time::sleep_until(cycle_started + POLL_INTERVAL), if should_poll => {},
         }
     }
     disable(&mut source, active, &mut vm).await;
