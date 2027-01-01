@@ -4,6 +4,7 @@
 //! testing and scripting.
 
 use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -73,6 +74,18 @@ impl SocketConsole {
     #[must_use]
     pub const fn is_connected(&self) -> bool {
         self.client.is_some()
+    }
+
+    /// Returns the listening Unix socket fd for `kqueue` registration, if active.
+    #[must_use]
+    pub fn listener_raw_fd(&self) -> Option<RawFd> {
+        self.listener.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Returns the connected client socket fd for `kqueue` registration, if connected.
+    #[must_use]
+    pub fn client_raw_fd(&self) -> Option<RawFd> {
+        self.client.as_ref().map(AsRawFd::as_raw_fd)
     }
 }
 
