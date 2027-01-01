@@ -20,8 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arcbox_computer_runtime::testkit::agent::Reply;
 use arcbox_computer_runtime::{
-    CheckpointGate, ComputerError, ComputerMountSpec, ComputerSpec, ComputerState, IdleAction,
-    Placement, RestoreComputerSpec, RunLocation, TemplateWarmRef, pause_reason,
+    CheckpointGate, ComputerError, ComputerMountSpec, ComputerNetworkSpec, ComputerSpec,
+    ComputerState, IdleAction, NodeEnvironment, Placement, RestoreComputerSpec, RunLocation,
+    SandboxEgressContext, SandboxEgressPolicy, SandboxNetworkPolicyHook, TemplateWarmRef,
+    pause_reason,
 };
 use arcbox_vm_driver::testkit::FakeDriver;
 use arcbox_vm_driver::{DriverCapabilities, VmDriver as _, VmId};
@@ -546,4 +548,213 @@ async fn streaming_write_preserves_existing_mode_when_mode_is_zero() {
             .unwrap(),
         b"#!/bin/sh\necho 2\n"
     );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookCall {
+    Prepare {
+        id: String,
+        has_lease: bool,
+        policy: SandboxEgressPolicy,
+    },
+    Apply {
+        id: String,
+        has_lease: bool,
+        has_nic: bool,
+        policy: SandboxEgressPolicy,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+#[derive(Default)]
+struct RecordingEgressHook {
+    calls: std::sync::Mutex<Vec<HookCall>>,
+    fail_apply: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SandboxNetworkPolicyHook for RecordingEgressHook {
+    async fn prepare_egress_policy(
+        &self,
+        sandbox_id: &str,
+        lease: Option<&arcbox_vm_driver::net::NetworkLease>,
+        policy: &SandboxEgressPolicy,
+    ) -> arcbox_computer_runtime::Result<()> {
+        self.calls.lock().unwrap().push(HookCall::Prepare {
+            id: sandbox_id.to_owned(),
+            has_lease: lease.is_some(),
+            policy: policy.clone(),
+        });
+        Ok(())
+    }
+
+    async fn apply_egress_policy(
+        &self,
+        ctx: &SandboxEgressContext,
+    ) -> arcbox_computer_runtime::Result<()> {
+        if self.fail_apply.load(Ordering::SeqCst) {
+            return Err(ComputerError::Config("simulated egress hook error".into()));
+        }
+        self.calls.lock().unwrap().push(HookCall::Apply {
+            id: ctx.sandbox_id.clone(),
+            has_lease: ctx.lease.is_some(),
+            has_nic: ctx.nic.is_some(),
+            policy: ctx.policy.clone(),
+        });
+        Ok(())
+    }
+
+    async fn remove_egress_policy(&self, sandbox_id: &str) -> arcbox_computer_runtime::Result<()> {
+        self.calls.lock().unwrap().push(HookCall::Remove {
+            id: sandbox_id.to_owned(),
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn egress_hook_enforces_policy_across_boot_pause_resume_restore_and_rollback() {
+    let hook = Arc::new(RecordingEgressHook::default());
+    let fixture = Setup::host(
+        hv_driver(),
+        Placement::host(BUILD).with_egress_hook(Arc::clone(&hook) as _),
+    )
+    .build()
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tmp_cfg = arcbox_computer_runtime::RuntimeConfig::default();
+    tmp_cfg.firecracker.data_dir = tmp.path().to_string_lossy().into_owned();
+    let env_cfg = arcbox_computer_runtime::testkit::fake_environment(&tmp_cfg)
+        .unwrap()
+        .with_egress_hook(Arc::clone(&hook) as _);
+    assert!(env_cfg.egress_hook.is_some());
+    let _: NodeEnvironment = env_cfg.environment;
+
+    let ports = std::collections::BTreeSet::from([8080, 11434]);
+    let expected_policy = SandboxEgressPolicy::Restricted {
+        allow_host: false,
+        allow_host_ports: ports.clone(),
+        allow_local_network: true,
+    };
+    let (id, _) = fixture
+        .manager
+        .create_computer(ComputerSpec {
+            id: Some("egress-a".into()),
+            network: ComputerNetworkSpec {
+                mode: "tap".into(),
+                allow_host_ports: ports,
+                allow_host: false,
+                allow_local_network: true,
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fixture.await_state(&id, ComputerState::Ready).await;
+
+    fixture.manager.pause_computer(&id).await.unwrap();
+    fixture.await_state(&id, ComputerState::Paused).await;
+    fixture.settle_network_cleanups().await;
+    fixture
+        .manager
+        .resume_computer(&id, pause_reason::RESUME)
+        .await
+        .unwrap();
+    fixture.await_state(&id, ComputerState::Ready).await;
+
+    let snap = fixture
+        .manager
+        .checkpoint_computer(&id, "egress-snap".into(), HashMap::new())
+        .await
+        .unwrap();
+    let (clone_id, _) = fixture
+        .manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("egress-clone".into()),
+            snapshot_id: snap.snapshot_id.clone(),
+            network_override: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (offline_id, _) = fixture
+        .manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("egress-offline".into()),
+            snapshot_id: snap.snapshot_id,
+            network_override: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    fixture.manager.remove_computer(&id, true).await.unwrap();
+    fixture
+        .manager
+        .remove_computer(&clone_id, true)
+        .await
+        .unwrap();
+    fixture
+        .manager
+        .remove_computer(&offline_id, true)
+        .await
+        .unwrap();
+
+    hook.fail_apply.store(true, Ordering::SeqCst);
+    assert!(
+        fixture
+            .manager
+            .create_computer(ComputerSpec {
+                id: Some("egress-fail".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .manager
+            .inspect_computer(&"egress-fail".into())
+            .is_err()
+    );
+
+    let calls = hook.calls.lock().unwrap().clone();
+    // Boot + Resume on egress-a, Restore on egress-clone (inherited policy), Restore on egress-offline (Disabled).
+    assert!(calls.contains(&HookCall::Prepare {
+        id: "egress-a".into(),
+        has_lease: true,
+        policy: expected_policy.clone(),
+    }));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| **c
+                == HookCall::Apply {
+                    id: "egress-a".into(),
+                    has_lease: true,
+                    has_nic: true,
+                    policy: expected_policy.clone(),
+                })
+            .count(),
+        2,
+        "boot and resume must both apply egress-a's policy: {calls:?}"
+    );
+    assert!(calls.contains(&HookCall::Apply {
+        id: "egress-clone".into(),
+        has_lease: true,
+        has_nic: true,
+        policy: expected_policy,
+    }));
+    assert!(calls.contains(&HookCall::Apply {
+        id: "egress-offline".into(),
+        has_lease: false,
+        has_nic: false,
+        policy: SandboxEgressPolicy::Disabled,
+    }));
+    assert!(calls.contains(&HookCall::Remove {
+        id: "egress-fail".into()
+    }));
 }

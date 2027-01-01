@@ -573,4 +573,58 @@ mod tests {
         assert!(ts.seconds > 1_700_000_000);
         assert!(timestamp_from_rfc3339("not a date").is_none());
     }
+
+    #[test]
+    fn network_spec_validates_port_range_deduplicates_and_round_trips() {
+        for bad_port in [0u32, 65_536, u32::MAX] {
+            let pb = sandbox_v1::NetworkSpec {
+                mode: sandbox_v1::NetworkMode::Enabled.into(),
+                allow_host_ports: vec![8080, bad_port],
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    network_spec_from_proto(&pb),
+                    Err(crate::error::SandboxError::InvalidArgument(_))
+                ),
+                "port {bad_port} must be rejected with InvalidArgument"
+            );
+        }
+
+        let pb = sandbox_v1::NetworkSpec {
+            mode: sandbox_v1::NetworkMode::Unspecified.into(),
+            allow_host_ports: vec![8080, 1, 65_535, 8080],
+            allow_host: true,
+            allow_local_network: true,
+            ..Default::default()
+        };
+        let spec = network_spec_from_proto(&pb).unwrap();
+        assert_eq!(spec.mode, "tap");
+        assert_eq!(
+            spec.allow_host_ports.iter().copied().collect::<Vec<_>>(),
+            vec![1, 8080, 65_535]
+        );
+        assert!(spec.allow_host);
+        assert!(spec.allow_local_network);
+
+        let round_trip = network_spec_to_proto(&spec);
+        assert_eq!(
+            round_trip.mode.as_known(),
+            Some(sandbox_v1::NetworkMode::Enabled)
+        );
+        assert_eq!(round_trip.allow_host_ports, vec![1, 8080, 65_535]);
+        assert!(round_trip.allow_host);
+        assert!(round_trip.allow_local_network);
+
+        let none_spec = network_spec_from_proto(&sandbox_v1::NetworkSpec {
+            mode: sandbox_v1::NetworkMode::None.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(none_spec.mode, "none");
+        assert_eq!(
+            none_spec.egress_policy(),
+            arcbox_computer_runtime::SandboxEgressPolicy::Disabled
+        );
+    }
 }

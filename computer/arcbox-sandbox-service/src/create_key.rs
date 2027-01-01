@@ -212,6 +212,39 @@ mod tests {
 
         assert_ne!(create_key(&original), create_key(&template_changed));
         assert_ne!(create_key(&original), create_key(&memory_changed));
+
+        // Egress fields change the key, while duplicate/reordered ports canonicalize.
+        let mut with_ports_a = original.clone();
+        with_ports_a.network = Some(NetworkSpec {
+            mode: NetworkMode::Enabled.into(),
+            allow_host_ports: vec![8080, 3000, 8080],
+            allow_host: false,
+            allow_local_network: false,
+            ..Default::default()
+        })
+        .into();
+        let mut with_ports_b = original.clone();
+        with_ports_b.network = Some(NetworkSpec {
+            mode: NetworkMode::Unspecified.into(),
+            allow_host_ports: vec![3000, 8080],
+            allow_host: false,
+            allow_local_network: false,
+            ..Default::default()
+        })
+        .into();
+        assert_eq!(create_key(&with_ports_a), create_key(&with_ports_b));
+        assert_ne!(create_key(&original), create_key(&with_ports_a));
+
+        let mut allow_host = with_ports_b.clone();
+        allow_host.network.as_option_mut().unwrap().allow_host = true;
+        let mut allow_lan = with_ports_b.clone();
+        allow_lan
+            .network
+            .as_option_mut()
+            .unwrap()
+            .allow_local_network = true;
+        assert_ne!(create_key(&with_ports_b), create_key(&allow_host));
+        assert_ne!(create_key(&with_ports_b), create_key(&allow_lan));
     }
 
     #[test]

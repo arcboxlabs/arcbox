@@ -231,6 +231,9 @@ impl ComputerManager {
                 Err(e) => Err(ComputerError::Io(e)),
             };
         }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(ComputerError::Io)?;
+        }
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| ComputerError::Config(format!("serialize template network: {e}")))?;
         arcbox_atomic_file::write(&path, &bytes)?;
@@ -826,6 +829,45 @@ mod tests {
                 .await
                 .is_err(),
             "promotion must reject symlinked vmstate_path escaping SnapshotCatalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_network_defaults_round_trip_across_draft_publish_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path()).await;
+        let catalog = SnapshotCatalog::new(dir.path().to_str().unwrap());
+        let snap_id = publish_template_snapshot(&catalog, "net-tpl");
+        let net = crate::sandbox::ComputerNetworkSpec {
+            mode: "tap".into(),
+            allow_host_ports: std::collections::BTreeSet::from([8080, 11434]),
+            allow_host: false,
+            allow_local_network: true,
+        };
+        m.register_template_draft_with_network(
+            "net-tpl",
+            entry_with_warm(&snap_id),
+            Some(net.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            m.template_network_default("net-tpl", "").unwrap(),
+            Some(net.clone())
+        );
+
+        m.publish_template("net-tpl", "v1").await.unwrap();
+        assert_eq!(m.template_network_default("net-tpl", "").unwrap(), None);
+        assert_eq!(
+            m.template_network_default("net-tpl", "v1").unwrap(),
+            Some(net)
+        );
+
+        m.delete_template("net-tpl:v1").await.unwrap();
+        assert_eq!(m.template_network_default("net-tpl", "v1").unwrap(), None);
+        assert!(
+            !m.template_network_path("net-tpl").exists(),
+            "empty network sidecar must be removed"
         );
     }
 }

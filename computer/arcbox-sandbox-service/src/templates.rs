@@ -647,4 +647,45 @@ mod tests {
         };
         assert!(validate_template_overrides(&request).is_ok());
     }
+
+    #[test]
+    fn unset_network_inherits_set_network_replaces_and_digest_tracks_network() {
+        let tpl_net = ComputerNetworkSpec {
+            mode: "tap".into(),
+            allow_host_ports: std::collections::BTreeSet::from([11434]),
+            allow_host: false,
+            allow_local_network: true,
+        };
+        let mut inherited = sandbox_v1::CreateSandboxRequest::default();
+        merge_template_defaults_with_network(&mut inherited, &defaults(), Some(&tpl_net));
+        assert_eq!(inherited.network.allow_host_ports, vec![11434]);
+        assert!(inherited.network.allow_local_network);
+
+        // Explicit `network` replaces the template default wholesale.
+        let mut overridden = sandbox_v1::CreateSandboxRequest {
+            network: Some(sandbox_v1::NetworkSpec {
+                mode: sandbox_v1::NetworkMode::Enabled.into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        merge_template_defaults_with_network(&mut overridden, &defaults(), Some(&tpl_net));
+        assert_eq!(overridden.network.allow_host_ports, Vec::<u32>::new());
+        assert!(!overridden.network.allow_local_network);
+
+        let base_digest = compute_digest(
+            &digest_source_with_network("rootfs-abc", None),
+            None,
+            &defaults(),
+            &HashMap::new(),
+        );
+        let net_digest = compute_digest(
+            &digest_source_with_network("rootfs-abc", Some(&tpl_net)),
+            None,
+            &defaults(),
+            &HashMap::new(),
+        );
+        assert_ne!(base_digest, net_digest);
+    }
 }
