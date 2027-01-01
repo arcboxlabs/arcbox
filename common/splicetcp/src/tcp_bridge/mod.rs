@@ -280,6 +280,10 @@ pub struct TcpBridge {
     /// DNS resolution log for mapping IPs back to domain names (used by
     /// the proxy resolver).
     dns_log: Option<arcbox_fakeip::dns_log::DnsResolutionLog>,
+    /// System proxy configuration applied to the built-in [`DefaultEgress`].
+    proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+    /// Host outbound isolation policy applied to the built-in [`DefaultEgress`].
+    egress_policy: crate::EgressPolicy,
     /// Egress resolver: decides + dials the upstream transport for each
     /// outbound SYN. Injectable so a consumer can replace the policy; the
     /// default reproduces the historical inline proxy-aware connect.
@@ -564,6 +568,8 @@ impl TcpBridge {
         Self {
             next_ephemeral: INBOUND_EPHEMERAL_START,
             dns_log: None,
+            proxy_env: None,
+            egress_policy: crate::EgressPolicy::Permissive,
             egress: std::sync::Arc::new(crate::egress::DefaultEgress::new(
                 gateway_ip,
                 None,

@@ -37,8 +37,8 @@ pub mod tcp_bridge;
 pub mod utun;
 
 pub use egress::{
-    AbandonHandle, DefaultEgress, EgressConn, EgressOutcome, EgressResolver, FlowKey, FlowMeta,
-    FlowObserver,
+    AbandonHandle, DefaultEgress, EgressAction, EgressConn, EgressOutcome, EgressPolicy,
+    EgressResolver, FlowKey, FlowMeta, FlowObserver,
 };
 #[cfg(target_os = "macos")]
 pub use frame_source::FdFrameSource;

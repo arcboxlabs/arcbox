@@ -9,6 +9,26 @@ use arcbox_packet::ethernet::{
 use std::{net::Ipv6Addr, time::Duration};
 use tokio::{io::AsyncReadExt, sync::Notify};
 
+struct LoopbackEgress;
+
+impl crate::EgressResolver for LoopbackEgress {
+    fn resolve(
+        &self,
+        flow: crate::FlowMeta,
+    ) -> tokio::sync::oneshot::Receiver<crate::EgressOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = tokio::net::TcpStream::connect((flow.dst_ip, flow.dst_port))
+                .await
+                .map_or(crate::EgressOutcome::Reject, |s| {
+                    crate::EgressOutcome::Connect(crate::EgressConn::Tcp(s.into()))
+                });
+            let _ = tx.send(outcome);
+        });
+        rx
+    }
+}
+
 fn feed(classifier: &mut FrameClassifier, frame: &[u8], bare: bool) {
     if bare {
         classifier.classify_ip_packet(&frame[ETH_HEADER_LEN..], &mut None);
@@ -47,6 +67,7 @@ async fn ipv6_classification_reassembles_handshake_payload_into_owned_socket() {
             let port = listener.local_addr().unwrap().port();
             let mut classifier = FrameClassifier::with_pool_capacity(Ipv4Addr::LOCALHOST, 1500, 1);
             let mut bridge = TcpBridge::new(Ipv4Addr::new(192, 168, 64, 1));
+            bridge.set_egress_resolver(Arc::new(LoopbackEgress));
             bridge.set_fast_path_macs(GATEWAY_MAC, HOST_MAC);
             let wake = Arc::new(Notify::new());
             bridge.set_handshake_waker(Arc::clone(&wake));

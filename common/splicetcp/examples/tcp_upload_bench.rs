@@ -18,6 +18,26 @@ const GW_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const GUEST_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
 const PAYLOAD: [u8; 1400] = [0xa5; 1400];
 
+struct LoopbackEgress;
+
+impl splicetcp::EgressResolver for LoopbackEgress {
+    fn resolve(
+        &self,
+        flow: splicetcp::FlowMeta,
+    ) -> tokio::sync::oneshot::Receiver<splicetcp::EgressOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = tokio::net::TcpStream::connect((flow.dst_ip, flow.dst_port))
+                .await
+                .map_or(splicetcp::EgressOutcome::Reject, |s| {
+                    splicetcp::EgressOutcome::Connect(splicetcp::EgressConn::Tcp(s.into()))
+                });
+            let _ = tx.send(outcome);
+        });
+        rx
+    }
+}
+
 fn tcp(frame: &[u8]) -> TcpPacketView<'_> {
     TcpPacketView::parse(IpPacketView::parse(&frame[14..]).unwrap()).unwrap()
 }
@@ -40,6 +60,7 @@ async fn main() {
         for bare in [false, true] {
             for segments in [1, 32] {
                 let mut bridge = TcpBridge::new(Ipv4Addr::new(192, 0, 2, 1));
+                bridge.set_egress_resolver(Arc::new(LoopbackEgress));
                 bridge.set_fast_path_macs(GW_MAC, GUEST_MAC);
                 let wake = Arc::new(Notify::new());
                 bridge.set_handshake_waker(Arc::clone(&wake));

@@ -25,7 +25,7 @@ async fn passive_handshake_advertises_link_mss_and_retains_peer_mss() {
     let key = SynFlowKey {
         src_ip: GUEST_IP,
         src_port: 40300,
-        dst_ip: Ipv4Addr::LOCALHOST.into(),
+        dst_ip: GW_IP.into(),
         dst_port: port,
     };
     let syn = make_guest_syn_frame(key.src_port, key.dst_ip, port, 100, &[2, 4, 5, 180]);

@@ -8,6 +8,26 @@ use tokio::sync::Notify;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+struct LoopbackEgress;
+
+impl crate::EgressResolver for LoopbackEgress {
+    fn resolve(
+        &self,
+        flow: crate::FlowMeta,
+    ) -> tokio::sync::oneshot::Receiver<crate::EgressOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = tokio::net::TcpStream::connect((flow.dst_ip, flow.dst_port))
+                .await
+                .map_or(crate::EgressOutcome::Reject, |s| {
+                    crate::EgressOutcome::Connect(crate::EgressConn::Tcp(s.into()))
+                });
+            let _ = tx.send(outcome);
+        });
+        rx
+    }
+}
+
 fn key(port: u16) -> SynFlowKey {
     SynFlowKey {
         src_ip: "2001:db8::2".parse().unwrap(),
@@ -106,6 +126,7 @@ async fn passive_ipv6_handshake_delivers_final_ack_payload() {
                 .unwrap();
             let key = key(listener.local_addr().unwrap().port());
             let mut bridge = TcpBridge::new(GW_IP);
+            bridge.set_egress_resolver(Arc::new(LoopbackEgress));
             bridge.set_fast_path_mtu(4000);
             bridge.set_fast_path_macs(GW_MAC, GUEST_MAC);
             let wake = Arc::new(Notify::new());
