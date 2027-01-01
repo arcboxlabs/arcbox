@@ -30,6 +30,8 @@ mod mapping_xattr;
 mod nodes;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_read_only;
 mod types;
 
 use crate::error::{FsError, Result};
