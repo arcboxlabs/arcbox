@@ -38,7 +38,10 @@ impl NfsFileSystem for MachineRoot {
         }
         let path = self.path_of(id)?;
         let map = self.map;
+        let fs = self.clone();
         let meta = blocking(move || {
+            fs.check_entry_path(&path, true)?
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
             apply_sattr(&path, &setattr, map)?;
             std::fs::symlink_metadata(&path)
         })
@@ -60,8 +63,14 @@ impl NfsFileSystem for MachineRoot {
         let path = self.path_of(id)?;
         let map = self.map;
         let data = data.to_vec();
+        let fs = self.clone();
         blocking(move || {
-            let file = OpenOptions::new().write(true).open(&path)?;
+            fs.check_entry_path(&path, false)?
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
             file.write_all_at(&data, offset)?;
             match stable {
                 stable_how::UNSTABLE => {}
@@ -82,21 +91,24 @@ impl NfsFileSystem for MachineRoot {
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
         let dirid = dirid.as_u64();
         let name = component(filename)?;
-        reserved(&name)?;
+        reserved(dirid, &name)?;
         let path = self.child_path(dirid, &name)?;
         if let Some(sidecar) = self.sidecar_at(dirid, &name, &path).await? {
             return self.create_sidecar(sidecar, &attr, false).await;
         }
         let map = self.map;
         let created = path.clone();
+        let fs = self.clone();
         blocking(move || {
-            // `UNCHECKED`: an existing file is kept and gets the attributes.
-            let fresh = std::fs::symlink_metadata(&created).is_err();
+            // `UNCHECKED`: an existing regular file is kept and gets the attributes;
+            // intermediate or leaf symlinks are rejected.
+            let fresh = fs.check_entry_path(&created, false)?.is_none();
             OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .mode(DEFAULT_FILE_MODE)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&created)?;
             if fresh {
                 let (uid, gid) = new_object_owner(&attr, map);
@@ -119,7 +131,7 @@ impl NfsFileSystem for MachineRoot {
     ) -> Result<Self::Handle, nfsstat3> {
         let dirid = dirid.as_u64();
         let name = component(filename)?;
-        reserved(&name)?;
+        reserved(dirid, &name)?;
         let path = self.child_path(dirid, &name)?;
         if let Some(sidecar) = self.sidecar_at(dirid, &name, &path).await? {
             return self
@@ -128,8 +140,11 @@ impl NfsFileSystem for MachineRoot {
                 .map(|(handle, _)| handle);
         }
         let (uid, gid) = self.map.guest_owner();
+        let dir_path = self.path_of(dirid)?;
         let created = path.clone();
+        let fs = self.clone();
         blocking(move || {
+            fs.check_dir_no_symlinks(&dir_path)?;
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -150,11 +165,14 @@ impl NfsFileSystem for MachineRoot {
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
         let dirid = dirid.as_u64();
         let name = component(dirname)?;
-        reserved(&name)?;
+        reserved(dirid, &name)?;
+        let dir_path = self.path_of(dirid)?;
         let path = self.child_path(dirid, &name)?;
         let (uid, gid) = self.map.guest_owner();
         let created = path.clone();
+        let fs = self.clone();
         blocking(move || {
+            fs.check_dir_no_symlinks(&dir_path)?;
             DirBuilder::new().mode(DEFAULT_DIR_MODE).create(&created)?;
             std::os::unix::fs::lchown(&created, Some(uid), Some(gid))?;
             std::fs::set_permissions(&created, Permissions::from_mode(DEFAULT_DIR_MODE))
@@ -172,8 +190,12 @@ impl NfsFileSystem for MachineRoot {
             return self.remove_sidecar(sidecar).await;
         }
         let removed = path.clone();
+        let fs = self.clone();
         blocking(move || {
-            if std::fs::symlink_metadata(&removed)?.is_dir() {
+            let meta = fs
+                .check_entry_path(&removed, true)?
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+            if meta.is_dir() {
                 sidecar::remove_dir(&removed)
             } else {
                 std::fs::remove_file(&removed)
@@ -195,7 +217,7 @@ impl NfsFileSystem for MachineRoot {
         let (from_dirid, to_dirid) = (from_dirid.as_u64(), to_dirid.as_u64());
         let from_name = component(from_filename)?;
         let to_name = component(to_filename)?;
-        reserved(&to_name)?;
+        reserved(to_dirid, &to_name)?;
         let from = self.child_path(from_dirid, &from_name)?;
         let to = self.child_path(to_dirid, &to_name)?;
         if let Some(sidecar) = self.sidecar_at(from_dirid, &from_name, &from).await? {
@@ -203,7 +225,14 @@ impl NfsFileSystem for MachineRoot {
         }
         self.target_renaming(from_dirid, &from_name, &from).await;
         let (moved_from, moved_to) = (from.clone(), to.clone());
-        blocking(move || std::fs::rename(&moved_from, &moved_to)).await?;
+        let fs = self.clone();
+        blocking(move || {
+            fs.check_entry_path(&moved_from, true)?
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+            fs.check_entry_path(&moved_to, true)?;
+            std::fs::rename(&moved_from, &moved_to)
+        })
+        .await?;
         self.target_renamed((from_dirid, &from_name, &from), (to_dirid, &to_name, &to))
             .await;
         self.ids()
@@ -220,12 +249,15 @@ impl NfsFileSystem for MachineRoot {
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
         let dirid = dirid.as_u64();
         let name = component(linkname)?;
-        reserved(&name)?;
+        reserved(dirid, &name)?;
+        let dir_path = self.path_of(dirid)?;
         let path = self.child_path(dirid, &name)?;
         let target = OsStr::from_bytes(symlink.as_ref()).to_owned();
         let (uid, gid) = new_object_owner(attr, self.map);
         let created = path.clone();
+        let fs = self.clone();
         blocking(move || {
+            fs.check_dir_no_symlinks(&dir_path)?;
             std::os::unix::fs::symlink(&target, &created)?;
             std::os::unix::fs::lchown(&created, Some(uid), Some(gid))
         })
@@ -240,7 +272,17 @@ impl NfsFileSystem for MachineRoot {
             return self.commit_sidecar(&sidecar).await;
         }
         let path = self.path_of(id)?;
-        blocking(move || std::fs::File::open(&path)?.sync_data()).await
+        let fs = self.clone();
+        blocking(move || {
+            fs.check_entry_path(&path, false)?
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?
+                .sync_data()
+        })
+        .await
     }
 }
 
@@ -344,6 +386,80 @@ mod tests {
         assert_eq!(
             fs.remove(&etc, &filename3::from(&b"note"[..])).await,
             Err(nfsstat3::NFS3ERR_NOENT)
+        );
+    }
+
+    #[tokio::test]
+    async fn symlinks_cannot_traverse_or_mutate_arcbox_share() {
+        use nfs3_server::nfs3_types::nfs3::set_size3;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("arcbox/bin")).unwrap();
+        std::fs::write(dir.path().join("arcbox/bin/arcbox-agent"), b"agent-bin").unwrap();
+        std::fs::create_dir(dir.path().join("tmp")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("arcbox"), dir.path().join("tmp/dir_escape"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("arcbox/bin/arcbox-agent"),
+            dir.path().join("tmp/file_escape"),
+        )
+        .unwrap();
+
+        let me = std::fs::metadata(dir.path()).unwrap();
+        let fs = MachineRoot::new(
+            dir.path().to_path_buf(),
+            IdMap::new(501, 20, me.uid(), me.gid()),
+        );
+        let root = fs.root_dir();
+        let tmp = fs
+            .lookup(&root, &filename3::from(&b"tmp"[..]))
+            .await
+            .unwrap();
+        let dir_link = fs
+            .lookup(&tmp, &filename3::from(&b"dir_escape"[..]))
+            .await
+            .unwrap();
+        let file_link = fs
+            .lookup(&tmp, &filename3::from(&b"file_escape"[..]))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs.lookup(&dir_link, &filename3::from(&b"bin"[..])).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        );
+        assert!(matches!(
+            fs.readdirplus(&dir_link, 0).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert!(matches!(
+            fs.create(&dir_link, &filename3::from(&b"pwn"[..]), sattr3::default())
+                .await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert_eq!(
+            fs.read(&file_link, 0, 64).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert!(matches!(
+            fs.write(&file_link, 0, b"tamper", stable_how::FILE_SYNC)
+                .await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert!(matches!(
+            fs.setattr(
+                &file_link,
+                sattr3 {
+                    size: set_size3::Some(0),
+                    ..sattr3::default()
+                },
+            )
+            .await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert_eq!(
+            std::fs::read(dir.path().join("arcbox/bin/arcbox-agent")).unwrap(),
+            b"agent-bin"
         );
     }
 }

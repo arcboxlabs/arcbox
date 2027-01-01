@@ -152,10 +152,16 @@ pub fn new_object_owner(attr: &sattr3, map: IdMap) -> (u32, u32) {
 /// symlink: Linux has no `lchmod`, and the client's chmod of a link means
 /// nothing.
 pub fn apply_sattr(path: &Path, attr: &sattr3, map: IdMap) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let meta = std::fs::symlink_metadata(path)?;
     if let Nfs3Option::Some(size) = attr.size {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         std::fs::OpenOptions::new()
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?
             .set_len(size)?;
     }
