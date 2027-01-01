@@ -50,17 +50,21 @@ const UNAVAILABLE: &str =
 const MAX_CONTAINER_START_BODY_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
+type AgentConnectorFn = dyn Fn() -> Result<Option<AgentClient>> + Send + Sync;
+
+#[cfg(test)]
 #[derive(Clone)]
 enum ActiveRootOverride {
     Pem(Vec<u8>),
     Missing,
 }
 
-/// Test-only overrides for active CA root loading.
+/// Test-only overrides for active CA root loading and guest-agent wiring.
 #[cfg(test)]
 #[derive(Default)]
 pub struct CaTestHooks {
     active_root: std::sync::Mutex<Option<ActiveRootOverride>>,
+    agent_connector: std::sync::Mutex<Option<std::sync::Arc<AgentConnectorFn>>>,
 }
 
 #[cfg(test)]
@@ -70,8 +74,20 @@ impl CaTestHooks {
         *self.active_root.lock().unwrap() = Some(state);
     }
 
+    pub(crate) fn set_agent_connector<F>(&self, connector: F)
+    where
+        F: Fn() -> Result<Option<AgentClient>> + Send + Sync + 'static,
+    {
+        *self.agent_connector.lock().unwrap() = Some(std::sync::Arc::new(connector));
+    }
+
     fn active_root(&self) -> Option<ActiveRootOverride> {
         self.active_root.lock().unwrap().clone()
+    }
+
+    fn connect_agent(&self) -> Option<Result<Option<AgentClient>>> {
+        let connector = self.agent_connector.lock().unwrap().clone()?;
+        Some(connector())
     }
 }
 
@@ -409,6 +425,10 @@ async fn reconcile_active_ca(
 }
 
 async fn connect_system_agent_if_wired(state: &AppState) -> Result<Option<AgentClient>> {
+    #[cfg(test)]
+    if let Some(result) = state.ca_test_hooks.connect_agent() {
+        return result;
+    }
     match state.runtime.connect_system_agent().await {
         Ok(agent) => Ok(Some(agent)),
         // Offline `skip_vm_check` test runtimes have no hypervisor VM registered

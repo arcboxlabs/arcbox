@@ -1,5 +1,6 @@
 //! Isolated guest protocol checks; no host trust changes.
 
+mod agent_rpc;
 mod concurrency;
 mod dedup;
 mod guest;
