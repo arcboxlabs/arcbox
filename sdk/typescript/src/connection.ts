@@ -25,6 +25,10 @@ export interface ConnectionOptions {
   apiKey?: string;
   /** Per-RPC deadline in milliseconds for unary calls. Streams are exempt. */
   requestTimeoutMs?: number;
+  /** Extra HTTP headers attached to every RPC request. */
+  headers?: Record<string, string>;
+  /** Debug mode flag propagated from higher-level shims (such as E2B). */
+  debug?: boolean;
   /**
    * Injected connect-es Transport, replacing socket/URL resolution
    * entirely — the mock/testing seam.
@@ -46,6 +50,10 @@ export interface ResolvedConnection {
   apiKey?: string;
   /** Per-unary-RPC deadline in milliseconds, when set. */
   requestTimeoutMs?: number;
+  /** Extra HTTP headers attached to every RPC request, when set. */
+  headers?: Record<string, string>;
+  /** Debug mode flag, when set. */
+  debug?: boolean;
 }
 
 /**
@@ -101,7 +109,12 @@ export function resolveConnection(
 
   const apiKey = options.apiKey ?? env.ARCBOX_API_KEY;
   const requestTimeoutMs = options.requestTimeoutMs;
-  const common = { apiKey, requestTimeoutMs };
+  const common = {
+    ...(apiKey !== undefined && { apiKey }),
+    ...(requestTimeoutMs !== undefined && { requestTimeoutMs }),
+    ...(options.headers !== undefined && { headers: options.headers }),
+    ...(options.debug !== undefined && { debug: options.debug }),
+  };
 
   if (options.socketPath !== undefined) {
     return { baseUrl: UDS_BASE_URL, socketPath: options.socketPath, ...common };
