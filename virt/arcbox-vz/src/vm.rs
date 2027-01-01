@@ -8,10 +8,6 @@ use std::ffi::c_void;
 use std::path::Path;
 use tokio::sync::oneshot;
 
-// ============================================================================
-// VM State
-// ============================================================================
-
 /// The execution state of a virtual machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -56,10 +52,6 @@ impl From<i64> for VirtualMachineState {
     }
 }
 
-// ============================================================================
-// Virtual Machine
-// ============================================================================
-
 /// A running virtual machine.
 ///
 /// This represents a VM that has been created from a `VirtualMachineConfiguration`.
@@ -70,7 +62,8 @@ pub struct VirtualMachine {
 }
 
 // SAFETY: The box handle is only used through the shim, which serializes all
-// VZ operations on the VM's serial queue.
+// VZ operations — including construction and final release — on the VM's
+// serial queue.
 unsafe impl Send for VirtualMachine {}
 // SAFETY: See above — every operation dispatches onto the VM's serial queue.
 unsafe impl Sync for VirtualMachine {}
@@ -89,6 +82,38 @@ pub(crate) unsafe extern "C" fn state_trampoline(ctx: *mut c_void, err: *mut std
         };
         let _ = sender.send(result);
     }
+}
+
+/// Schedules a precondition-checked lifecycle operation on the VM's serial
+/// queue synchronously, returning the completion receiver so no raw pointer
+/// lives across an `.await` point.
+///
+/// When `schedule` returns `false`, the precondition failed inside the same
+/// `queue.sync` closure, no callback will fire, and `ctx` is reclaimed
+/// immediately to return [`VZError::InvalidState`].
+fn schedule_checked_state_op(
+    expected: &'static str,
+    schedule: impl FnOnce(*mut i64, *mut c_void, StateCb) -> bool,
+) -> VZResult<oneshot::Receiver<Result<(), String>>> {
+    let (tx, rx) = oneshot::channel::<Result<(), String>>();
+    let ctx: *mut c_void = Box::into_raw(Box::new(tx)).cast();
+    let mut actual_state: i64 = 0;
+
+    if !schedule(&raw mut actual_state, ctx, state_trampoline) {
+        // SAFETY: `schedule` returned false without scheduling a completion,
+        // so `state_trampoline` will never run and we still own `ctx`.
+        unsafe {
+            drop(Box::from_raw(
+                ctx.cast::<oneshot::Sender<Result<(), String>>>(),
+            ));
+        }
+        return Err(VZError::InvalidState {
+            expected: expected.into(),
+            actual: format!("state={:?}", VirtualMachineState::from(actual_state)),
+        });
+    }
+
+    Ok(rx)
 }
 
 impl VirtualMachine {
@@ -117,14 +142,14 @@ impl VirtualMachine {
         unsafe { crate::shim_ffi::abx_vm_can_stop(self.vm_box) }
     }
 
-    /// Returns whether the VM can be paused (internal pre-check for `pause`).
-    fn can_pause(&self) -> bool {
+    /// Returns whether the VM can be paused.
+    pub fn can_pause(&self) -> bool {
         // SAFETY: vm_box is a valid handle; the shim queue-syncs the read.
         unsafe { crate::shim_ffi::abx_vm_can_pause(self.vm_box) }
     }
 
-    /// Returns whether the VM can be resumed (internal pre-check for `resume`).
-    fn can_resume(&self) -> bool {
+    /// Returns whether the VM can be resumed.
+    pub fn can_resume(&self) -> bool {
         // SAFETY: vm_box is a valid handle; the shim queue-syncs the read.
         unsafe { crate::shim_ffi::abx_vm_can_resume(self.vm_box) }
     }
@@ -134,16 +159,11 @@ impl VirtualMachine {
     /// This is an async operation that completes when the VM reaches
     /// the Running state.
     pub async fn start(&self) -> VZResult<()> {
-        let (tx, rx) = oneshot::channel::<Result<(), String>>();
-        let ctx: *mut c_void = Box::into_raw(Box::new(tx)).cast();
-
-        // SAFETY: vm_box is valid; ctx ownership transfers to the
-        // exactly-once trampoline. Dropping this future before the callback
-        // fires is leak-free: the trampoline consumes ctx and its send to the
-        // dropped receiver fails harmlessly.
-        unsafe {
-            crate::shim_ffi::abx_vm_start(self.vm_box, ctx, state_trampoline);
-        }
+        let rx = schedule_checked_state_op("can_start=true", |actual, ctx, cb| {
+            // SAFETY: vm_box is valid; if true is returned, ctx ownership
+            // transfers to the exactly-once trampoline.
+            unsafe { crate::shim_ffi::abx_vm_start(self.vm_box, actual, ctx, cb) }
+        })?;
 
         let result = rx.await.map_err(|_| VZError::Internal {
             code: -1,
@@ -162,21 +182,11 @@ impl VirtualMachine {
     /// giving the guest a chance to stop cleanly. Use `request_stop()` for
     /// a graceful shutdown.
     pub async fn stop(&self) -> VZResult<()> {
-        if !self.can_stop() {
-            return Err(VZError::InvalidState {
-                expected: "can_stop=true".into(),
-                actual: format!("state={:?}", self.state()),
-            });
-        }
-
-        let (tx, rx) = oneshot::channel::<Result<(), String>>();
-        let ctx: *mut c_void = Box::into_raw(Box::new(tx)).cast();
-        // SAFETY: vm_box is valid; ctx ownership transfers to the
-        // exactly-once trampoline. The completion fires when the VM has
-        // stopped (or on error) per the VZ contract — no state polling.
-        unsafe {
-            crate::shim_ffi::abx_vm_stop(self.vm_box, ctx, state_trampoline);
-        }
+        let rx = schedule_checked_state_op("can_stop=true", |actual, ctx, cb| {
+            // SAFETY: vm_box is valid; precondition check and stop happen
+            // atomically inside one queue.sync in the shim.
+            unsafe { crate::shim_ffi::abx_vm_stop(self.vm_box, actual, ctx, cb) }
+        })?;
 
         let result = rx.await.map_err(|_| VZError::Internal {
             code: -1,
@@ -190,21 +200,11 @@ impl VirtualMachine {
     /// The VM must be in the Running state. After pausing, the VM will be
     /// in the Paused state and can be resumed with `resume()`.
     pub async fn pause(&self) -> VZResult<()> {
-        if !self.can_pause() {
-            return Err(VZError::InvalidState {
-                expected: "can_pause=true".into(),
-                actual: format!("state={:?}", self.state()),
-            });
-        }
-
-        let (tx, rx) = oneshot::channel::<Result<(), String>>();
-        let ctx: *mut c_void = Box::into_raw(Box::new(tx)).cast();
-        // SAFETY: vm_box is valid; ctx ownership transfers to the
-        // exactly-once trampoline. The completion fires once the VM is
-        // paused (or on error) — no state polling.
-        unsafe {
-            crate::shim_ffi::abx_vm_pause(self.vm_box, ctx, state_trampoline);
-        }
+        let rx = schedule_checked_state_op("can_pause=true", |actual, ctx, cb| {
+            // SAFETY: vm_box is valid; precondition check and pause happen
+            // atomically inside one queue.sync in the shim.
+            unsafe { crate::shim_ffi::abx_vm_pause(self.vm_box, actual, ctx, cb) }
+        })?;
 
         let result = rx.await.map_err(|_| VZError::Internal {
             code: -1,
@@ -218,21 +218,11 @@ impl VirtualMachine {
     /// The VM must be in the Paused state. After resuming, the VM will
     /// return to the Running state.
     pub async fn resume(&self) -> VZResult<()> {
-        if !self.can_resume() {
-            return Err(VZError::InvalidState {
-                expected: "can_resume=true".into(),
-                actual: format!("state={:?}", self.state()),
-            });
-        }
-
-        let (tx, rx) = oneshot::channel::<Result<(), String>>();
-        let ctx: *mut c_void = Box::into_raw(Box::new(tx)).cast();
-        // SAFETY: vm_box is valid; ctx ownership transfers to the
-        // exactly-once trampoline. The completion fires once the VM is
-        // running again (or on error) — no state polling.
-        unsafe {
-            crate::shim_ffi::abx_vm_resume(self.vm_box, ctx, state_trampoline);
-        }
+        let rx = schedule_checked_state_op("can_resume=true", |actual, ctx, cb| {
+            // SAFETY: vm_box is valid; precondition check and resume happen
+            // atomically inside one queue.sync in the shim.
+            unsafe { crate::shim_ffi::abx_vm_resume(self.vm_box, actual, ctx, cb) }
+        })?;
 
         let result = rx.await.map_err(|_| VZError::Internal {
             code: -1,
@@ -251,15 +241,16 @@ impl VirtualMachine {
     /// Returns an error when the VM is not paused or the save fails;
     /// [`VZError::SessionLocked`] when it failed while the console session
     /// was locked ([`crate::SessionState`]).
-    pub async fn save_state(&self, path: impl AsRef<Path>) -> VZResult<()> {
-        if self.state() != VirtualMachineState::Paused {
-            return Err(VZError::InvalidState {
-                expected: "Paused".into(),
-                actual: format!("state={:?}", self.state()),
-            });
-        }
-        self.state_file_op(path.as_ref(), crate::shim_ffi::abx_vm_save_state, "save")
-            .await
+    pub fn save_state<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> impl std::future::Future<Output = VZResult<()>> + Send + use<P> {
+        let scheduled = self.schedule_state_file_op(
+            path.as_ref(),
+            "Paused",
+            crate::shim_ffi::abx_vm_save_state,
+        );
+        async move { Self::await_state_file_op(scheduled?, "save").await }
     }
 
     /// Restores state saved by [`Self::save_state`] into this VM, which must
@@ -274,36 +265,45 @@ impl VirtualMachine {
     /// Returns an error when the VM is not stopped or the restore fails;
     /// [`VZError::SessionLocked`] when it failed while the console session
     /// was locked.
-    pub async fn restore_state(&self, path: impl AsRef<Path>) -> VZResult<()> {
-        if self.state() != VirtualMachineState::Stopped {
-            return Err(VZError::InvalidState {
-                expected: "Stopped".into(),
-                actual: format!("state={:?}", self.state()),
-            });
-        }
-        self.state_file_op(
+    pub fn restore_state<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> impl std::future::Future<Output = VZResult<()>> + Send + use<P> {
+        let scheduled = self.schedule_state_file_op(
             path.as_ref(),
+            "Stopped",
             crate::shim_ffi::abx_vm_restore_state,
-            "restore",
-        )
-        .await
+        );
+        async move { Self::await_state_file_op(scheduled?, "restore").await }
     }
 
-    async fn state_file_op(
+    fn schedule_state_file_op(
         &self,
         path: &Path,
-        op: unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char, *mut c_void, StateCb),
-        what: &str,
-    ) -> VZResult<()> {
+        expected: &'static str,
+        op: unsafe extern "C" fn(
+            *mut c_void,
+            *const std::ffi::c_char,
+            *mut i64,
+            *mut c_void,
+            StateCb,
+        ) -> bool,
+    ) -> VZResult<oneshot::Receiver<Result<(), String>>> {
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
             VZError::InvalidConfiguration(format!("path contains NUL: {}", path.display()))
         })?;
-        let (tx, rx) = oneshot::channel::<Result<(), String>>();
-        let ctx: *mut c_void = Box::into_raw(Box::new(tx)).cast();
-        // SAFETY: vm_box is valid; c_path outlives the call (the shim copies
-        // it into a URL before returning); ctx ownership transfers to the
-        // exactly-once trampoline.
-        unsafe { op(self.vm_box, c_path.as_ptr(), ctx, state_trampoline) };
+        schedule_checked_state_op(expected, |actual, ctx, cb| {
+            // SAFETY: vm_box is valid; c_path outlives the synchronous call
+            // (the shim copies it into a URL before returning); state check
+            // and save/restore run atomically in one queue.sync.
+            unsafe { op(self.vm_box, c_path.as_ptr(), actual, ctx, cb) }
+        })
+    }
+
+    async fn await_state_file_op(
+        rx: oneshot::Receiver<Result<(), String>>,
+        what: &'static str,
+    ) -> VZResult<()> {
         let result = rx.await.map_err(|_| VZError::Internal {
             code: -1,
             message: format!("{what} operation cancelled"),
@@ -391,11 +391,47 @@ impl VirtualMachine {
 
 impl Drop for VirtualMachine {
     fn drop(&mut self) {
-        // `inner`/`queue` are borrows kept alive by the box — only the box's
-        // +1 is ours to release.
+        // `ABXVMBox.deinit` synchronously dispatches the final `VZVirtualMachine`
+        // release onto the VM's serial queue (`ABX-415`).
         if !self.vm_box.is_null() {
             // SAFETY: releasing the +1 box handle returned by the shim.
             unsafe { crate::shim_ffi::abx_object_release(self.vm_box) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn checked_state_op_reclaims_context_and_reports_state_on_precondition_failure() {
+        let err = schedule_checked_state_op("can_pause=true", |actual, _ctx, _cb| {
+            // SAFETY: `actual` points to the stack `actual_state` in `schedule_checked_state_op`.
+            unsafe { *actual = VirtualMachineState::Stopped as i64 };
+            false
+        })
+        .expect_err("failed precondition must return InvalidState");
+
+        match err {
+            VZError::InvalidState { expected, actual } => {
+                assert_eq!(expected, "can_pause=true");
+                assert_eq!(actual, "state=Stopped");
+            }
+            other => panic!("expected InvalidState, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn checked_state_op_delivers_trampoline_success() {
+        let rx = schedule_checked_state_op("can_start=true", |_actual, ctx, cb| {
+            // SAFETY: `ctx` is a valid boxed oneshot sender and `cb` is invoked once.
+            unsafe { cb(ctx, ptr::null_mut()) };
+            true
+        })
+        .expect("scheduled op should return receiver");
+        let res = rx.await.expect("scheduled op should resolve");
+        assert!(res.is_ok());
     }
 }

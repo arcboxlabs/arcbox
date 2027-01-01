@@ -393,57 +393,63 @@ public func abxVmRequestStop(
 @_cdecl("abx_vm_start")
 public func abxVmStart(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
-    vmStart(box, ctx, callback)
+) -> Bool {
+    vmStart(box, actualStateOut, ctx, callback)
 }
 
 @_cdecl("abx_vm_stop")
 public func abxVmStop(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
-    vmStop(box, ctx, callback)
+) -> Bool {
+    vmStop(box, actualStateOut, ctx, callback)
 }
 
 @_cdecl("abx_vm_pause")
 public func abxVmPause(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
-    vmPause(box, ctx, callback)
+) -> Bool {
+    vmPause(box, actualStateOut, ctx, callback)
 }
 
 @_cdecl("abx_vm_resume")
 public func abxVmResume(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
-    vmResume(box, ctx, callback)
+) -> Bool {
+    vmResume(box, actualStateOut, ctx, callback)
 }
 
 @_cdecl("abx_vm_save_state")
 public func abxVmSaveState(
     _ box: UnsafeMutableRawPointer,
     _ path: UnsafePointer<CChar>,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
-    vmSaveState(box, path, ctx, callback)
+) -> Bool {
+    vmSaveState(box, path, actualStateOut, ctx, callback)
 }
 
 @_cdecl("abx_vm_restore_state")
 public func abxVmRestoreState(
     _ box: UnsafeMutableRawPointer,
     _ path: UnsafePointer<CChar>,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
-    vmRestoreState(box, path, ctx, callback)
+) -> Bool {
+    vmRestoreState(box, path, actualStateOut, ctx, callback)
 }
 
 @_cdecl("abx_vm_socket_device_count")

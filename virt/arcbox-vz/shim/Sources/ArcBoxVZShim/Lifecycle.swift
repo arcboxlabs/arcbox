@@ -208,11 +208,16 @@ func vmRequestStop(
 
 func vmStart(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.sync { vm in
+    return vmBox.sync { vm in
+        guard vm.canStart else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
         vm.start { result in
             switch result {
             case .success:
@@ -221,16 +226,22 @@ func vmStart(
                 callback(ctx, abxErrorString(error))
             }
         }
+        return true
     }
 }
 
 func vmStop(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.sync { vm in
+    return vmBox.sync { vm in
+        guard vm.canStop else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
         vm.stop { error in
             if let error {
                 callback(ctx, abxErrorString(error))
@@ -238,16 +249,22 @@ func vmStop(
                 callback(ctx, nil)
             }
         }
+        return true
     }
 }
 
 func vmPause(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.sync { vm in
+    return vmBox.sync { vm in
+        guard vm.canPause else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
         vm.pause { result in
             switch result {
             case .success:
@@ -256,16 +273,22 @@ func vmPause(
                 callback(ctx, abxErrorString(error))
             }
         }
+        return true
     }
 }
 
 func vmResume(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.sync { vm in
+    return vmBox.sync { vm in
+        guard vm.canResume else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
         vm.resume { result in
             switch result {
             case .success:
@@ -274,6 +297,7 @@ func vmResume(
                 callback(ctx, abxErrorString(error))
             }
         }
+        return true
     }
 }
 
@@ -281,19 +305,25 @@ func vmResume(
 func vmSaveState(
     _ box: UnsafeMutableRawPointer,
     _ path: UnsafePointer<CChar>,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     guard #available(macOS 14.0, *) else {
         callback(ctx, abxStrdup("save/restore requires macOS 14"))
-        return
+        return true
     }
     let url = URL(fileURLWithPath: String(cString: path))
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.sync { vm in
+    return vmBox.sync { vm in
+        guard vm.state == .paused else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
         vm.saveMachineStateTo(url: url) { error in
             callback(ctx, error.flatMap(abxErrorString))
         }
+        return true
     }
 }
 
@@ -302,19 +332,25 @@ func vmSaveState(
 func vmRestoreState(
     _ box: UnsafeMutableRawPointer,
     _ path: UnsafePointer<CChar>,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     guard #available(macOS 14.0, *) else {
         callback(ctx, abxStrdup("save/restore requires macOS 14"))
-        return
+        return true
     }
     let url = URL(fileURLWithPath: String(cString: path))
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.sync { vm in
+    return vmBox.sync { vm in
+        guard vm.state == .stopped else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
         vm.restoreMachineStateFrom(url: url) { error in
             callback(ctx, error.flatMap(abxErrorString))
         }
+        return true
     }
 }
 
