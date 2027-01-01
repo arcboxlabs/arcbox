@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(nested.location, pb::RunLocation::Nested);
         assert!(!nested.available && !nested.pause_available);
         assert_eq!(nested.unavailable_reason, unsupported.reason);
-        assert!(nested.backend.is_empty());
+        assert_eq!(nested.backend, "");
 
         let supported = arcbox_computer::NestedVirtCapability {
             supported: true,
@@ -601,7 +601,7 @@ mod tests {
             host.pause_unavailable_reason,
             "the console session is locked"
         );
-        assert!(host.unavailable_reason.is_empty());
+        assert_eq!(host.unavailable_reason, "");
     }
 
     /// Host pages first; a token says which location it continues, and an

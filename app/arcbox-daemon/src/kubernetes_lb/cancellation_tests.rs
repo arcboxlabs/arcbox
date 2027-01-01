@@ -128,6 +128,11 @@ async fn lifecycle_changes_cancel_and_drain_before_disconnecting() {
 
 struct FailingSource(Arc<Signals>);
 
+#[allow(
+    unknown_lints,
+    clippy::unused_async_trait_impl,
+    reason = "Fake test ServiceSource implementation is synchronous"
+)]
 impl ServiceSource for FailingSource {
     async fn list(
         &mut self,

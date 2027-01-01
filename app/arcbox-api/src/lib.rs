@@ -4,6 +4,8 @@
 //! of handlers answers Connect, gRPC, and gRPC-Web): machine, sandbox,
 //! migration, kubernetes, stats, and system services.
 
+#![allow(unknown_lints, clippy::unused_async_trait_impl)]
+
 pub mod connect;
 pub mod error;
 

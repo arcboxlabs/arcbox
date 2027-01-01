@@ -161,6 +161,11 @@ mod tests {
         running: Arc<Mutex<Vec<String>>>,
     }
 
+    #[allow(
+        unknown_lints,
+        clippy::unused_async_trait_impl,
+        reason = "Fake test Trimmer implementation is synchronous"
+    )]
     impl Trimmer for Recording {
         async fn trim_system_vm(&self) -> arcbox_core::Result<u64> {
             self.system_vm.fetch_add(1, Ordering::SeqCst);

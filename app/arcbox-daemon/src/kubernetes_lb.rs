@@ -203,6 +203,11 @@ mod tests {
     /// Counts listings and answers each with an empty cluster.
     struct CountingSource(Arc<AtomicUsize>, Arc<Runtime>);
 
+    #[allow(
+        unknown_lints,
+        clippy::unused_async_trait_impl,
+        reason = "Fake test ServiceSource implementation is synchronous"
+    )]
     impl ServiceSource for CountingSource {
         async fn list(
             &mut self,
