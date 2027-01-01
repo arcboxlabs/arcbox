@@ -239,6 +239,10 @@ impl ArcBox {
         SandboxServiceClient::new(self.ctx.transport.clone(), self.ctx.config.clone())
     }
 
+    pub(crate) fn ctx(&self) -> &ClientContext {
+        &self.ctx
+    }
+
     fn snapshots(&self) -> SnapshotClient {
         SandboxSnapshotServiceClient::new(self.ctx.transport.clone(), self.ctx.config.clone())
     }

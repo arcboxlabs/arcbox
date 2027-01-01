@@ -26,6 +26,7 @@ mod error;
 mod files;
 mod ports;
 mod sandbox;
+mod templates;
 mod types;
 
 pub use commands::{
@@ -43,8 +44,12 @@ pub use sandbox::{
     ArcBox, CheckpointOptions, ConnectOptions, CreateOptions, EventStream, ListOptions,
     ListSnapshotsOptions, RestoreOptions, Sandbox,
 };
+pub use templates::{
+    BuildTemplateOptions, ListTemplatesOptions, ReadyProbe, Template, TemplateDefaults,
+    TemplateSource,
+};
 pub use types::{
     Capabilities, IdlePolicy, LifecycleUpdate, LocationCapability, NestedVirtCapability,
     NetworkMode, NetworkSpec, RunLocation, SandboxEvent, SandboxEventKind, SandboxInfo,
-    SandboxState, SandboxSummary, Snapshot, Update,
+    SandboxState, SandboxSummary, Snapshot, TemplateInfo, Update,
 };

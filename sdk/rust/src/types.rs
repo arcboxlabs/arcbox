@@ -241,6 +241,23 @@ impl NetworkSpec {
     }
 }
 
+/// One catalog template row (one per version; drafts have `version == ""`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TemplateInfo {
+    pub name: String,
+    /// Published version (`""` = unpublished draft).
+    pub version: String,
+    /// Content digest pinning this version's artifacts.
+    pub digest: String,
+    /// Whether the template carries a pre-warmed boot-to-ready snapshot.
+    pub warm: bool,
+    /// On-disk footprint of the version's artifacts.
+    pub size_bytes: u64,
+    pub labels: BTreeMap<String, String>,
+    pub created_at: Option<SystemTime>,
+}
+
 /// What one run location can do, and whether it can right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -488,6 +505,18 @@ pub fn run_location_to_wire(location: Option<RunLocation>) -> pb::RunLocation {
         Some(RunLocation::Host) => pb::RunLocation::RUN_LOCATION_HOST,
         Some(RunLocation::Nested) => pb::RunLocation::RUN_LOCATION_NESTED,
         None => pb::RunLocation::RUN_LOCATION_UNSPECIFIED,
+    }
+}
+
+pub fn template_info_from_wire(proto: pb::Template) -> TemplateInfo {
+    TemplateInfo {
+        name: proto.name,
+        version: proto.version,
+        digest: proto.digest,
+        warm: !proto.warm_snapshot_id.is_empty(),
+        size_bytes: proto.size_bytes,
+        labels: proto.labels.into_iter().collect(),
+        created_at: time_from_wire(proto.created_at.as_option()),
     }
 }
 
