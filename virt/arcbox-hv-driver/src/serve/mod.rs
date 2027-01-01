@@ -12,7 +12,9 @@
 //! Connections are served one thread each; the VM's async calls run on the
 //! process's Tokio runtime through its handle.
 
+use std::fs::Permissions;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,11 +22,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use arcbox_vm_driver::{
     AfterCheckpoint, CheckpointKind, CheckpointOptions, ConsoleSpec, Error, PortForward, Result,
-    VmDriver, VmEvent, VmHandle, VmId, VmSpec,
+    ShutdownMode, VmDriver, VmEvent, VmHandle, VmId, VmSpec,
 };
 use arcbox_vmm::hv_driver::HvMachineDriver;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
+use crate::driver::ensure_private_runtime_dir;
 use crate::proto::{Booted, Event, Request, Response, WireError};
 use crate::wire;
 
@@ -52,6 +57,9 @@ struct Server {
     console: Mutex<ConsoleSpec>,
     vm: Mutex<Option<Vm>>,
     watchers: Mutex<Vec<UnixStream>>,
+    /// Signals [`run`] to stop accepting connections and exit cleanly with
+    /// the guest's exit code after the [`VmHandle`] has been stopped and dropped.
+    exit_tx: watch::Sender<Option<i32>>,
 }
 
 struct Vm {
@@ -60,41 +68,109 @@ struct Vm {
     forward: Option<Arc<tokio::sync::Mutex<Box<dyn PortForward>>>>,
 }
 
-/// Serves `args.socket` until the VM exits. Never returns on success: the
-/// process exits with the guest's code.
-pub fn run(args: Args, runtime: &tokio::runtime::Runtime) -> std::io::Result<()> {
-    // The socket is this process's own; a stale one is from a dead
-    // predecessor under the same runtime dir.
-    let _ = std::fs::remove_file(&args.socket);
-    let listener = UnixListener::bind(&args.socket)?;
+/// Restores the process `umask` on drop.
+struct UmaskGuard(libc::mode_t);
+
+impl UmaskGuard {
+    fn restrict_to_owner() -> Self {
+        // SAFETY: `umask` is an unconditional POSIX syscall taking and returning `mode_t`.
+        let prev = unsafe { libc::umask(0o177) };
+        Self(prev)
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring the previous process umask captured in `restrict_to_owner`.
+        unsafe {
+            libc::umask(self.0);
+        }
+    }
+}
+
+/// Ensures the parent runtime directory has `0o700` permissions and binds
+/// `socket` with `0o600` permissions (`V-04`).
+pub(crate) fn bind_control_socket(socket: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = socket.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_runtime_dir(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(socket) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("control socket path {} is a directory", socket.display()),
+            ));
+        }
+        std::fs::remove_file(socket)?;
+    }
+    let listener = {
+        let _umask = UmaskGuard::restrict_to_owner();
+        UnixListener::bind(socket)?
+    };
+    std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Serves `args.socket` until the VM exits, returning the guest's exit code
+/// after tearing down the live [`VmHandle`] and draining active connections.
+pub fn run(args: Args, runtime: &tokio::runtime::Runtime) -> std::io::Result<i32> {
+    let std_listener = bind_control_socket(&args.socket)?;
+    std_listener.set_nonblocking(true)?;
     let proxy = args
         .detect_proxy
         .then(arcbox_fakeip::proxy_detect::ProxyEnvironment::detect);
+    let (exit_tx, mut exit_rx) = watch::channel(None);
     let server = Arc::new(Server {
         id: args.id,
-        dir: args.socket.parent().map(PathBuf::from).unwrap_or_default(),
+        dir: args.socket.parent().map_or_default(PathBuf::from),
         driver: HvMachineDriver::new(None, proxy),
         runtime: runtime.handle().clone(),
         claimed: AtomicBool::new(false),
         console: Mutex::new(ConsoleSpec::Off),
         vm: Mutex::new(None),
         watchers: Mutex::new(Vec::new()),
+        exit_tx,
     });
-    tracing::info!(vm = %server.id, socket = %args.socket.display(), "arcbox-hv-vmm ready");
-    for conn in listener.incoming() {
-        let conn = match conn {
-            Ok(conn) => conn,
-            Err(e) => {
-                tracing::warn!("accept failed: {e}");
-                continue;
+    tracing::info!(
+        vm = %server.id,
+        socket = %args.socket.display(),
+        "arcbox-hv-vmm ready"
+    );
+
+    runtime.block_on(async move {
+        let listener = tokio::net::UnixListener::from_std(std_listener)?;
+        let mut connections = JoinSet::new();
+        let exit_code = loop {
+            while connections.try_join_next().is_some() {}
+            tokio::select! {
+                biased;
+                changed = exit_rx.wait_for(Option::is_some) => {
+                    break changed.ok().and_then(|code| *code).unwrap_or(1);
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((conn, _)) => {
+                            let std_conn = conn.into_std()?;
+                            std_conn.set_nonblocking(false)?;
+                            let srv = Arc::clone(&server);
+                            connections.spawn_blocking(move || srv.serve(std_conn));
+                        }
+                        Err(e) => {
+                            tracing::warn!("accept failed: {e}");
+                        }
+                    }
+                }
             }
         };
-        let server = Arc::clone(&server);
-        std::thread::Builder::new()
-            .name("hv-vmm-conn".into())
-            .spawn(move || server.serve(conn))?;
-    }
-    Ok(())
+
+        drop(listener);
+        while connections.join_next().await.is_some() {}
+        server.teardown_vm().await;
+        drop(server);
+        Ok(exit_code)
+    })
 }
 
 impl Server {
@@ -280,8 +356,25 @@ impl Server {
         Ok(booted)
     }
 
-    /// Forwards the VM's events to every watcher, and ends the process
-    /// once the guest has exited.
+    /// Stops and drops the live [`VmHandle`] (if still installed) so guest
+    /// RAM mappings and worker threads tear down deterministically before the
+    /// process exits (`V-06`).
+    async fn teardown_vm(&self) {
+        let taken = lock(&self.vm).take();
+        if let Some(vm) = taken {
+            if let Some(forward) = vm.forward {
+                forward.lock().await.clear().await;
+                drop(forward);
+            }
+            if let Err(e) = vm.handle.shutdown(ShutdownMode::Kill).await {
+                tracing::debug!(vm = %self.id, "shutdown during teardown: {e}");
+            }
+            drop(vm.handle);
+        }
+    }
+
+    /// Forwards the VM's events to every watcher, tears down the [`VmHandle`]
+    /// deterministically once the guest has exited, and signals [`run`] to exit.
     async fn relay(self: Arc<Self>, mut events: tokio::sync::broadcast::Receiver<VmEvent>) {
         loop {
             let event = match events.recv().await {
@@ -291,11 +384,19 @@ impl Server {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
-            lock(&self.watchers).retain(|w| wire::send(w, &event, None).is_ok());
             if let Event::Exited(status) = event {
-                tracing::info!(vm = %self.id, %status, "guest exited; arcbox-hv-vmm exits");
-                std::process::exit(status.code.unwrap_or(1));
+                self.teardown_vm().await;
+                let watchers = std::mem::take(&mut *lock(&self.watchers));
+                for watcher in &watchers {
+                    let _ = wire::send(watcher, &event, None);
+                }
+                drop(watchers);
+                let code = status.code.unwrap_or(1);
+                tracing::info!(vm = %self.id, %status, "guest exited; arcbox-hv-vmm shutting down");
+                let _ = self.exit_tx.send(Some(code));
+                return;
             }
+            lock(&self.watchers).retain(|w| wire::send(w, &event, None).is_ok());
         }
     }
 
@@ -350,4 +451,149 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcbox_vm_driver::{ExitStatus, ForwardRule, VmRecord, VmState};
+    use tokio::sync::broadcast;
+
+    #[test]
+    fn bind_control_socket_enforces_0700_dir_0600_socket_and_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime_dir = root.path().join("rt");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::set_permissions(&runtime_dir, Permissions::from_mode(0o755)).unwrap();
+
+        let sock_path = runtime_dir.join("vmm.sock");
+        let _listener = bind_control_socket(&sock_path).unwrap();
+
+        let dir_mode = std::fs::symlink_metadata(&runtime_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime dir must be 0o700");
+        assert_eq!(sock_mode, 0o600, "vmm.sock must be 0o600");
+
+        let link_dir = root.path().join("symlink-rt");
+        std::os::unix::fs::symlink(&runtime_dir, &link_dir).unwrap();
+        assert!(ensure_private_runtime_dir(&link_dir).is_err());
+    }
+
+    struct TrackingForward(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl PortForward for TrackingForward {
+        async fn add(&mut self, _rule: ForwardRule) -> Result<u16> {
+            Ok(0)
+        }
+        async fn remove(&mut self, _rule: ForwardRule) {}
+        async fn clear(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct TrackingHandle {
+        id: VmId,
+        events: broadcast::Sender<VmEvent>,
+        shutdown_called: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for TrackingHandle {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VmHandle for TrackingHandle {
+        fn id(&self) -> &VmId {
+            &self.id
+        }
+        fn record(&self) -> VmRecord {
+            VmRecord {
+                id: self.id.clone(),
+                driver: crate::NAME.into(),
+                runtime_dir: PathBuf::new(),
+                process: None,
+            }
+        }
+        fn state(&self) -> VmState {
+            VmState::Running
+        }
+        fn events(&self) -> broadcast::Receiver<VmEvent> {
+            self.events.subscribe()
+        }
+        async fn shutdown(&self, _mode: ShutdownMode) -> Result<ExitStatus> {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+            Ok(ExitStatus::exited(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_stops_and_drops_live_vm_handle_before_signaling_exit() {
+        let id = VmId::new("hv-clean-exit").unwrap();
+        let (events_tx, events_rx) = broadcast::channel(4);
+        let (exit_tx, mut exit_rx) = watch::channel(None);
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let forward_cleared = Arc::new(AtomicBool::new(false));
+
+        let handle: Arc<dyn VmHandle> = Arc::new(TrackingHandle {
+            id: id.clone(),
+            events: events_tx.clone(),
+            shutdown_called: Arc::clone(&shutdown_called),
+            dropped: Arc::clone(&dropped),
+        });
+        let forward: Box<dyn PortForward> = Box::new(TrackingForward(Arc::clone(&forward_cleared)));
+        let (watcher_server, watcher_client) = UnixStream::pair().unwrap();
+
+        let server = Arc::new(Server {
+            id,
+            dir: PathBuf::new(),
+            driver: HvMachineDriver::new(None, None),
+            runtime: Handle::current(),
+            claimed: AtomicBool::new(true),
+            console: Mutex::new(ConsoleSpec::Off),
+            vm: Mutex::new(Some(Vm {
+                handle,
+                booted: Booted {
+                    state: VmState::Running,
+                    vsock: false,
+                    balloon: false,
+                    console: false,
+                    port_forward: true,
+                },
+                forward: Some(Arc::new(tokio::sync::Mutex::new(forward))),
+            })),
+            watchers: Mutex::new(vec![watcher_server]),
+            exit_tx,
+        });
+
+        let relay_task = tokio::spawn(Arc::clone(&server).relay(events_rx));
+        events_tx
+            .send(VmEvent::Exited(ExitStatus::exited(7)))
+            .unwrap();
+        relay_task.await.unwrap();
+
+        assert!(lock(&server.vm).is_none());
+        assert!(forward_cleared.load(Ordering::SeqCst));
+        assert!(shutdown_called.load(Ordering::SeqCst));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "VmHandle must be dropped before process exit"
+        );
+        assert_eq!(*exit_rx.borrow_and_update(), Some(7));
+
+        let (event, _) = wire::recv::<Event>(&watcher_client).unwrap();
+        assert_eq!(event, Event::Exited(ExitStatus::exited(7)));
+    }
 }

@@ -50,7 +50,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     match serve::run(args, &runtime) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             tracing::error!("arcbox-hv-vmm: {e}");
             ExitCode::FAILURE

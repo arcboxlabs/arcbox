@@ -1,6 +1,7 @@
 //! [`HvDriver`]: spawns, finds and boots `arcbox-hv-vmm` processes.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions, Permissions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -28,6 +29,43 @@ const SUN_PATH: usize = 104;
 /// How long a spawned process gets to answer on its socket.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Ensures `runtime_dir` exists as a real (non-symlink) directory with `0o700`
+/// permissions (`V-04`).
+pub(crate) fn ensure_private_runtime_dir(runtime_dir: &Path) -> std::io::Result<()> {
+    if !runtime_dir.exists() {
+        std::fs::create_dir_all(runtime_dir)?;
+    }
+    let meta = std::fs::symlink_metadata(runtime_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "runtime directory {} must be a real directory, not a symlink",
+                runtime_dir.display()
+            ),
+        ));
+    }
+    std::fs::set_permissions(runtime_dir, Permissions::from_mode(0o700))
+}
+
+fn open_private_log(path: &Path) -> std::io::Result<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlinked log path {}", path.display()),
+        ));
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
 /// Runs each VM in its own `arcbox-hv-vmm` process.
 pub struct HvDriver {
     binary: PathBuf,
@@ -53,10 +91,8 @@ impl HvDriver {
                 socket.display()
             )));
         }
-        let log = File::options()
-            .create(true)
-            .append(true)
-            .open(runtime_dir.join(LOG))?;
+        ensure_private_runtime_dir(runtime_dir)?;
+        let log = open_private_log(&runtime_dir.join(LOG))?;
         let mut command = tokio::process::Command::new(&self.binary);
         command
             .arg("--socket")
