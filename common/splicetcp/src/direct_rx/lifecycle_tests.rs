@@ -60,6 +60,7 @@ async fn fixture(window: u32) -> Fixture {
                 std::collections::VecDeque::new(),
                 None,
             ))),
+            window_wake: Arc::new(tokio::sync::Notify::new()),
         },
         peer,
         generation,

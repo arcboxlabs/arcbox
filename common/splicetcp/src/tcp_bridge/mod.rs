@@ -153,9 +153,9 @@ pub(crate) const TCP_MIN_MSS: u16 = 536;
 
 /// Cap on the guest receive window the download path honors. Bounds both
 /// the per-flow retransmission buffer and the burst a single flow can
-/// inject toward the guest's bridge/veth backlog. 256 KiB sustains
-/// multi-GB/s at sub-millisecond local RTTs.
-pub(crate) const HONORED_WINDOW_CAP: u32 = 256 * 1024;
+/// inject toward the guest's bridge/veth backlog. 2 MiB sustains
+/// >50 Gbps single-stream throughput across virtio/utun links.
+pub const HONORED_WINDOW_CAP: u32 = 2 * 1024 * 1024;
 
 /// Initial retransmission timeout for unACKed download bytes; doubles per
 /// retransmission up to [`MAX_RTO`]. Local RTTs are sub-millisecond, so
@@ -429,11 +429,11 @@ pub(super) struct FastPathConn {
     /// True if host stream has reached EOF.
     host_eof: bool,
     /// `Some(t)` once the guest half-closed (sent an in-order FIN) while the
-    /// host side was still open: the poll path shuts the upstream's write side,
+    /// host side was still open: the shim shuts the upstream's write side,
     /// keeps relaying host→guest until the host EOFs, then reaps once its own
-    /// FIN is ACKed. Only set on the non-inline path (inline flows full-close).
-    /// `t` is the FIN_WAIT2 clock — set at the FIN and refreshed on every
-    /// host→guest byte; if it goes idle for [`HALF_CLOSE_TIMEOUT`] the entry is
+    /// FIN is ACKed (both non-inline and `inline_owned` flows).
+    /// `t` is the FIN_WAIT2 clock — set at the FIN and refreshed on host→guest
+    /// progress; if it goes idle for [`HALF_CLOSE_TIMEOUT`] the entry is
     /// reaped so a peer that keeps its write side open forever (or a guest that
     /// silently drops FIN_WAIT2) can't leak the bridge entry and host fd.
     guest_fin_at: Option<StdInstant>,
@@ -472,6 +472,10 @@ pub(super) struct FastPathConn {
     /// re-emits on dup-ACK/RTO — the inline counterpart of
     /// `retransmit_buf`. See [`crate::direct_rx::RetxRing`].
     retx: Option<crate::direct_rx::RetxRing>,
+    /// Wakes an inline [`crate::direct_rx`] reader parked on a zero send
+    /// window when a guest ACK advances or widens the window (`Some` iff
+    /// `inline_owned`).
+    window_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl Drop for FastPathConn {
@@ -480,7 +484,10 @@ impl Drop for FastPathConn {
         // Inline readers can outlive a replaced entry or the bridge.
         if self.inline_owned {
             if let Some(dead) = &self.dead {
-                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                dead.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(wake) = &self.window_wake {
+                wake.notify_one();
             }
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
         }
@@ -646,6 +653,73 @@ impl TcpBridge {
     #[must_use]
     pub fn handshake_count(&self) -> usize {
         self.handshake_conns.len()
+    }
+
+    /// Returns the number of abandoned discard-state flows awaiting idle expiry.
+    #[must_use]
+    pub fn abandoned_count(&self) -> usize {
+        self.abandoned_conns.len()
+    }
+
+    /// Returns true when the bridge tracks zero handshakes, fast-path flows,
+    /// or abandoned discard-state entries (`O(1)`).
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.fast_path_conns.is_empty()
+            && self.handshake_conns.is_empty()
+            && self.abandoned_conns.is_empty()
+    }
+
+    /// Returns true when high-frequency (`fastpath_tick`) polling has work to
+    /// perform: non-inline open socket reads, parked upload retries, fast
+    /// retransmits, half-close reaping, or dead/cancelled/abandoned teardown.
+    #[must_use]
+    pub fn needs_fast_poll(&self) -> bool {
+        if self.fast_path_conns.is_empty() && self.flow_controls.is_empty() {
+            return false;
+        }
+        if self
+            .flow_controls
+            .values()
+            .any(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return true;
+        }
+        self.fast_path_conns.values().any(|conn| {
+            (!conn.inline_owned && !conn.host_eof)
+                || !conn.ooo_segs.is_empty()
+                || conn.fast_retransmit
+                || conn.guest_fin_at.is_some()
+                || conn.stream.is_cancelled()
+                || conn
+                    .dead
+                    .as_ref()
+                    .is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire))
+        })
+    }
+
+    /// Returns true when periodic timer ticks (`poll_handshakes` / RTO /
+    /// zero-window persist / half-close / abandoned expiry) have pending work.
+    #[must_use]
+    pub fn has_pending_timers(&self) -> bool {
+        if !self.handshake_conns.is_empty() || !self.abandoned_conns.is_empty() {
+            return true;
+        }
+        if self.needs_fast_poll() {
+            return true;
+        }
+        self.fast_path_conns.values().any(|conn| {
+            let sent = conn.our_seq.load(std::sync::atomic::Ordering::Relaxed);
+            let acked = conn.guest_acked.load(std::sync::atomic::Ordering::Relaxed);
+            let in_flight = sent.wrapping_sub(acked);
+            let win = conn
+                .guest_window
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(HONORED_WINDOW_CAP);
+            (in_flight > 0 && in_flight < 0x8000_0000)
+                || conn.window_stalled_at.is_some()
+                || send_budget(sent, acked, win) == 0
+        })
     }
 }
 

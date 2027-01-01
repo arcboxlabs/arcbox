@@ -80,6 +80,7 @@ impl TcpBridge {
         let inline_eligible = peer_mss >= GSO_SEGMENT_MSS && !self.flow_controls.contains_key(&key);
         let mut dead: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
         let mut retx: Option<crate::direct_rx::RetxRing> = None;
+        let mut window_wake: Option<std::sync::Arc<tokio::sync::Notify>> = None;
         if let (std::net::IpAddr::V4(guest_ip), std::net::IpAddr::V4(remote_ip)) =
             (key.src_ip, key.dst_ip)
             && let Some(sink) = self.conn_sink.as_ref().filter(|_| inline_eligible)
@@ -89,6 +90,7 @@ impl TcpBridge {
                     let gw_mac = self.fast_path_gateway_mac;
                     let guest_mac = self.fast_path_guest_mac.unwrap_or([0xFF; 6]);
                     let dead_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
                     // Retransmission ring: base seq starts at our current
                     // send cursor; the owner tees sent bytes, the bridge
                     // drains and re-emits (see RetxRing).
@@ -117,12 +119,14 @@ impl TcpBridge {
                         guest_mac,
                         dead: std::sync::Arc::clone(&dead_flag),
                         retx: std::sync::Arc::clone(&retx_ring),
+                        window_wake: std::sync::Arc::clone(&wake),
                     };
                     if sink.send_conn(promoted) {
                         inline_owned = true;
                         reader_guard = Some(reader_cancel.drop_guard());
                         dead = Some(dead_flag);
                         retx = Some(retx_ring);
+                        window_wake = Some(wake);
                         tracing::debug!(
                             "Fast path: promoted INLINE {}:{} → {}:{} (seq={our_seq}, ack={last_ack})",
                             key.src_ip,
@@ -195,6 +199,7 @@ impl TcpBridge {
                 last_guest_activity: std::time::Instant::now(),
                 soliciting_since: None,
                 retx,
+                window_wake,
             },
         );
     }
