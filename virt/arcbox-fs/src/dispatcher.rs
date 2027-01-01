@@ -199,6 +199,7 @@ impl FuseDispatcher {
             FuseOpcode::Access => self.handle_access(&ctx, body, &mut response),
             FuseOpcode::Create => self.handle_create(&ctx, body, &mut response),
             FuseOpcode::Getxattr => self.handle_getxattr(&ctx, body, &mut response),
+            FuseOpcode::Listxattr => self.handle_listxattr(&ctx, body, &mut response),
             FuseOpcode::Setxattr => self.handle_setxattr(&ctx, body, &mut response),
             FuseOpcode::Removexattr => self.handle_removexattr(&ctx, body, &mut response),
             FuseOpcode::Lseek => self.handle_lseek(&ctx, body, &mut response),

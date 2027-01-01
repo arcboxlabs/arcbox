@@ -169,6 +169,7 @@ impl PassthroughFs {
     }
 
     /// Gets the full host path for an inode.
+    #[allow(dead_code)]
     pub(crate) fn inode_path(&self, inode: u64) -> Result<PathBuf> {
         if inode == Self::ROOT_INODE {
             return Ok(self.root.clone());

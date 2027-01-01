@@ -195,6 +195,39 @@ impl FuseDispatcher {
         }
     }
 
+    pub(super) fn handle_listxattr(
+        &self,
+        ctx: &RequestContext,
+        body: &[u8],
+        response: &mut ResponseBuilder,
+    ) {
+        if body.len() < size_of::<FuseGetxattrIn>() {
+            response.write_error(ctx.unique, libc::EINVAL);
+            return;
+        }
+
+        // SAFETY: FuseGetxattrIn may sit at an unaligned offset in the VirtIO buffer.
+        let listxattr_in =
+            unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseGetxattrIn) };
+        const MAX_XATTR_LIST_SIZE: u32 = 64 * 1024;
+        let size = listxattr_in.size.min(MAX_XATTR_LIST_SIZE);
+
+        match self.fs.listxattr(ctx.nodeid, size) {
+            Ok(names) => {
+                if size == 0 {
+                    let out = FuseGetxattrOut {
+                        size: names.len() as u32,
+                        padding: 0,
+                    };
+                    response.write_data(ctx.unique, &out);
+                } else {
+                    response.write_bytes(ctx.unique, &names);
+                }
+            }
+            Err(e) => response.write_error(ctx.unique, e.to_errno()),
+        }
+    }
+
     pub(super) fn handle_setxattr(
         &self,
         ctx: &RequestContext,
