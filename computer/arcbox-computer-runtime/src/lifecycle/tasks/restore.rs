@@ -737,3 +737,384 @@ fn error_chain_has_transport_io(err: &(dyn std::error::Error + 'static)) -> bool
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use arcbox_vm_driver::testkit::{FakeDriver, FakeNetwork};
+    use arcbox_vm_driver::{
+        BootSpec, CheckpointFormat, CheckpointOptions, ConsoleSpec, DiskSpec, DriverCapabilities,
+        Error as DrvErr, ExitStatus, RestoreSpec, VmRecord, VmSpec, VmState,
+    };
+    use async_trait::async_trait;
+    use chrono::Utc;
+
+    use super::*;
+    use crate::lifecycle::tasks::release;
+    use crate::sandbox::{ComputerSpec, ROOTFS_DISK_ID};
+    use crate::snapshot::{SnapshotCatalog, SnapshotGeometry, SnapshotType};
+    use crate::snapshot_cow::{CowOptions, CowTestProbe};
+    use crate::testkit::agent::FakeAgentFactory;
+
+    enum GuardMode {
+        RequireSocket(PathBuf),
+        FailExited,
+        FailForeignCheckpoint,
+    }
+
+    struct GuardedPrepared {
+        inner: Box<dyn PreparedVm>,
+        mode: GuardMode,
+        discarded: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl PreparedVm for GuardedPrepared {
+        fn id(&self) -> &VmId {
+            self.inner.id()
+        }
+        fn record(&self) -> VmRecord {
+            self.inner.record()
+        }
+        fn alive(&self) -> bool {
+            !matches!(self.mode, GuardMode::FailExited) && self.inner.alive()
+        }
+        async fn boot(&self, spec: VmSpec) -> arcbox_vm_driver::Result<Box<dyn VmHandle>> {
+            self.inner.boot(spec).await
+        }
+        async fn restore(
+            &self,
+            image: &CheckpointImage,
+            spec: RestoreSpec,
+        ) -> arcbox_vm_driver::Result<Box<dyn VmHandle>> {
+            match &self.mode {
+                GuardMode::RequireSocket(sock) if !sock.exists() => Err(DrvErr::Driver {
+                    driver: "hv",
+                    message: format!("connect {}", sock.display()),
+                    source: Some(Box::new(std::io::Error::from(std::io::ErrorKind::NotFound))),
+                }),
+                GuardMode::RequireSocket(_) => self.inner.restore(image, spec).await,
+                GuardMode::FailExited => Err(DrvErr::WrongState {
+                    id: self.inner.id().clone(),
+                    state: VmState::Exited(ExitStatus::signaled(9)),
+                    expected: "prepared",
+                }),
+                GuardMode::FailForeignCheckpoint => {
+                    Err(DrvErr::ForeignCheckpoint(CheckpointFormat::new("other/1")))
+                }
+            }
+        }
+        async fn discard(&self) -> arcbox_vm_driver::Result<ExitStatus> {
+            self.discarded.store(true, Ordering::SeqCst);
+            self.inner.discard().await
+        }
+    }
+
+    struct TestEnv {
+        dir: tempfile::TempDir,
+        driver: FakeDriver,
+        config: Arc<RuntimeConfig>,
+        snap_meta: SnapshotMeta,
+        image: CheckpointImage,
+        cow: Arc<CowManager>,
+        cow_probe: Option<Arc<CowTestProbe>>,
+    }
+
+    impl TestEnv {
+        async fn new(with_cow_probe: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let driver = FakeDriver::builder()
+                .capabilities(DriverCapabilities {
+                    vsock: true,
+                    checkpoint: true,
+                    adopt: true,
+                    prepare: true,
+                    ..DriverCapabilities::default()
+                })
+                .build();
+            let mut config = RuntimeConfig::default();
+            config.firecracker.data_dir = dir.path().to_string_lossy().into_owned();
+            config.firecracker.dmsetup_candidates = Some(Vec::new());
+            let config = Arc::new(config);
+            let (kernel, rootfs) = (dir.path().join("vmlinux"), dir.path().join("rootfs.ext4"));
+            std::fs::write(&kernel, b"kernel").unwrap();
+            std::fs::write(&rootfs, b"rootfs").unwrap();
+            let (origin_dir, snap_dir) = (
+                dir.path().join("sandboxes/origin"),
+                dir.path().join("snapshots/snap-1"),
+            );
+            std::fs::create_dir_all(&origin_dir).unwrap();
+            std::fs::create_dir_all(&snap_dir).unwrap();
+            let vm = driver
+                .boot(
+                    VmSpec {
+                        id: VmId::new("origin").unwrap(),
+                        cpus: 1,
+                        memory_mib: 128,
+                        boot: BootSpec::Kernel {
+                            image: kernel.clone(),
+                            cmdline: String::new(),
+                            initrd: None,
+                        },
+                        disks: vec![DiskSpec {
+                            id: ROOTFS_DISK_ID.to_owned(),
+                            path: rootfs.clone(),
+                            read_only: false,
+                            root: true,
+                            cache: Default::default(),
+                        }],
+                        nics: vec![],
+                        vsock: None,
+                        shares: vec![],
+                        console: ConsoleSpec::Off,
+                        balloon: false,
+                        entropy: false,
+                        dirty_tracking: false,
+                        isolation: IsolationSpec::None,
+                        rosetta: false,
+                        nested_virt: false,
+                        debug_console: None,
+                    },
+                    &origin_dir,
+                )
+                .await
+                .unwrap();
+            let image = vm
+                .checkpoint()
+                .unwrap()
+                .checkpoint(&snap_dir, CheckpointOptions::default())
+                .await
+                .unwrap();
+            let snap_meta = SnapshotMeta {
+                id: "snap-1".into(),
+                vm_id: "origin".into(),
+                name: Some("snap".into()),
+                labels: HashMap::new(),
+                snapshot_type: SnapshotType::Full,
+                vmstate_path: snap_dir.join("vmstate"),
+                mem_path: Some(snap_dir.join("mem")),
+                created_at: Utc::now(),
+                parent_id: None,
+                kernel_path: Some(kernel.to_string_lossy().into_owned()),
+                rootfs_path: Some(rootfs.to_string_lossy().into_owned()),
+                net_invariant: true,
+                geometry: Some(SnapshotGeometry {
+                    vcpus: 1,
+                    memory_mib: 128,
+                }),
+                format: image.format.as_str().to_owned(),
+            };
+            let cow_probe = with_cow_probe.then(|| Arc::new(CowTestProbe::default()));
+            let opts = CowOptions::new(&config.firecracker.data_dir);
+            let cow = Arc::new(match &cow_probe {
+                Some(p) => CowManager::new_with_test_probe(opts, Arc::clone(p)).unwrap(),
+                None => CowManager::new(opts).unwrap(),
+            });
+            Self {
+                dir,
+                driver,
+                config,
+                snap_meta,
+                image,
+                cow,
+                cow_probe,
+            }
+        }
+
+        async fn slot(
+            &self,
+            slot_id: &str,
+            mode: GuardMode,
+            cow_handle: Option<CowHandle>,
+            hv_files: bool,
+        ) -> (PreparedSlot, PathBuf, Arc<AtomicBool>) {
+            let slot_vm_dir = self.dir.path().join("sandboxes").join(slot_id);
+            std::fs::create_dir_all(&slot_vm_dir).unwrap();
+            let rec = sandbox::reconcile::ComputerStateRecord::new(
+                slot_id,
+                None,
+                None,
+                None,
+                &self.config,
+                None,
+            )
+            .unwrap();
+            sandbox::reconcile::write_state_record(&slot_vm_dir, &rec).unwrap();
+            let rootfs = if hv_files {
+                std::fs::create_dir_all(slot_vm_dir.join("staged")).unwrap();
+                for (f, b) in [
+                    ("vmm.sock", b"live".as_slice()),
+                    ("vmm.log", b"log"),
+                    ("staged/rootfs.ext4", b"rootfs"),
+                ] {
+                    std::fs::write(slot_vm_dir.join(f), b).unwrap();
+                }
+                slot_vm_dir.join("staged/rootfs.ext4")
+            } else {
+                self.dir.path().join("rootfs.ext4")
+            };
+            let inner = self
+                .driver
+                .prepare()
+                .unwrap()
+                .prepare(
+                    &VmId::new(slot_id).unwrap(),
+                    &IsolationSpec::None,
+                    &slot_vm_dir,
+                )
+                .await
+                .unwrap();
+            let discarded = Arc::new(AtomicBool::new(false));
+            let slot = PreparedSlot {
+                slot_id: slot_id.to_owned(),
+                prepared: Arc::new(GuardedPrepared {
+                    inner,
+                    mode,
+                    discarded: Arc::clone(&discarded),
+                }),
+                cow_handle,
+                rootfs,
+                image: self.image.clone(),
+                vm_dir: slot_vm_dir.clone(),
+            };
+            (slot, slot_vm_dir, discarded)
+        }
+
+        async fn run(
+            &self,
+            new_id: &str,
+            claimed: Option<PreparedSlot>,
+        ) -> (
+            std::result::Result<RestoredVm, RestoreFailure>,
+            Arc<Mutex<ComputerRuntime>>,
+            PathBuf,
+        ) {
+            let vm_dir = self.dir.path().join("sandboxes").join(new_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let instance = Arc::new(Mutex::new(ComputerRuntime::new(
+                new_id.to_owned(),
+                ComputerSpec::default(),
+                None,
+                vm_dir.clone(),
+            )));
+            let driver: Arc<dyn VmDriver> = Arc::new(self.driver.clone());
+            let (network, agents) = (FakeNetwork::new(), FakeAgentFactory::new());
+            let res = restore_vm(RestoreVm {
+                new_id,
+                snap_meta: &self.snap_meta,
+                lease: None,
+                nic: None,
+                net_invariant: true,
+                vm_dir: &vm_dir,
+                isolation: &IsolationSpec::None,
+                instance: &instance,
+                claimed,
+                config: &self.config,
+                cow_manager: &self.cow,
+                driver: &driver,
+                network: &network,
+                agents: &agents,
+                clock: ClockPush::Awaited,
+            })
+            .await;
+            (res, instance, vm_dir)
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_slot_preserves_live_vmm_sock_cleans_on_release_and_removes_empty_dir() {
+        let env = TestEnv::new(false).await;
+        let sock = env.dir.path().join("sandboxes/pool-hvlive01/vmm.sock");
+        let mode = GuardMode::RequireSocket(sock.clone());
+        let (slot, slot_vm_dir, _) = env.slot("pool-hvlive01", mode, None, true).await;
+        let (res, instance, vm_dir) = env.run("clone-hv", Some(slot)).await;
+        let restored = res.unwrap_or_else(|f| panic!("pool hit must succeed: {}", f.error));
+        assert!(restored.pool_hit && !slot_vm_dir.join("state.json").exists());
+        assert!(sock.exists() && slot_vm_dir.join("vmm.log").exists());
+
+        {
+            let mut inst = instance.lock().unwrap();
+            inst.prepared = Some(restored.prepared);
+            inst.handle = Some(restored.handle);
+        }
+        let net: Arc<dyn GuestNetwork> = Arc::new(FakeNetwork::new());
+        let snaps = Arc::new(SnapshotCatalog::new(&env.config.firecracker.data_dir));
+        release::release_everything("clone-hv", &instance, &net, &env.config, &env.cow, &snaps)
+            .await
+            .unwrap();
+        assert!(!vm_dir.exists() && !slot_vm_dir.exists());
+
+        let mode = GuardMode::RequireSocket(env.dir.path().join("rootfs.ext4"));
+        let (empty_slot, empty_dir, _) = env.slot("pool-fcempty1", mode, None, false).await;
+        let (res, _, _) = env.run("clone-fc", Some(empty_slot)).await;
+        let restored = res.unwrap_or_else(|f| panic!("empty slot must succeed: {}", f.error));
+        assert!(restored.pool_hit && !empty_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_claimed_slot_discards_broken_slot_and_falls_back_to_cold_prepare() {
+        for (case, slot_id, new_id, use_exited) in [
+            ("missing_socket", "pool-stale001", "clone-fb-sock", false),
+            ("exited_vmm", "pool-stale002", "clone-fb-dead", true),
+        ] {
+            let env = TestEnv::new(true).await;
+            let root = env.dir.path();
+            let slot_cow = CowHandle {
+                dm_name: format!("arcbox-cow-{slot_id}"),
+                dm_device: format!("/dev/mapper/arcbox-cow-{slot_id}"),
+                cow_loop: "/dev/loop0".into(),
+                cow_file: root.join(format!("cow/arcbox-cow-{slot_id}.img")),
+                template_path: root.join("rootfs.ext4"),
+            };
+            let mode = if use_exited {
+                GuardMode::FailExited
+            } else {
+                GuardMode::RequireSocket(root.join(format!("sandboxes/{slot_id}/missing.sock")))
+            };
+            let (slot, slot_vm_dir, discarded) =
+                env.slot(slot_id, mode, Some(slot_cow), true).await;
+            let (res, instance, vm_dir) = env.run(new_id, Some(slot)).await;
+            let restored = res.unwrap_or_else(|f| panic!("{case}: {}", f.error));
+            let probe = env.cow_probe.as_ref().unwrap();
+            assert!(!restored.pool_hit && discarded.load(Ordering::SeqCst));
+            assert_eq!((probe.teardown_count(), probe.setup_count()), (1, 1));
+            assert!(!slot_vm_dir.exists() && instance.lock().unwrap().pool_slot_id.is_none());
+            assert_eq!(restored.handle.id().as_str(), new_id);
+            let journal: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(vm_dir.join("state.json")).unwrap()).unwrap();
+            assert_eq!(journal["pool_slot_id"], serde_json::Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_stale_slot_error_does_not_trigger_cold_fallback() {
+        let env = TestEnv::new(false).await;
+        let mode = GuardMode::FailForeignCheckpoint;
+        let (slot, _, discarded) = env.slot("pool-nofb0001", mode, None, true).await;
+        let (res, _, _) = env.run("clone-nofb", Some(slot)).await;
+        let err = res.err().expect("foreign checkpoint must fail").error;
+        assert!(matches!(
+            err,
+            ComputerError::Driver(DrvErr::ForeignCheckpoint(_))
+        ));
+        assert!(!discarded.load(Ordering::SeqCst));
+        assert_eq!(env.driver.restored_vms(), Vec::<VmId>::new());
+
+        let drv = |msg: &str, src| DrvErr::Driver {
+            driver: "hv",
+            message: msg.into(),
+            source: src,
+        };
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for (alive, err, expected) in [
+            (true, DrvErr::InvalidSpec("bad".into()), false),
+            (true, drv("corrupt", None), false),
+            (false, drv("crashed", None), true),
+            (true, drv("connect", Some(Box::new(refused))), true),
+        ] {
+            assert_eq!(is_stale_slot_restore_error(alive, &err), expected, "{err}");
+        }
+    }
+}
