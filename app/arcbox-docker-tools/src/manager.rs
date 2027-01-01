@@ -70,15 +70,10 @@ impl HostToolManager {
         total: usize,
         progress: Option<&ProgressCallback>,
     ) -> Result<(), HostToolError> {
-        let expected_sha =
-            tool.sha256_for_arch(&self.arch)
-                .ok_or_else(|| HostToolError::UnsupportedArch {
-                    tool: tool.name.clone(),
-                    arch: self.arch.clone(),
-                })?;
+        let format = registry::artifact_format(&tool.name);
+        let (expected_sha, expected_binary_sha) = self.expected_digests(tool, format)?;
 
         let dest = self.install_dir.join(&tool.name);
-        let format = registry::artifact_format(&tool.name);
 
         let pg = |phase: PreparePhase| {
             if let Some(cb) = progress {
@@ -93,20 +88,20 @@ impl HostToolManager {
 
         pg(PreparePhase::Checking);
 
-        // Check cache: if the binary exists and the checksum/sidecar matches, skip.
-        if dest.exists() && self.is_cached(&tool.name, expected_sha, format).await {
+        // Always re-hash any pre-existing file on disk against the pinned
+        // binary SHA-256 (rejecting symlinks and tampered binaries).
+        if self.is_cached(&tool.name, expected_binary_sha).await {
+            mark_executable(&dest).await?;
             pg(PreparePhase::Cached);
-            info!(tool = %tool.name, "already installed, checksum matches");
+            info!(tool = %tool.name, "already installed, pinned binary checksum matches");
             return Ok(());
         }
 
         // Try to install from app bundle before downloading from CDN.
         if self
-            .try_install_from_bundle(tool, &dest, expected_sha, format)
+            .try_install_from_bundle(tool, &dest, expected_binary_sha)
             .await?
         {
-            mark_executable(&dest).await?;
-            write_sidecar(&self.install_dir, &tool.name, expected_sha).await?;
             pg(PreparePhase::Ready);
             info!(tool = %tool.name, version = %tool.version, "installed from bundle");
             return Ok(());
@@ -145,61 +140,68 @@ impl HostToolManager {
         }
 
         mark_executable(&dest).await?;
-        write_sidecar(&self.install_dir, &tool.name, expected_sha).await?;
 
         pg(PreparePhase::Ready);
         info!(tool = %tool.name, version = %tool.version, "installed");
         Ok(())
     }
 
-    /// Check whether the installed binary is up-to-date.
-    ///
-    /// For `Binary` artifacts the SHA-256 of the file on disk is compared
-    /// directly against `expected_sha`.  For `Tgz` artifacts (e.g. `docker`)
-    /// the expected hash refers to the *archive*, not the extracted binary, so
-    /// we store/read a sidecar `{name}.sha256` file instead.
-    async fn is_cached(&self, name: &str, expected_sha: &str, format: ArtifactFormat) -> bool {
-        match format {
-            ArtifactFormat::Binary => {
-                let path = self.install_dir.join(name);
-                sha256_file(&path)
-                    .await
-                    .is_ok_and(|actual| actual == expected_sha)
-            }
-            ArtifactFormat::Tgz => {
-                let sidecar = self.install_dir.join(format!("{name}.sha256"));
-                tokio::fs::read_to_string(&sidecar)
-                    .await
-                    .is_ok_and(|content| content.trim() == expected_sha)
-            }
-        }
+    /// Resolve `(expected_artifact_sha256, expected_binary_sha256)` for `tool`.
+    fn expected_digests<'a>(
+        &'a self,
+        tool: &'a ToolEntry,
+        format: ArtifactFormat,
+    ) -> Result<(&'a str, &'a str), HostToolError> {
+        let artifact_sha =
+            tool.sha256_for_arch(&self.arch)
+                .ok_or_else(|| HostToolError::UnsupportedArch {
+                    tool: tool.name.clone(),
+                    arch: self.arch.clone(),
+                })?;
+        let binary_sha = match format {
+            ArtifactFormat::Binary => artifact_sha,
+            ArtifactFormat::Tgz => tool
+                .binary_sha256_for_arch(&self.arch)
+                .or_else(|| registry::pinned_binary_sha256(&tool.name, &tool.version, &self.arch))
+                .ok_or_else(|| HostToolError::MissingBinaryChecksum {
+                    tool: tool.name.clone(),
+                    version: tool.version.clone(),
+                    arch: self.arch.clone(),
+                })?,
+        };
+        Ok((artifact_sha, binary_sha))
+    }
+
+    /// Check whether `<install_dir>/<name>` is a regular file whose SHA-256
+    /// matches `expected_binary_sha`.
+    async fn is_cached(&self, name: &str, expected_binary_sha: &str) -> bool {
+        let path = self.install_dir.join(name);
+        verify_regular_file_sha256(&path, name, expected_binary_sha)
+            .await
+            .is_ok()
     }
 
     /// Try to install a tool from the app bundle directory.
     ///
-    /// Returns `true` if the tool was successfully installed from the bundle.
-    /// Uses a randomized temp file to prevent symlink attacks, then atomically
-    /// renames into `dest`.
+    /// Copies into a randomized temp file in `install_dir`, verifies the copied
+    /// bytes against `expected_binary_sha`, sets `0o755` permissions, and
+    /// atomically renames into `dest`.
     async fn try_install_from_bundle(
         &self,
         tool: &ToolEntry,
         dest: &Path,
-        expected_sha: &str,
-        format: ArtifactFormat,
+        expected_binary_sha: &str,
     ) -> Result<bool, HostToolError> {
-        let bundle_dir = match &self.bundle_dir {
-            Some(dir) => dir,
-            None => return Ok(false),
+        let Some(bundle_dir) = &self.bundle_dir else {
+            return Ok(false);
         };
 
         let src = bundle_dir.join(&tool.name);
-        if !src.exists() {
-            return Ok(false);
+        match tokio::fs::symlink_metadata(&src).await {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Ok(false),
         }
 
-        // Create a secure temp file in the install dir (randomized name,
-        // O_CREAT|O_EXCL). Copy into the already-open handle to avoid TOCTOU
-        // symlink races on the temp path.
         let tmp = tempfile::NamedTempFile::new_in(&self.install_dir).map_err(HostToolError::Io)?;
         {
             use tokio::io::AsyncWriteExt;
@@ -224,46 +226,21 @@ impl HostToolManager {
         }
         let tmp_path = tmp.into_temp_path();
 
-        // Verify the bundled binary.
-        match format {
-            ArtifactFormat::Binary => {
-                // SHA-256 in assets.lock is for the binary itself.
-                match sha256_file(&tmp_path).await {
-                    Ok(actual) if actual == expected_sha => {}
-                    Ok(_) => {
-                        let _ = tmp_path.close();
-                        info!(tool = %tool.name, "bundle checksum mismatch, will download");
-                        return Ok(false);
-                    }
-                    Err(_) => {
-                        let _ = tmp_path.close();
-                        info!(tool = %tool.name, "bundle checksum read failed, will download");
-                        return Ok(false);
-                    }
-                }
+        match sha256_file(&tmp_path).await {
+            Ok(actual) if actual == expected_binary_sha => {}
+            Ok(_) => {
+                let _ = tmp_path.close();
+                info!(tool = %tool.name, "bundle binary checksum mismatch, will download");
+                return Ok(false);
             }
-            ArtifactFormat::Tgz => {
-                // SHA-256 in assets.lock is for the archive, not the extracted
-                // binary. Require a bundle-provided `{name}.sha256` file whose
-                // contents match `expected_sha` to confirm the binary version.
-                let checksum_path = bundle_dir.join(format!("{}.sha256", tool.name));
-                match tokio::fs::read_to_string(&checksum_path).await {
-                    Ok(contents) if contents.trim() == expected_sha => {}
-                    Ok(_) => {
-                        let _ = tmp_path.close();
-                        info!(tool = %tool.name, "bundle archive checksum mismatch, will download");
-                        return Ok(false);
-                    }
-                    Err(_) => {
-                        let _ = tmp_path.close();
-                        info!(tool = %tool.name, "bundle checksum file missing, will download");
-                        return Ok(false);
-                    }
-                }
+            Err(_) => {
+                let _ = tmp_path.close();
+                info!(tool = %tool.name, "bundle checksum read failed, will download");
+                return Ok(false);
             }
         }
 
-        // Atomic persist into final destination.
+        mark_executable(&tmp_path).await?;
         if let Err(e) = tmp_path.persist(dest) {
             info!(tool = %tool.name, error = %e, "bundle persist failed, will download");
             return Ok(false);
@@ -272,58 +249,14 @@ impl HostToolManager {
         Ok(true)
     }
 
-    /// Validate that all tools are installed and checksums match.
+    /// Validate that all configured tools are installed as regular files and
+    /// their on-disk binary SHA-256 digests match the pinned checksums.
     pub async fn validate_all(&self) -> Result<(), HostToolError> {
         for tool in &self.tools {
-            let expected_sha =
-                tool.sha256_for_arch(&self.arch)
-                    .ok_or_else(|| HostToolError::UnsupportedArch {
-                        tool: tool.name.clone(),
-                        arch: self.arch.clone(),
-                    })?;
-
-            let path = self.install_dir.join(&tool.name);
-            if !path.exists() {
-                return Err(HostToolError::NotInstalled(tool.name.clone()));
-            }
-
             let format = registry::artifact_format(&tool.name);
-            match format {
-                ArtifactFormat::Binary => {
-                    let actual = sha256_file(&path).await.map_err(HostToolError::Asset)?;
-                    if actual != expected_sha {
-                        return Err(HostToolError::Asset(
-                            arcbox_asset::AssetError::ChecksumMismatch {
-                                name: tool.name.clone(),
-                                expected: expected_sha.to_string(),
-                                actual,
-                            },
-                        ));
-                    }
-                }
-                ArtifactFormat::Tgz => {
-                    let sidecar = self.install_dir.join(format!("{}.sha256", tool.name));
-                    let content = match tokio::fs::read_to_string(&sidecar).await {
-                        Ok(content) => content,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            // Missing sidecar means an older install that didn't
-                            // create one — treat as not installed so callers can
-                            // trigger a reinstall.
-                            return Err(HostToolError::NotInstalled(tool.name.clone()));
-                        }
-                        Err(e) => return Err(HostToolError::Io(e)),
-                    };
-                    if content.trim() != expected_sha {
-                        return Err(HostToolError::Asset(
-                            arcbox_asset::AssetError::ChecksumMismatch {
-                                name: tool.name.clone(),
-                                expected: expected_sha.to_string(),
-                                actual: content.trim().to_string(),
-                            },
-                        ));
-                    }
-                }
-            }
+            let (_artifact_sha, expected_binary_sha) = self.expected_digests(tool, format)?;
+            let path = self.install_dir.join(&tool.name);
+            verify_regular_file_sha256(&path, &tool.name, expected_binary_sha).await?;
         }
         Ok(())
     }
@@ -341,16 +274,41 @@ impl HostToolManager {
     }
 }
 
+/// Verify that `path` is a regular file (never following symlinks) whose
+/// SHA-256 matches `expected_binary_sha`.
+async fn verify_regular_file_sha256(
+    path: &Path,
+    name: &str,
+    expected_binary_sha: &str,
+) -> Result<(), HostToolError> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HostToolError::NotInstalled(name.to_string()));
+        }
+        Err(e) => return Err(HostToolError::Io(e)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(HostToolError::InvalidFileType(path.display().to_string()));
+    }
+    let actual = sha256_file(path).await.map_err(HostToolError::Asset)?;
+    if actual != expected_binary_sha {
+        return Err(HostToolError::Asset(
+            arcbox_asset::AssetError::ChecksumMismatch {
+                name: name.to_string(),
+                expected: expected_binary_sha.to_string(),
+                actual,
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Mark a file as executable (0o755).
 #[cfg(unix)]
 async fn mark_executable(path: &Path) -> Result<(), HostToolError> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perms = tokio::fs::metadata(path)
-        .await
-        .map_err(HostToolError::Io)?
-        .permissions();
-    perms.set_mode(0o755);
-    tokio::fs::set_permissions(path, perms)
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .await
         .map_err(HostToolError::Io)?;
     Ok(())
@@ -358,21 +316,6 @@ async fn mark_executable(path: &Path) -> Result<(), HostToolError> {
 
 #[cfg(not(unix))]
 async fn mark_executable(_path: &Path) -> Result<(), HostToolError> {
-    Ok(())
-}
-
-/// Write a sidecar `{name}.sha256` file recording the expected checksum from
-/// `assets.lock`.  Used for tgz-based tools where the on-disk binary cannot be
-/// compared against the archive checksum directly.
-async fn write_sidecar(
-    install_dir: &Path,
-    name: &str,
-    expected_sha: &str,
-) -> Result<(), HostToolError> {
-    let sidecar = install_dir.join(format!("{name}.sha256"));
-    tokio::fs::write(&sidecar, expected_sha)
-        .await
-        .map_err(HostToolError::Io)?;
     Ok(())
 }
 
@@ -413,8 +356,18 @@ pub enum HostToolError {
     #[error("tool '{tool}' has no binary for architecture '{arch}'")]
     UnsupportedArch { tool: String, arch: String },
 
+    #[error("tool '{tool}' v{version} ({arch}) is missing a pinned binary SHA-256 digest")]
+    MissingBinaryChecksum {
+        tool: String,
+        version: String,
+        arch: String,
+    },
+
     #[error("tool '{0}' is not installed")]
     NotInstalled(String),
+
+    #[error("refusing non-regular tool binary at '{0}'")]
+    InvalidFileType(String),
 
     #[error("failed to extract '{inner}' from archive '{archive}'")]
     ExtractFailed { archive: String, inner: String },
@@ -452,7 +405,7 @@ mod tests {
             .unwrap();
 
         let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(mgr.is_cached("my-tool", &sha, ArtifactFormat::Binary).await);
+        assert!(mgr.is_cached("my-tool", &sha).await);
     }
 
     #[tokio::test]
@@ -463,16 +416,15 @@ mod tests {
             .unwrap();
 
         let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(
-            !mgr.is_cached("my-tool", "wrong-sha", ArtifactFormat::Binary)
-                .await
-        );
+        assert!(!mgr.is_cached("my-tool", "wrong-sha").await);
     }
 
     #[tokio::test]
-    async fn is_cached_tgz_sidecar_hit() {
+    async fn is_cached_tgz_ignores_sidecar_and_hashes_binary() {
         let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("docker"), b"binary")
+        let content = b"binary";
+        let real_sha = sha256_bytes(content);
+        tokio::fs::write(dir.path().join("docker"), content)
             .await
             .unwrap();
         tokio::fs::write(dir.path().join("docker.sha256"), "abc123")
@@ -480,38 +432,8 @@ mod tests {
             .unwrap();
 
         let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(mgr.is_cached("docker", "abc123", ArtifactFormat::Tgz).await);
-    }
-
-    #[tokio::test]
-    async fn is_cached_tgz_sidecar_miss() {
-        let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("docker"), b"binary")
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("docker.sha256"), "old-sha")
-            .await
-            .unwrap();
-
-        let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(
-            !mgr.is_cached("docker", "new-sha", ArtifactFormat::Tgz)
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn is_cached_tgz_no_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("docker"), b"binary")
-            .await
-            .unwrap();
-
-        let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(
-            !mgr.is_cached("docker", "any-sha", ArtifactFormat::Tgz)
-                .await
-        );
+        assert!(!mgr.is_cached("docker", "abc123").await);
+        assert!(mgr.is_cached("docker", &real_sha).await);
     }
 
     // -- try_install_from_bundle tests --
@@ -534,7 +456,7 @@ mod tests {
             .with_bundle_dir(bundle_dir.path().to_path_buf());
 
         let ok = mgr
-            .try_install_from_bundle(&tool, &dest, &sha, ArtifactFormat::Binary)
+            .try_install_from_bundle(&tool, &dest, &sha)
             .await
             .unwrap();
         assert!(ok);
@@ -557,60 +479,11 @@ mod tests {
             .with_bundle_dir(bundle_dir.path().to_path_buf());
 
         let ok = mgr
-            .try_install_from_bundle(&tool, &dest, "wrong-sha", ArtifactFormat::Binary)
+            .try_install_from_bundle(&tool, &dest, "wrong-sha")
             .await
             .unwrap();
         assert!(!ok);
         assert!(!dest.exists());
-    }
-
-    #[tokio::test]
-    async fn bundle_install_tgz_requires_checksum_file() {
-        let install_dir = tempfile::tempdir().unwrap();
-        let bundle_dir = tempfile::tempdir().unwrap();
-
-        tokio::fs::write(bundle_dir.path().join("docker"), b"docker binary")
-            .await
-            .unwrap();
-        // No docker.sha256 in bundle → should fail.
-
-        let tool = make_tool("docker", "archive-sha");
-        let dest = install_dir.path().join("docker");
-
-        let mgr = HostToolManager::new(vec![], "arm64", install_dir.path().to_path_buf())
-            .with_bundle_dir(bundle_dir.path().to_path_buf());
-
-        let ok = mgr
-            .try_install_from_bundle(&tool, &dest, "archive-sha", ArtifactFormat::Tgz)
-            .await
-            .unwrap();
-        assert!(!ok);
-    }
-
-    #[tokio::test]
-    async fn bundle_install_tgz_with_checksum_file() {
-        let install_dir = tempfile::tempdir().unwrap();
-        let bundle_dir = tempfile::tempdir().unwrap();
-
-        tokio::fs::write(bundle_dir.path().join("docker"), b"docker binary")
-            .await
-            .unwrap();
-        tokio::fs::write(bundle_dir.path().join("docker.sha256"), "archive-sha")
-            .await
-            .unwrap();
-
-        let tool = make_tool("docker", "archive-sha");
-        let dest = install_dir.path().join("docker");
-
-        let mgr = HostToolManager::new(vec![], "arm64", install_dir.path().to_path_buf())
-            .with_bundle_dir(bundle_dir.path().to_path_buf());
-
-        let ok = mgr
-            .try_install_from_bundle(&tool, &dest, "archive-sha", ArtifactFormat::Tgz)
-            .await
-            .unwrap();
-        assert!(ok);
-        assert!(dest.exists());
     }
 
     #[tokio::test]
@@ -621,7 +494,7 @@ mod tests {
 
         let mgr = HostToolManager::new(vec![], "arm64", install_dir.path().to_path_buf());
         let ok = mgr
-            .try_install_from_bundle(&tool, &dest, "sha", ArtifactFormat::Binary)
+            .try_install_from_bundle(&tool, &dest, "sha")
             .await
             .unwrap();
         assert!(!ok);
