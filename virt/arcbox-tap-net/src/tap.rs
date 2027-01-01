@@ -55,6 +55,15 @@ pub fn create(tap_name: &str, local: Ipv4Addr, ip: Ipv4Addr) -> Result<()> {
     }
     drop(tun);
 
+    // Disable IPv6 on sandbox TAPs before bringing the link up so the kernel
+    // never assigns a link-local fe80:: address or accepts IPv6 router traffic.
+    let disable_ipv6 = format!("/proc/sys/net/ipv6/conf/{tap_name}/disable_ipv6");
+    if std::path::Path::new(&disable_ipv6).exists()
+        && let Err(error) = std::fs::write(&disable_ipv6, b"1\n")
+    {
+        tracing::warn!(tap = tap_name, %error, "failed to set disable_ipv6=1 on sandbox TAP");
+    }
+
     // 2. Bring interface up via ioctl on a helper socket.
     // SAFETY: standard socket creation.
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };

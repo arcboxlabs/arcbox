@@ -39,10 +39,19 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 pub use crate::allocation::NetworkAllocation;
+pub use crate::egress::TapEgressPolicy;
 pub use crate::error::{Result, TapNetError};
 pub use packet_filter::{IptablesLegacy, Nftables, PacketFilter};
 
 pub mod allocation;
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "iptables execution runs on Linux; rule builders and policy types compile everywhere"
+    )
+)]
+pub mod egress;
 pub mod error;
 pub mod guest_network;
 
