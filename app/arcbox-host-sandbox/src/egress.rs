@@ -117,6 +117,9 @@ impl SandboxNetworkPolicyHook for HostSandboxEgressHook {
 }
 
 #[cfg(test)]
+mod mock_driver;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
