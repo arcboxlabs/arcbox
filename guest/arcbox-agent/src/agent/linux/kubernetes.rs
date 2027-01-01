@@ -186,7 +186,7 @@ async fn list_load_balancers() -> Result<Vec<KubernetesLoadBalancer>> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    crate::kubernetes_services::load_balancers(&output.stdout)
+    arcbox_agent::kubernetes_services::load_balancers(&output.stdout)
         .context("kubectl returned an unexpected Service list")
 }
 
