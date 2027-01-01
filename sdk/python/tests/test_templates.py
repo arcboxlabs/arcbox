@@ -22,7 +22,7 @@ from google.protobuf import empty_pb2, message
 from arcbox import ArcBox, Connection, Template, TemplateInfo
 from arcbox._gen import sandbox_pb2, template_pb2
 from arcbox._sync._client import ConnectClient
-from arcbox.errors import NotFoundError
+from arcbox.errors import InvalidArgumentError, NotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -142,6 +142,37 @@ class TestBuild:
                 image="nginx",
                 ready_probe_port=80,
                 ready_probe_command=["true"],
+                connection=connection(handler),
+            )
+
+    def test_maps_template_default_egress_options_and_validates_conflicts(self) -> None:
+        requests: list[template_pb2.BuildTemplateRequest] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            req = template_pb2.BuildTemplateRequest.FromString(request.content)
+            requests.append(req)
+            return proto_response(template_row())
+
+        Template.build(
+            "web",
+            image="nginx:alpine",
+            allow_host_ports=[8080, 9090],
+            allow_host=False,
+            allow_local_network=True,
+            connection=connection(handler),
+        )
+        net = requests[0].defaults.network
+        assert net.mode == sandbox_pb2.NETWORK_MODE_ENABLED
+        assert list(net.allow_host_ports) == [8080, 9090]
+        assert net.allow_host is False
+        assert net.allow_local_network is True
+
+        with pytest.raises(InvalidArgumentError):
+            Template.build(
+                "web",
+                image="nginx:alpine",
+                network=False,
+                allow_host=True,
                 connection=connection(handler),
             )
 

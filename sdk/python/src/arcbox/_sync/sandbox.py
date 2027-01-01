@@ -21,12 +21,14 @@ from arcbox._gen import sandbox_pb2, snapshot_pb2
 from arcbox._types import (
     UNCHANGED,
     Capabilities,
+    NetworkSpec,
     SandboxEvent,
     SandboxInfo,
     SandboxSummary,
     Snapshot,
     Unchanged,
     capabilities_from_proto,
+    network_spec_to_proto,
     run_location_to_proto,
     sandbox_event_from_proto,
     sandbox_info_from_proto,
@@ -176,7 +178,10 @@ class ArcBox:
         env: Mapping[str, str] | None = None,
         no_default_env: bool = False,
         labels: Mapping[str, str] | None = None,
-        network: bool | None = None,
+        network: bool | NetworkSpec | None = None,
+        allow_host_ports: Sequence[int] | None = None,
+        allow_host: bool | None = None,
+        allow_local_network: bool | None = None,
         run_location: RunLocation | None = None,
         wait_until_ready: bool = True,
     ) -> Sandbox:
@@ -208,6 +213,12 @@ class ArcBox:
         """
         reference = template if isinstance(template, str) else template.reference
         with wrap_errors("sandbox.create"):
+            wire_network = network_spec_to_proto(
+                network=network,
+                allow_host_ports=allow_host_ports,
+                allow_host=allow_host,
+                allow_local_network=allow_local_network,
+            )
             sandbox_id = str(uuid.uuid4())
             try:
                 if wait_until_ready:
@@ -229,7 +240,7 @@ class ArcBox:
                             env=env,
                             no_default_env=no_default_env,
                             labels=labels,
-                            network=network,
+                            wire_network=wire_network,
                             run_location=run_location,
                         )
                         self._wait_ready(sandbox_id, events)
@@ -247,7 +258,7 @@ class ArcBox:
                         env=env,
                         no_default_env=no_default_env,
                         labels=labels,
-                        network=network,
+                        wire_network=wire_network,
                         run_location=run_location,
                     )
                 return Sandbox(self._client, sandbox_id)
@@ -491,7 +502,7 @@ class ArcBox:
         env: Mapping[str, str] | None,
         no_default_env: bool,
         labels: Mapping[str, str] | None,
-        network: bool | None,
+        wire_network: sandbox_pb2.NetworkSpec | None,
         run_location: RunLocation | None,
     ) -> None:
         request = sandbox_pb2.CreateSandboxRequest(
@@ -518,10 +529,8 @@ class ArcBox:
             # WHOLESALE (a zero subfield means the daemon default).
             request.limits.vcpus = vcpus or 0
             request.limits.memory_mib = memory_mib or 0
-        if network is not None:
-            request.network.mode = (
-                sandbox_pb2.NETWORK_MODE_ENABLED if network else sandbox_pb2.NETWORK_MODE_NONE
-            )
+        if wire_network is not None:
+            request.network.CopyFrom(wire_network)
         self._client.unary(_SANDBOX + "Create", request, sandbox_pb2.CreateSandboxResponse)
 
     def _wait_ready(
@@ -650,7 +659,10 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         no_default_env: bool = False,
         labels: Mapping[str, str] | None = None,
-        network: bool | None = None,
+        network: bool | NetworkSpec | None = None,
+        allow_host_ports: Sequence[int] | None = None,
+        allow_host: bool | None = None,
+        allow_local_network: bool | None = None,
         run_location: RunLocation | None = None,
         wait_until_ready: bool = True,
         connection: Connection | None = None,
@@ -675,6 +687,9 @@ class Sandbox:
                 no_default_env=no_default_env,
                 labels=labels,
                 network=network,
+                allow_host_ports=allow_host_ports,
+                allow_host=allow_host,
+                allow_local_network=allow_local_network,
                 run_location=run_location,
                 wait_until_ready=wait_until_ready,
             )
