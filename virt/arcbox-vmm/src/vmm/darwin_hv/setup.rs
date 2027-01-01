@@ -447,9 +447,11 @@ impl HvMachine {
             // Set up the network datapath (reuses VZ path's entire stack).
             self.create_hv_network_datapath(&mut device_manager, primary_net_id)?;
 
-            // Bridge NIC (NIC2): vmnet for host→container L3 routing.
+            // Bridge NIC (NIC2): vmnet for host→container L3 routing. Only
+            // attach it when the spec requested one (a MAC is set); host
+            // sandboxes attach only the primary UserNat NIC (`render.rs`).
             #[cfg(feature = "vmnet")]
-            {
+            if self.config.bridge_nic_mac.is_some() {
                 if let Err(e) =
                     self.create_hv_bridge_nic(&mut device_manager, &mut memory_manager, &irq_chip)
                 {

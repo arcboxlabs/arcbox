@@ -694,6 +694,101 @@ mod agent {
             Ok(())
         }
 
+        /// Build an `ifreq` for `ifname` with `ifr_ifru.ifru_flags` zeroed.
+        fn ifreq_named(ifname: &[u8]) -> libc::ifreq {
+            // SAFETY: ifreq is POD; fully initialized below.
+            let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+            for (dst, src) in req.ifr_name.iter_mut().zip(ifname) {
+                // c_char is i8 on x86_64 and u8 on aarch64 Linux; keep the byte unchanged on both.
+                *dst = libc::c_char::from_ne_bytes([*src]);
+            }
+            req
+        }
+
+        /// Ensure `ifname` is administratively `IFF_UP` (idempotent).
+        pub fn bring_up(ifname: &[u8]) -> Result<(), String> {
+            // SAFETY: plain socket(2) call; result checked below.
+            let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if raw < 0 {
+                return Err(format!("socket: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: raw is a freshly opened, owned socket fd.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            bring_up_with_fd(&fd, ifname)
+        }
+
+        fn bring_up_with_fd(fd: &OwnedFd, ifname: &[u8]) -> Result<(), String> {
+            let mut req = ifreq_named(ifname);
+            ioctl(fd, libc::SIOCGIFFLAGS, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCGIFFLAGS: {e}"))?;
+            // SAFETY: `ifr_ifru.ifru_flags` is populated by SIOCGIFFLAGS above.
+            let flags = unsafe { req.ifr_ifru.ifru_flags };
+            let up = libc::IFF_UP as libc::c_short;
+            if flags & up != 0 {
+                return Ok(());
+            }
+            req.ifr_ifru.ifru_flags = flags | up;
+            ioctl(fd, libc::SIOCSIFFLAGS, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCSIFFLAGS: {e}"))?;
+            Ok(())
+        }
+
+        /// Returns whether `eth0` already has an IPv4 address and is `IFF_UP`
+        /// (e.g. configured by a kernel compiled with `CONFIG_IP_PNP=y`).
+        fn eth0_configured(fd: &OwnedFd) -> bool {
+            let mut req = ifreq_named(IFNAME);
+            if ioctl(fd, libc::SIOCGIFFLAGS, (&raw mut req).cast()).is_err() {
+                return false;
+            }
+            // SAFETY: `ifr_ifru.ifru_flags` is populated by SIOCGIFFLAGS above.
+            let flags = unsafe { req.ifr_ifru.ifru_flags };
+            if flags & (libc::IFF_UP as libc::c_short) == 0 {
+                return false;
+            }
+            let mut addr_req = ifreq_named(IFNAME);
+            ioctl(fd, libc::SIOCGIFADDR, (&raw mut addr_req).cast()).is_ok()
+        }
+
+        /// Configure `eth0` from a boot-time kernel `ip=` parameter when the
+        /// guest kernel did not already apply it (`CONFIG_IP_PNP` absent, as
+        /// on macOS VZ/HV host sandboxes booting the shared System VM kernel).
+        pub fn apply_boot_ip(
+            ip: Ipv4Addr,
+            netmask: Ipv4Addr,
+            gateway: Ipv4Addr,
+        ) -> Result<bool, String> {
+            // SAFETY: plain socket(2) call; result checked below.
+            let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if raw < 0 {
+                return Err(format!("socket: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: raw is a freshly opened, owned socket fd.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            if eth0_configured(&fd) {
+                return Ok(false);
+            }
+            let mut req = ifreq_with_addr(sockaddr_in(ip));
+            ioctl(&fd, libc::SIOCSIFADDR, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCSIFADDR: {e}"))?;
+            let mut req = ifreq_with_addr(sockaddr_in(netmask));
+            ioctl(&fd, libc::SIOCSIFNETMASK, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCSIFNETMASK: {e}"))?;
+            bring_up_with_fd(&fd, IFNAME)?;
+
+            // SAFETY: rtentry is POD; fields set below, rest zeroed.
+            let mut route: libc::rtentry = unsafe { std::mem::zeroed() };
+            route.rt_dst = sockaddr_in(Ipv4Addr::UNSPECIFIED);
+            route.rt_genmask = sockaddr_in(Ipv4Addr::UNSPECIFIED);
+            route.rt_gateway = sockaddr_in(gateway);
+            route.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+            if let Err(e) = ioctl(&fd, libc::SIOCADDRT, (&raw mut route).cast())
+                && e.raw_os_error() != Some(libc::EEXIST)
+            {
+                return Err(format!("SIOCADDRT default via {gateway}: {e}"));
+            }
+            Ok(true)
+        }
+
         /// Set eth0's address + netmask and replace the default route.
         ///
         /// Returns per-step micros `[addr, netmask, delrt, addrt]` so the
@@ -1818,9 +1913,15 @@ mod agent {
     ///
     /// Skipped when the `ip=` parameter is absent (e.g. `network: none`
     /// sandboxes or custom rootfs with their own resolver config).
-    fn setup_dns() {
+    /// Bring up `lo` and configure `eth0` from `/proc/cmdline`'s `ip=` token
+    /// when the kernel did not already configure `eth0` (as happens on macOS
+    /// VZ/HV host sandboxes running the shared System VM kernel).
+    fn setup_network() {
+        if let Err(e) = net_reconfig::bring_up(b"lo") {
+            eprintln!("vm-agent: failed to bring up lo: {e}");
+        }
         let Some(token) = cmdline_token("ip=") else {
-            eprintln!("vm-agent: no ip= parameter in cmdline, skipping DNS setup");
+            eprintln!("vm-agent: no ip= parameter in cmdline, skipping eth0/DNS setup");
             return;
         };
         let ip_param = match token.parse::<KernelIpParam>() {
@@ -1830,6 +1931,15 @@ mod agent {
                 return;
             }
         };
+
+        match net_reconfig::apply_boot_ip(ip_param.client, ip_param.netmask, ip_param.gateway) {
+            Ok(true) => eprintln!(
+                "vm-agent: configured eth0 to {}/{} via {}",
+                ip_param.client, ip_param.netmask, ip_param.gateway
+            ),
+            Ok(false) => {}
+            Err(e) => eprintln!("vm-agent: failed to configure eth0 from ip=: {e}"),
+        }
 
         let content = format!("nameserver {}\n", ip_param.gateway);
         match std::fs::write("/etc/resolv.conf", &content) {
@@ -1878,7 +1988,7 @@ mod agent {
 
     pub fn run() {
         mount_filesystems();
-        setup_dns();
+        setup_network();
         // Set the wall clock from the hypervisor before anything can care:
         // /dev/ptp0 needs no host RPC, so a guest whose kernel lacks
         // RTC_HCTOSYS still boots with correct time. Verbose on purpose —
