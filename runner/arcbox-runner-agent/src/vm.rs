@@ -13,15 +13,18 @@
 //! 4. `Remove(force)` — destroying the guest is teardown *and* cancellation;
 //!    there is no in-guest process management.
 //!
-//! The guest contract is the ArcBox macOS runner image
-//! (`macos-runner-image-builder`): runner preinstalled at
-//! [`GUEST_RUNNER_SCRIPT`], SSH login `admin`/`admin` — a deliberate,
-//! documented choice for disposable CI guests, which are reachable only from
-//! their own host over vmnet NAT. Password auth is why SSH goes through
-//! `russh` rather than the OpenSSH binary (which cannot take a password
-//! non-interactively).
+//! The guest contract for the built-in ArcBox macOS runner image
+//! (`macos-runner-image-builder`) installs the runner at [`GUEST_RUNNER_SCRIPT`].
+//! Guest SSH authentication prefers explicit credentials from the environment
+//! (`ARCBOX_RUNNER_MACOS_SSH_KEY_FILE`, `ARCBOX_RUNNER_MACOS_SSH_PASSWORD_FILE`,
+//! or `ARCBOX_RUNNER_MACOS_SSH_PASSWORD`, with optional
+//! `ARCBOX_RUNNER_MACOS_SSH_USER`). The legacy `admin`/`admin` image-contract
+//! fallback is restricted strictly to private local RFC1918 vmnet guest
+//! addresses and only permitted for the built-in `tahoe-base` stream (or when
+//! explicitly opted into via `ARCBOX_RUNNER_MACOS_ALLOW_DEFAULT_SSH=true`).
 
-use std::path::Path;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,18 +37,24 @@ use arcbox_connect::v1::{
 use connectrpc::Protocol;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use russh::client::{Config as SshConfig, Handle as SshHandle};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
 use russh::{ChannelMsg, Disconnect};
 use tracing::{debug, info, warn};
 
+use crate::config::DEFAULT_MACOS_RUNNER_IMAGE;
 use crate::host;
-use crate::joblog::JobLog;
+use crate::joblog::{JobLog, validate_job_id};
 
-/// Guest login and runner location — the ArcBox macOS runner image contract
-/// (see the module doc).
-const GUEST_SSH_USER: &str = "admin";
-const GUEST_SSH_PASSWORD: &str = "admin";
+const DEFAULT_GUEST_SSH_USER: &str = "admin";
+const LEGACY_IMAGE_SSH_PASSWORD: &str = "admin";
 const GUEST_RUNNER_SCRIPT: &str = "/Users/admin/actions-runner/run.sh";
 const SSH_PORT: u16 = 22;
+
+const ENV_MACOS_SSH_USER: &str = "ARCBOX_RUNNER_MACOS_SSH_USER";
+const ENV_MACOS_SSH_KEY_FILE: &str = "ARCBOX_RUNNER_MACOS_SSH_KEY_FILE";
+const ENV_MACOS_SSH_PASSWORD_FILE: &str = "ARCBOX_RUNNER_MACOS_SSH_PASSWORD_FILE";
+const ENV_MACOS_SSH_PASSWORD: &str = "ARCBOX_RUNNER_MACOS_SSH_PASSWORD";
+const ENV_MACOS_ALLOW_DEFAULT_SSH: &str = "ARCBOX_RUNNER_MACOS_ALLOW_DEFAULT_SSH";
 
 /// Concurrent in-flight requests the daemon transport will buffer — a
 /// couple of unary calls plus one progress stream never queue.
@@ -201,10 +210,8 @@ impl VmRunner {
     /// caller owns cleanup via [`Self::remove_job_vm`] (the returned
     /// handle's guard covers only post-return panics).
     pub async fn start(&self, spec: RunSpec<'_>) -> Result<RunningVm> {
-        // Base64 is shell-quote-safe; anything else never reaches the guest.
-        if spec.encoded_jit_config.contains('\'') {
-            bail!("encoded JIT config contains a quote — not a base64 payload");
-        }
+        validate_job_id(spec.job_id)?;
+        validate_jit_config(spec.encoded_jit_config)?;
         let command = format!(
             "{GUEST_RUNNER_SCRIPT} --jitconfig '{}'",
             spec.encoded_jit_config
@@ -216,6 +223,8 @@ impl VmRunner {
     /// daemon-backed integration test below can exercise the full
     /// provision→ssh→exec→destroy cycle without a real runner invocation.
     async fn start_with_command(&self, spec: &RunSpec<'_>, command: &str) -> Result<RunningVm> {
+        validate_job_id(spec.job_id)?;
+        let ssh_auth = GuestSshAuth::resolve_from_env(spec.runner_image)?;
         let name = machine_name(spec.job_id);
         let client = self.client.clone();
 
@@ -248,7 +257,8 @@ impl VmRunner {
 
             let deadline = tokio::time::Instant::now() + GUEST_READY_BUDGET;
             let ip = self.await_ip(&name, deadline).await?;
-            let ssh = connect_ssh(&ip, deadline).await?;
+            let guest_ip = validate_guest_ip(&ip)?;
+            let ssh = connect_ssh(guest_ip, &ssh_auth, deadline).await?;
 
             let channel = ssh
                 .channel_open_session()
@@ -331,10 +341,135 @@ fn guest_size(image: &MacosImageSummary, host_cores: u32, host_mem_mib: u64) -> 
     (cpus, memory_mib)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuestSshMethod {
+    KeyFile(PathBuf),
+    Password(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuestSshAuth {
+    user: String,
+    method: GuestSshMethod,
+}
+
+#[derive(Default)]
+struct SshEnvOverrides {
+    user: Option<String>,
+    key_file: Option<PathBuf>,
+    password_file: Option<PathBuf>,
+    password: Option<String>,
+    allow_default_ssh: Option<String>,
+}
+
+impl GuestSshAuth {
+    fn resolve_from_env(runner_image: &str) -> Result<Self> {
+        Self::resolve(
+            runner_image,
+            SshEnvOverrides {
+                user: std::env::var(ENV_MACOS_SSH_USER).ok(),
+                key_file: std::env::var_os(ENV_MACOS_SSH_KEY_FILE).map(PathBuf::from),
+                password_file: std::env::var_os(ENV_MACOS_SSH_PASSWORD_FILE).map(PathBuf::from),
+                password: std::env::var(ENV_MACOS_SSH_PASSWORD).ok(),
+                allow_default_ssh: std::env::var(ENV_MACOS_ALLOW_DEFAULT_SSH).ok(),
+            },
+        )
+    }
+
+    fn resolve(runner_image: &str, env: SshEnvOverrides) -> Result<Self> {
+        let user = match env.user {
+            Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
+            _ => DEFAULT_GUEST_SSH_USER.to_owned(),
+        };
+
+        if let Some(key_path) = env.key_file.filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(Self {
+                user,
+                method: GuestSshMethod::KeyFile(key_path),
+            });
+        }
+
+        if let Some(pw_file) = env.password_file.filter(|p| !p.as_os_str().is_empty()) {
+            let raw = std::fs::read_to_string(&pw_file).with_context(|| {
+                format!(
+                    "reading macOS guest SSH password from {}",
+                    pw_file.display()
+                )
+            })?;
+            let pw = raw.trim_end_matches(['\r', '\n']).to_owned();
+            if pw.is_empty() {
+                bail!(
+                    "macOS guest SSH password file {} is empty",
+                    pw_file.display()
+                );
+            }
+            return Ok(Self {
+                user,
+                method: GuestSshMethod::Password(pw),
+            });
+        }
+
+        if let Some(pw) = env.password.filter(|p| !p.is_empty()) {
+            return Ok(Self {
+                user,
+                method: GuestSshMethod::Password(pw),
+            });
+        }
+
+        let explicit_allow = env
+            .allow_default_ssh
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        if stream_name(runner_image) == DEFAULT_MACOS_RUNNER_IMAGE || explicit_allow {
+            return Ok(Self {
+                user,
+                method: GuestSshMethod::Password(LEGACY_IMAGE_SSH_PASSWORD.to_owned()),
+            });
+        }
+
+        bail!(
+            "macOS runner image '{runner_image}' requires explicit SSH credentials \
+             ({ENV_MACOS_SSH_KEY_FILE} or {ENV_MACOS_SSH_PASSWORD_FILE}; set \
+             {ENV_MACOS_ALLOW_DEFAULT_SSH}=true only if the custom image intentionally \
+             uses the legacy image-contract login)"
+        )
+    }
+}
+
+/// Validates that the guest DHCP lease is a private RFC1918 IPv4 address on
+/// local vmnet NAT, preventing accidental SSH connections to host loopback
+/// (`127.0.0.0/8`) or off-host public endpoints.
+fn validate_guest_ip(ip: &str) -> Result<Ipv4Addr> {
+    let addr: Ipv4Addr = ip
+        .parse()
+        .with_context(|| format!("guest reported non-IPv4 address {ip:?}"))?;
+    if !addr.is_private() {
+        bail!("refusing to dial non-private guest SSH address {addr}");
+    }
+    Ok(addr)
+}
+
+/// Validates that `encoded_jit_config` is a non-empty base64 token safe to pass
+/// to `run.sh --jitconfig`.
+fn validate_jit_config(encoded: &str) -> Result<()> {
+    let valid = !encoded.is_empty()
+        && encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'));
+    if !valid {
+        bail!("encoded JIT config is empty or contains non-base64 characters");
+    }
+    Ok(())
+}
+
 /// Retry SSH connect+auth until the guest's sshd answers or the deadline
 /// passes. A booting guest refuses connections long after it has an
 /// address, so failures here are the wait, not errors.
-async fn connect_ssh(ip: &str, deadline: tokio::time::Instant) -> Result<SshHandle<SshClient>> {
+async fn connect_ssh(
+    ip: Ipv4Addr,
+    auth_cfg: &GuestSshAuth,
+    deadline: tokio::time::Instant,
+) -> Result<SshHandle<SshClient>> {
     let config = Arc::new(SshConfig {
         // Long-idle sessions are normal (a quiet job step); keepalives
         // detect a wedged guest instead of an inactivity timeout killing
@@ -342,8 +477,15 @@ async fn connect_ssh(ip: &str, deadline: tokio::time::Instant) -> Result<SshHand
         keepalive_interval: Some(Duration::from_secs(15)),
         ..SshConfig::default()
     });
+    let key = match &auth_cfg.method {
+        GuestSshMethod::KeyFile(path) => Some(Arc::new(
+            russh::keys::load_secret_key(path, None)
+                .with_context(|| format!("loading guest SSH key {}", path.display()))?,
+        )),
+        GuestSshMethod::Password(_) => None,
+    };
     loop {
-        match try_ssh(Arc::clone(&config), ip).await {
+        match try_ssh(Arc::clone(&config), ip, auth_cfg, key.as_ref()).await {
             Ok(handle) => return Ok(handle),
             Err(e) => {
                 if tokio::time::Instant::now() >= deadline {
@@ -352,23 +494,38 @@ async fn connect_ssh(ip: &str, deadline: tokio::time::Instant) -> Result<SshHand
                         GUEST_READY_BUDGET.as_secs()
                     ));
                 }
-                debug!(ip, error = %e, "guest ssh not ready; retrying");
+                debug!(%ip, error = %e, "guest ssh not ready; retrying");
                 tokio::time::sleep(READY_POLL_INTERVAL).await;
             }
         }
     }
 }
 
-async fn try_ssh(config: Arc<SshConfig>, ip: &str) -> Result<SshHandle<SshClient>> {
+async fn try_ssh(
+    config: Arc<SshConfig>,
+    ip: Ipv4Addr,
+    auth_cfg: &GuestSshAuth,
+    loaded_key: Option<&Arc<russh::keys::PrivateKey>>,
+) -> Result<SshHandle<SshClient>> {
     let mut handle = russh::client::connect(config, (ip, SSH_PORT), SshClient)
         .await
         .context("ssh connect")?;
-    let auth = handle
-        .authenticate_password(GUEST_SSH_USER, GUEST_SSH_PASSWORD)
-        .await
-        .context("ssh auth")?;
+    let auth = match (&auth_cfg.method, loaded_key) {
+        (GuestSshMethod::KeyFile(_), Some(key)) => handle
+            .authenticate_publickey(
+                &auth_cfg.user,
+                PrivateKeyWithHashAlg::new(Arc::clone(key), Some(HashAlg::Sha256)),
+            )
+            .await
+            .context("ssh publickey auth")?,
+        (GuestSshMethod::KeyFile(_), None) => unreachable!("key was preloaded before retry loop"),
+        (GuestSshMethod::Password(password), _) => handle
+            .authenticate_password(&auth_cfg.user, password)
+            .await
+            .context("ssh password auth")?,
+    };
     if !auth.success() {
-        bail!("guest rejected the image-contract ssh credentials");
+        bail!("guest rejected configured SSH credentials");
     }
     Ok(handle)
 }
@@ -565,5 +722,99 @@ mod tests {
         assert_eq!(guest_size(&image, 12, 49152), (12, 24576));
         // Tiny host: the image minimums win.
         assert_eq!(guest_size(&image, 1, 4096), (2, 4096));
+    }
+
+    #[test]
+    fn ssh_auth_gates_default_fallback_and_prefers_explicit_credentials() {
+        // Custom images refuse the hardcoded fallback unless explicitly configured.
+        assert!(GuestSshAuth::resolve("custom-macos@1.0", SshEnvOverrides::default()).is_err());
+        assert_eq!(
+            GuestSshAuth::resolve(
+                "custom-macos@1.0",
+                SshEnvOverrides {
+                    allow_default_ssh: Some("true".to_owned()),
+                    ..SshEnvOverrides::default()
+                },
+            )
+            .unwrap(),
+            GuestSshAuth {
+                user: "admin".to_owned(),
+                method: GuestSshMethod::Password("admin".to_owned()),
+            }
+        );
+
+        // Built-in tahoe-base stream retains compatibility when unconfigured.
+        assert_eq!(
+            GuestSshAuth::resolve("tahoe-base@2026.07.03", SshEnvOverrides::default()).unwrap(),
+            GuestSshAuth {
+                user: "admin".to_owned(),
+                method: GuestSshMethod::Password("admin".to_owned()),
+            }
+        );
+
+        // Explicit key file overrides password fallback on any image.
+        let key_path = PathBuf::from("/tmp/runner_id_ed25519");
+        assert_eq!(
+            GuestSshAuth::resolve(
+                "custom-macos",
+                SshEnvOverrides {
+                    user: Some("ci".to_owned()),
+                    key_file: Some(key_path.clone()),
+                    ..SshEnvOverrides::default()
+                },
+            )
+            .unwrap(),
+            GuestSshAuth {
+                user: "ci".to_owned(),
+                method: GuestSshMethod::KeyFile(key_path),
+            }
+        );
+
+        // Password file trims trailing newline and rejects empty files.
+        let dir = tempfile::tempdir().unwrap();
+        let pw_path = dir.path().join("ssh_pass");
+        std::fs::write(&pw_path, "s3cr3t\n").unwrap();
+        assert_eq!(
+            GuestSshAuth::resolve(
+                "custom-macos",
+                SshEnvOverrides {
+                    password_file: Some(pw_path),
+                    ..SshEnvOverrides::default()
+                },
+            )
+            .unwrap(),
+            GuestSshAuth {
+                user: "admin".to_owned(),
+                method: GuestSshMethod::Password("s3cr3t".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn guest_ip_and_jit_config_validators_reject_unsafe_inputs() {
+        assert_eq!(
+            validate_guest_ip("192.168.64.5").unwrap(),
+            Ipv4Addr::new(192, 168, 64, 5)
+        );
+        for bad_ip in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.10",
+            "8.8.8.8",
+            "localhost",
+        ] {
+            assert!(
+                validate_guest_ip(bad_ip).is_err(),
+                "accepted unsafe guest IP {bad_ip:?}"
+            );
+        }
+
+        validate_jit_config("dGVzdC1qaXQtY29uZmln_012+/==").unwrap();
+        for bad_jit in ["", "bad'quote", "bad space", "bad\nline", "$(whoami)"] {
+            assert!(
+                validate_jit_config(bad_jit).is_err(),
+                "accepted unsafe JIT config {bad_jit:?}"
+            );
+        }
     }
 }
