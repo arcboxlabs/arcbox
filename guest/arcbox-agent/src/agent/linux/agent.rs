@@ -9,7 +9,7 @@ use super::proxy::{run_docker_api_proxy, run_kubernetes_api_proxy};
 use super::rpc::handle_connection;
 use super::runtime::direct_container_routing_loop;
 use super::sandbox::sandbox_service;
-use super::vsock::{bind_vsock_listener_with_retry, is_peer_closed_error};
+use super::vsock::{accept_host_only, bind_vsock_listener_with_retry, is_peer_closed_error};
 use crate::agent::Guest;
 
 /// The Guest Agent.
@@ -40,7 +40,7 @@ impl Agent {
         tracing::info!("Agent listening on vsock port {}", AGENT_PORT);
 
         loop {
-            match listener.accept().await {
+            match accept_host_only(&mut listener, "agent rpc listener").await {
                 Ok((stream, peer_addr)) => {
                     // Debug, not info: the host opens a connection per RPC, including
                     // its periodic polls, and each request is logged on its own.

@@ -18,18 +18,20 @@ use arcbox_connect::v1::{
     KubernetesLoadBalancersRequest, KubernetesLoadBalancersResponse, KubernetesStartRequest,
     KubernetesStartResponse, KubernetesStatusRequest, KubernetesStatusResponse,
     KubernetesStopRequest, KubernetesStopResponse, ListGuestWebServicesRequest,
-    ListGuestWebServicesResponse, MemoryPressureEvent, MmapReadFileRequest, MmapReadFileResponse,
-    OpenInstanceAuthorityRequest, OpenInstanceAuthorityResponse, PortBindingsChanged,
-    PortBindingsRemoved, ReadinessEvent, ReconcileGuestTrustRequest, ReconcileGuestTrustResponse,
-    ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse, ReplaceInstanceAuthorityRequest,
-    RuntimeEnsureRequest, RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse,
-    ShutdownRequest, ShutdownResponse, StorageCheckRequest, StorageCheckResponse, SystemInfo,
+    ListGuestWebServicesResponse, MemoryPressureEvent, OpenInstanceAuthorityRequest,
+    OpenInstanceAuthorityResponse, PortBindingsChanged, PortBindingsRemoved, ReadinessEvent,
+    ReconcileGuestTrustRequest, ReconcileGuestTrustResponse, ReconcileHttpsAccessRequest,
+    ReconcileHttpsAccessResponse, ReplaceInstanceAuthorityRequest, RuntimeEnsureRequest,
+    RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse, ShutdownRequest,
+    ShutdownResponse, StorageCheckRequest, StorageCheckResponse, SystemInfo,
     WatchMemoryPressureRequest, WatchReadinessRequest, WatchStatsRequest,
     WatchStorageHealthRequest,
 };
 use arcbox_connect::v1::{
     MachineWebAck, OpenMachineWebRequest, OpenMachineWebResponse, ReplaceMachineWebRequest,
 };
+#[cfg(test)]
+use arcbox_connect::v1::{MmapReadFileRequest, MmapReadFileResponse};
 pub use arcbox_constants::wire::MessageType;
 #[allow(
     unused_imports,
@@ -62,6 +64,7 @@ pub enum RpcRequest {
     KubernetesKubeconfig(KubernetesKubeconfigRequest),
     KubernetesLoadBalancers(KubernetesLoadBalancersRequest),
     Shutdown(ShutdownRequest),
+    #[cfg(test)]
     MmapReadFile(MmapReadFileRequest),
     DiskTrim(DiskTrimRequest),
     ContainerFsPaths(ContainerFsPathsRequest),
@@ -74,6 +77,7 @@ pub enum RpcRequest {
     WatchStorageHealth(WatchStorageHealthRequest),
     StorageCheck(StorageCheckRequest),
     /// Test-only: exit the agent so PID 1 (busybox init) respawns it.
+    #[cfg(test)]
     KillAgent,
 }
 
@@ -106,12 +110,14 @@ pub enum RpcResponse {
     ReadinessEvent(ReadinessEvent),
     MemoryPressureEvent(MemoryPressureEvent),
     Error(ErrorResponse),
+    #[cfg(test)]
     MmapReadFile(MmapReadFileResponse),
     ContainerFsPaths(ContainerFsPathsResponse),
     ImageFsPaths(ImageFsPathsResponse),
     EnsureNfsExport(EnsureNfsExportResponse),
     EnsureMachineExport(EnsureMachineExportResponse),
     /// Test-only: acknowledgement for [`RpcRequest::KillAgent`].
+    #[cfg(test)]
     KillAgent,
 }
 
@@ -145,11 +151,13 @@ impl RpcResponse {
             Self::ReadinessEvent(_) => MessageType::ReadinessEvent,
             Self::MemoryPressureEvent(_) => MessageType::MemoryPressureEvent,
             Self::Error(_) => MessageType::Error,
+            #[cfg(test)]
             Self::MmapReadFile(_) => MessageType::MmapReadFileResponse,
             Self::ContainerFsPaths(_) => MessageType::ContainerFsPathsResponse,
             Self::ImageFsPaths(_) => MessageType::ImageFsPathsResponse,
             Self::EnsureNfsExport(_) => MessageType::EnsureNfsExportResponse,
             Self::EnsureMachineExport(_) => MessageType::EnsureMachineExportResponse,
+            #[cfg(test)]
             Self::KillAgent => MessageType::KillAgentResponse,
         }
     }
@@ -183,11 +191,13 @@ impl RpcResponse {
             Self::ReadinessEvent(msg) => msg.encode_to_vec(),
             Self::MemoryPressureEvent(msg) => msg.encode_to_vec(),
             Self::Error(err) => err.encode(),
+            #[cfg(test)]
             Self::MmapReadFile(msg) => msg.encode_to_vec(),
             Self::ContainerFsPaths(msg) => msg.encode_to_vec(),
             Self::ImageFsPaths(msg) => msg.encode_to_vec(),
             Self::EnsureNfsExport(msg) => msg.encode_to_vec(),
             Self::EnsureMachineExport(msg) => msg.encode_to_vec(),
+            #[cfg(test)]
             Self::KillAgent => Empty::default().encode_to_vec(),
         }
     }
@@ -201,6 +211,15 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let payload = response.encode_payload();
     write_message(writer, response.message_type(), trace_id, &payload).await
+}
+
+/// True for diagnostic/test-only RPC message types disabled in production builds.
+#[must_use]
+pub const fn is_test_only_rpc(msg_type: MessageType) -> bool {
+    matches!(
+        msg_type,
+        MessageType::MmapReadFileRequest | MessageType::KillAgentRequest
+    )
 }
 
 /// Parses an RPC request from message type and payload.
@@ -269,9 +288,14 @@ pub fn parse_request(msg_type: MessageType, payload: &[u8]) -> Result<RpcRequest
             let req = ShutdownRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::Shutdown(req))
         }
+        #[cfg(test)]
         MessageType::MmapReadFileRequest => {
             let req = MmapReadFileRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::MmapReadFile(req))
+        }
+        #[cfg(not(test))]
+        MessageType::MmapReadFileRequest => {
+            anyhow::bail!("diagnostic RPC MmapReadFileRequest is disabled in production builds")
         }
         MessageType::DiskTrimRequest => {
             let req = DiskTrimRequest::decode_from_slice(payload)?;
@@ -312,7 +336,12 @@ pub fn parse_request(msg_type: MessageType, payload: &[u8]) -> Result<RpcRequest
         MessageType::StorageCheckRequest => Ok(RpcRequest::StorageCheck(
             StorageCheckRequest::decode_from_slice(payload)?,
         )),
+        #[cfg(test)]
         MessageType::KillAgentRequest => Ok(RpcRequest::KillAgent),
+        #[cfg(not(test))]
+        MessageType::KillAgentRequest => {
+            anyhow::bail!("diagnostic RPC KillAgentRequest is disabled in production builds")
+        }
         _ => anyhow::bail!("unexpected message type: {:?}", msg_type),
     }
 }
@@ -470,5 +499,13 @@ mod tests {
             RpcRequest::Shutdown(s) => assert_eq!(s.timeout_seconds, 10),
             _ => panic!("Expected Shutdown request"),
         }
+    }
+
+    #[test]
+    fn test_only_rpcs_are_explicitly_classified() {
+        assert!(is_test_only_rpc(MessageType::MmapReadFileRequest));
+        assert!(is_test_only_rpc(MessageType::KillAgentRequest));
+        assert!(!is_test_only_rpc(MessageType::PingRequest));
+        assert!(!is_test_only_rpc(MessageType::ShutdownRequest));
     }
 }

@@ -96,22 +96,18 @@ impl Certificates {
     async fn sign(&self, request: &[u8]) -> Result<Vec<u8>> {
         use futures::{SinkExt, StreamExt};
         use tokio_util::codec::LengthDelimitedCodec;
-        loop {
-            let (stream, peer) = self.listener.lock().await.accept().await?;
-            if peer.cid() != tokio_vsock::VMADDR_CID_HOST {
-                tracing::warn!(cid = peer.cid(), "rejected non-host CA signing connection");
-                continue;
-            }
-            let mut frames = LengthDelimitedCodec::builder()
-                .max_frame_length(arcbox_local_ca::MAX_CERTIFICATE_SIZE)
-                .new_framed(stream);
-            frames.send(request.to_vec().into()).await?;
-            return Ok(frames
-                .next()
-                .await
-                .context("host closed the CA signing connection")??
-                .to_vec());
-        }
+
+        let (stream, _) =
+            crate::agent::accept_host_only(&mut *self.listener.lock().await, "ca signing").await?;
+        let mut frames = LengthDelimitedCodec::builder()
+            .max_frame_length(arcbox_local_ca::MAX_CERTIFICATE_SIZE)
+            .new_framed(stream);
+        frames.send(request.to_vec().into()).await?;
+        Ok(frames
+            .next()
+            .await
+            .context("host closed the CA signing connection")??
+            .to_vec())
     }
 
     #[cfg(not(target_os = "linux"))]

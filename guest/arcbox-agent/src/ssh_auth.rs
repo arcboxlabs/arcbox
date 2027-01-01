@@ -134,7 +134,7 @@ async fn accept_parked_slots(
         let stream = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            result = listener.accept() => match result {
+            result = crate::agent::accept_host_only(&mut listener, "ssh-auth vsock relay") => match result {
                 Ok((stream, _)) => stream,
                 Err(e) => {
                     tracing::warn!(error = %e, "ssh-auth vsock accept failed");

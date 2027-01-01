@@ -28,3 +28,4 @@ mod vsock;
 
 pub use agent::Agent;
 pub use cmdline::container_network;
+pub use vsock::accept_host_only;
