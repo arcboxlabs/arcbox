@@ -13,6 +13,8 @@
 mod directories;
 mod file_handles;
 mod inode_ops;
+#[allow(dead_code)]
+mod inode_table;
 mod metadata;
 mod node_ops;
 #[cfg(test)]
