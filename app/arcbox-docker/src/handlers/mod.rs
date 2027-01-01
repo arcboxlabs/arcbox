@@ -21,8 +21,8 @@ pub(crate) use proxying::{
 
 pub(crate) use build::build_image;
 pub(crate) use container::{
-    create_container, kill_container, remove_container, rename_container, restart_container,
-    start_container, stop_container,
+    CaInjectionCache, create_container, kill_container, remove_container, rename_container,
+    restart_container, start_container, stop_container,
 };
 pub(crate) use network::{network_connect, network_disconnect};
 pub(crate) use volume::create_volume;

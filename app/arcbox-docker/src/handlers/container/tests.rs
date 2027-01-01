@@ -247,10 +247,10 @@ async fn create_container_rejects_oversized_body_with_413_before_proxying() {
         )
         .unwrap(),
     );
-    let state = AppState {
+    let state = AppState::new(
         runtime,
-        proxy: Arc::new(ProxyState::new(Arc::new(NeverDialedConnector))),
-    };
+        Arc::new(ProxyState::new(Arc::new(NeverDialedConnector))),
+    );
     let create_uri = uri("/v1.51/containers/create?name=oversized");
     let oversized = vec![b'x'; MAX_CONTAINER_CREATE_BODY_BYTES + 1];
     let req = Request::builder()
@@ -316,10 +316,10 @@ async fn create_container_rejects_protected_bind_mounts_with_400_before_proxying
         )
         .unwrap(),
     );
-    let state = AppState {
+    let state = AppState::new(
         runtime,
-        proxy: Arc::new(ProxyState::new(Arc::new(NeverDialedConnector))),
-    };
+        Arc::new(ProxyState::new(Arc::new(NeverDialedConnector))),
+    );
 
     for forbidden_source in [
         "/arcbox".to_owned(),

@@ -2,6 +2,8 @@ mod ca_injection;
 mod guest;
 pub(super) mod lifecycle;
 
+pub use ca_injection::CaInjectionCache;
+
 use super::{proxy_to_system_vm, require_amd64_runtime};
 use crate::api::AppState;
 use crate::error::Result;
@@ -103,7 +105,8 @@ pub async fn start_container(
     let lifecycle = Lifecycle::from_uri(&state, &uri).await?;
     tracing::Span::current().record("container_id", lifecycle.id.as_str());
     let uri = lifecycle.uri(&uri)?;
-    let warnings = ca_injection::reconcile(&state, &lifecycle.id).await?;
+    let warnings =
+        ca_injection::reconcile_for_start(&state, &lifecycle.id, &lifecycle.inspect).await?;
     let mut response = ca_injection::proxy_start(&state, &uri, req).await?;
     ca_injection::report_warnings(&mut response, warnings);
 
@@ -220,7 +223,8 @@ pub async fn restart_container(
     let lifecycle = Lifecycle::from_uri(&state, &uri).await?;
     tracing::Span::current().record("container_id", lifecycle.id.as_str());
     let uri = lifecycle.uri(&uri)?;
-    let warnings = ca_injection::reconcile(&state, &lifecycle.id).await?;
+    let warnings =
+        ca_injection::reconcile_with_inspect(&state, &lifecycle.id, &lifecycle.inspect).await?;
     let mut response = ca_injection::proxy_start(&state, &uri, req).await?;
     ca_injection::report_warnings(&mut response, warnings);
 
@@ -253,8 +257,9 @@ pub async fn remove_container(
 
     let response = proxy_to_system_vm(&state, &uri, req).await?;
 
-    // Only tear down networking after a successful remove.
+    // Only tear down networking and evict CA cache after a successful remove.
     if response.status().is_success() {
+        state.ca_cache.remove(&lifecycle.id);
         lifecycle.remove_network().await?;
     }
 

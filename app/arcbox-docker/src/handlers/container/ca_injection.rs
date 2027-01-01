@@ -2,19 +2,22 @@
 
 mod archive;
 mod bundle;
+mod cache;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub use cache::CaInjectionCache;
+
 use super::{guest::Container, lifecycle::Lifecycle};
+use cache::CaCacheEntry;
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
-#[cfg(target_os = "macos")]
 use arcbox_local_ca::PublicAuthority;
 use axum::{
     body::{Body, to_bytes},
@@ -22,6 +25,7 @@ use axum::{
     response::Response,
 };
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     api::AppState,
@@ -41,6 +45,20 @@ const UNAVAILABLE: &str =
     "ArcBox CA injection is pending: the current, valid public CA is not published.";
 const MAX_CONTAINER_START_BODY_BYTES: usize = 1024 * 1024;
 
+struct ActiveCa {
+    pem: Vec<u8>,
+    fingerprint: String,
+}
+
+impl ActiveCa {
+    fn from_pem(pem: Vec<u8>) -> Result<Self> {
+        let authority = PublicAuthority::from_pem(&pem)
+            .map_err(|e| DockerError::Server(format!("invalid published ArcBox CA: {e}")))?;
+        let fingerprint = hex::encode(Sha256::digest(authority.der()));
+        Ok(Self { pem, fingerprint })
+    }
+}
+
 pub(super) async fn after_create(state: &AppState, response: Response) -> Result<Response> {
     if response.status() != StatusCode::CREATED || !state.runtime.config().tls.enabled {
         return Ok(response);
@@ -56,7 +74,7 @@ pub(super) async fn after_create(state: &AppState, response: Response) -> Result
         .ok_or_else(|| DockerError::Server("container creation response has no ID".into()))?;
     let result = async {
         let start = Lifecycle::acquire(state, id).await?;
-        reconcile(state, &start.id).await
+        reconcile_with_inspect(state, &start.id, &start.inspect).await
     }
     .await;
     let warnings = match result {
@@ -93,12 +111,6 @@ pub(super) fn report_warnings(response: &mut Response, warnings: Vec<String>) {
 }
 
 /// Proxies a start or restart, retrying while the overlay of the last archive request is busy.
-///
-/// dockerd mounts the container rootfs to start it, and that mount fails
-/// with `EBUSY` inside the window the last archive request of [`reconcile`]
-/// leaves behind (see [`archive`]). A start that failed this way did not
-/// start the container, so the same request is sent again. Other answers,
-/// including other 500s, are returned unchanged.
 pub(super) async fn proxy_start(
     state: &AppState,
     uri: &axum::http::Uri,
@@ -133,49 +145,165 @@ pub(super) async fn proxy_start(
     unreachable!("the last attempt returns its response")
 }
 
+/// Reconciles CA trust bundles before `start_container`, skipping guest I/O
+/// completely when `after_create` (or a previous start) already recorded an
+/// opt-out or injected the currently active CA fingerprint.
+pub(super) async fn reconcile_for_start(
+    state: &AppState,
+    id: &str,
+    inspect: &[u8],
+) -> Result<Vec<String>> {
+    if !state.runtime.config().tls.enabled {
+        return Ok(Vec::new());
+    }
+    let generation = state.runtime.system_vm_restart_generation();
+    match state.ca_cache.lookup(generation, id) {
+        Some(CaCacheEntry::OptedOut) => Ok(Vec::new()),
+        Some(CaCacheEntry::Injected {
+            fingerprint,
+            warnings,
+        }) => {
+            let metadata: Metadata = serde_json::from_slice(inspect).map_err(|e| {
+                DockerError::Server(format!("invalid container inspect response: {e}"))
+            })?;
+            if metadata.disabled() {
+                state.ca_cache.record_opted_out(generation, id);
+                return Ok(Vec::new());
+            }
+            if let Some(reason) = metadata.unsupported() {
+                return Ok(vec![reason.into()]);
+            }
+            let loader = active_root_loader(state).await;
+            let active = load_validated_active_ca(loader).await?;
+            if let Some(active) = active {
+                if active.fingerprint == fingerprint {
+                    return Ok(warnings);
+                }
+                let _lease = state.proxy.activity_lease();
+                let result =
+                    reconcile_active_ca(state, id, id, &metadata, generation, active).await;
+                crate::proxy::invalidate_on_guest_error(state, result)
+            } else {
+                Ok(vec![UNAVAILABLE.into()])
+            }
+        }
+        None => reconcile_with_inspect(state, id, inspect).await,
+    }
+}
+
+pub(super) async fn reconcile_with_inspect(
+    state: &AppState,
+    id: &str,
+    inspect: &[u8],
+) -> Result<Vec<String>> {
+    if !state.runtime.config().tls.enabled {
+        return Ok(Vec::new());
+    }
+    let loader = active_root_loader(state).await;
+    let result = reconcile_inner(state, id, Some(inspect), loader).await;
+    crate::proxy::invalidate_on_guest_error(state, result)
+}
+
+#[cfg(test)]
 pub(super) async fn reconcile(state: &AppState, id: &str) -> Result<Vec<String>> {
     if !state.runtime.config().tls.enabled {
         return Ok(Vec::new());
     }
-    let tls_dir = state.runtime.config().data_dir.join("tls");
-    let published = tokio::fs::read(tls_dir.join("ca.pem")).await;
-    let result = reconcile_with_root(state, id, move || match published {
-        Ok(pem) => published_root(&tls_dir, pem),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    })
-    .await;
+    let loader = active_root_loader(state).await;
+    let result = reconcile_inner(state, id, None, loader).await;
     crate::proxy::invalidate_on_guest_error(state, result)
 }
 
+async fn active_root_loader(
+    state: &AppState,
+) -> impl FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static {
+    let tls_dir = state.runtime.config().data_dir.join("tls");
+    let published = tokio::fs::read(tls_dir.join("ca.pem")).await;
+    move || match published {
+        Ok(pem) => published_root(&tls_dir, pem),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
 async fn reconcile_with_root<F>(state: &AppState, id: &str, root: F) -> Result<Vec<String>>
+where
+    F: FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static,
+{
+    reconcile_inner(state, id, None, root).await
+}
+
+async fn reconcile_inner<F>(
+    state: &AppState,
+    id: &str,
+    preloaded_inspect: Option<&[u8]>,
+    root: F,
+) -> Result<Vec<String>>
 where
     F: FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static,
 {
     super::super::ensure_system_vm_ready(state, ActivityClass::Active).await?;
     let _lease = state.proxy.activity_lease();
-    let container = Container { state, id };
-    let body = container.inspect().await?;
-    let metadata: Metadata = serde_json::from_slice(&body)
+    let fetched;
+    let inspect_bytes = if let Some(bytes) = preloaded_inspect {
+        bytes
+    } else {
+        fetched = Container { state, id }.inspect().await?;
+        &fetched
+    };
+    let metadata: Metadata = serde_json::from_slice(inspect_bytes)
         .map_err(|e| DockerError::Server(format!("invalid container inspect response: {e}")))?;
+    let canonical_id = if metadata.id.is_empty() {
+        id
+    } else {
+        metadata.id.as_str()
+    };
+    let generation = state.runtime.system_vm_restart_generation();
     if metadata.disabled() {
+        state.ca_cache.record_opted_out(generation, canonical_id);
         return Ok(Vec::new());
     }
     if let Some(reason) = metadata.unsupported() {
         return Ok(vec![reason.into()]);
     }
+    let Some(active) = load_validated_active_ca(root).await? else {
+        return Ok(vec![UNAVAILABLE.into()]);
+    };
+    reconcile_active_ca(state, id, canonical_id, &metadata, generation, active).await
+}
+
+async fn load_validated_active_ca<F>(root: F) -> Result<Option<ActiveCa>>
+where
+    F: FnOnce() -> Result<Option<Vec<u8>>> + Send + 'static,
+{
     let pem = tokio::task::spawn_blocking(root)
         .await
         .map_err(|e| DockerError::Server(format!("failed to inspect public CA: {e}")))??;
-    let Some(pem) = pem else {
-        return Ok(vec![UNAVAILABLE.into()]);
+    pem.map(ActiveCa::from_pem).transpose()
+}
+
+async fn reconcile_active_ca(
+    state: &AppState,
+    request_id: &str,
+    canonical_id: &str,
+    metadata: &Metadata,
+    generation: u64,
+    active: ActiveCa,
+) -> Result<Vec<String>> {
+    let container = Container {
+        state,
+        id: request_id,
     };
     for mount in &metadata.mounts {
         if !container
             .has_no_symlink(Path::new(&mount.destination))
             .await?
         {
-            return Ok(vec!["ArcBox CA injection skipped: a container mount has an unresolved or symbolic path.".into()]);
+            return Ok(vec![
+                "ArcBox CA injection skipped: a container mount has an unresolved or symbolic path."
+                    .into(),
+            ]);
         }
     }
     let mut updated = 0;
@@ -188,13 +316,20 @@ where
             continue;
         }
         if container.has_no_symlink(Path::new(path)).await? {
-            container.reconcile_bundle(path, &pem).await?;
+            container.reconcile_bundle(path, &active.pem).await?;
             updated += 1;
         }
     }
     if updated == 0 {
         warnings.push(
             "ArcBox CA injection skipped: no supported regular PEM system bundle was found.".into(),
+        );
+    } else {
+        state.ca_cache.record_injected(
+            generation,
+            canonical_id,
+            active.fingerprint,
+            warnings.clone(),
         );
     }
     Ok(warnings)
@@ -221,6 +356,8 @@ fn published_root(_tls_dir: &Path, _pem: Vec<u8>) -> Result<Option<Vec<u8>>> {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Metadata {
+    #[serde(default)]
+    id: String,
     config: Config,
     host_config: HostConfig,
     state: State,

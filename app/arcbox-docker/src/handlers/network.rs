@@ -174,10 +174,10 @@ mod tests {
             )
             .unwrap(),
         );
-        let state = AppState {
+        let state = AppState::new(
             runtime,
-            proxy: Arc::new(ProxyState::new(Arc::new(UnreachableConnector))),
-        };
+            Arc::new(ProxyState::new(Arc::new(UnreachableConnector))),
+        );
         let uri: Uri = "/networks/bridge/connect".parse().unwrap();
         let oversized = vec![b'a'; MAX_NETWORK_REQUEST_BODY_BYTES + 1];
         let req = Request::builder()

@@ -118,10 +118,10 @@ pub(super) fn state_with_tls(socket: PathBuf, directory: &Path, tls_enabled: boo
     )
     .unwrap()
     .with_network_fixture(arcbox_core::runtime::NetworkFixture::default());
-    AppState {
-        runtime: Arc::new(runtime),
-        proxy: Arc::new(ProxyState::new(Arc::new(Connector(socket)))),
-    }
+    AppState::new(
+        Arc::new(runtime),
+        Arc::new(ProxyState::new(Arc::new(Connector(socket)))),
+    )
 }
 
 struct Connector(PathBuf);

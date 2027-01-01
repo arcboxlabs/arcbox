@@ -44,10 +44,7 @@ const RETURN_RETRY: Duration = Duration::from_secs(2);
 pub async fn run(runtime: Arc<Runtime>, proxy: Arc<ProxyState>, shutdown: CancellationToken) {
     let vm = runtime.subscribe_system_vm_state();
     let guest = ProxyGuest {
-        state: AppState {
-            runtime: Arc::clone(&runtime),
-            proxy,
-        },
+        state: AppState::new(Arc::clone(&runtime), proxy),
     };
     reconcile_loop(&runtime, &guest, vm, shutdown).await;
 }

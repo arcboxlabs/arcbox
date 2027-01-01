@@ -7,6 +7,7 @@
 //! See: <https://docs.docker.com/engine/api/>
 
 use crate::handlers;
+use crate::handlers::CaInjectionCache;
 use crate::proxy;
 use crate::proxy::{GuestConnector, ProxyState};
 use crate::trace::trace_id_middleware;
@@ -25,6 +26,20 @@ pub struct AppState {
     pub runtime: Arc<Runtime>,
     /// Guest proxy transport state.
     pub proxy: Arc<ProxyState>,
+    /// Bounded cache tracking per-container injected CA fingerprints.
+    pub(crate) ca_cache: Arc<CaInjectionCache>,
+}
+
+impl AppState {
+    /// Constructs handler state sharing `runtime` and `proxy`.
+    #[must_use]
+    pub fn new(runtime: Arc<Runtime>, proxy: Arc<ProxyState>) -> Self {
+        Self {
+            runtime,
+            proxy,
+            ca_cache: Arc::new(CaInjectionCache::new()),
+        }
+    }
 }
 
 /// Creates the Docker API router with all endpoints.
@@ -50,7 +65,7 @@ pub fn create_router(runtime: Arc<Runtime>, connector: Arc<dyn GuestConnector>) 
 /// reconciler can share the same pooled client (and its restart-generation
 /// reset); tests use [`create_router`], which builds a fresh state per call.
 pub(crate) fn router_with_proxy(runtime: Arc<Runtime>, proxy: Arc<ProxyState>) -> Router {
-    let state = AppState { runtime, proxy };
+    let state = AppState::new(runtime, proxy);
 
     api_routes()
         .fallback(proxy::proxy_fallback)
