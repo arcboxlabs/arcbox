@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use arcbox_fakeip::proxy_detect::{ProxyConfig, ProxyEnvironment};
 use arcbox_vmm::{BlockDeviceConfig, VmBackend, Vmm, VmmConfig};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer as _;
@@ -38,9 +39,9 @@ struct Spec {
     append: String,
     /// The last tick line the guest printed before the checkpoint.
     last_tick: String,
-    /// Host ports of the echo, idle, stream and stall servers the guest's
-    /// TCP clients dial (`SPIKE_NET=1`); the machine then has virtio-net and
-    /// virtio-vsock.
+    /// Host ports of the echo, idle, stream and silent HTTP CONNECT stall
+    /// proxy servers the guest's TCP clients exercise (`SPIKE_NET=1`); the
+    /// machine then has virtio-net and virtio-vsock.
     #[serde(default)]
     net_ports: Option<[u16; 4]>,
     /// The balloon inflation at the checkpoint.
@@ -115,7 +116,11 @@ fn save(dir: &Path, run_s: u64, console: &Console) -> Result<()> {
     let disk = dir.join("live-disk.img");
     fs::File::create(&disk)?.set_len(DISK_BYTES)?;
 
-    let vmm = Arc::new(Mutex::new(Vmm::new(config(&spec, &disk))?));
+    let mut vmm = Vmm::new(config(&spec, &disk))?;
+    if let Some(servers) = &echo {
+        vmm.set_proxy_env(servers.stall_proxy_env());
+    }
+    let vmm = Arc::new(Mutex::new(vmm));
     let t = Instant::now();
     vmm.lock().unwrap().start()?;
     console.wait_for(|l| l.starts_with("tick "), Duration::from_secs(30))?;
@@ -152,11 +157,15 @@ fn save(dir: &Path, run_s: u64, console: &Console) -> Result<()> {
             },
             Duration::from_secs(30),
         )?;
-        if echo
-            .as_ref()
-            .is_some_and(|s| s.idle.first_conn.get().is_none())
-        {
-            return Err("the guest's idle connection did not open".into());
+        if let Some(servers) = &echo {
+            wait_until(Duration::from_secs(5), || {
+                servers.idle.first_conn.get().is_some()
+            })
+            .map_err(|()| "the guest's idle connection did not open")?;
+            wait_until(Duration::from_secs(5), || {
+                servers.stall.first_conn.get().is_some()
+            })
+            .map_err(|()| "the guest's pending connect did not reach the stall proxy")?;
         }
     }
     // Land the pause at an arbitrary point inside a tick period.
@@ -204,9 +213,13 @@ fn restore(dir: &Path, run_s: u64, console: &Console) -> Result<()> {
         clone(&dir.join("disk0.img"), &disk)?;
     }
 
-    // The guest's TCP client redials the same port.
+    // The guest's TCP clients redial the same ports.
     let echo = spec.net_ports.map(Servers::serve).transpose()?;
-    let vmm = Arc::new(Mutex::new(Vmm::new(config(&spec, &disk))?));
+    let mut vmm = Vmm::new(config(&spec, &disk))?;
+    if let Some(servers) = &echo {
+        vmm.set_proxy_env(servers.stall_proxy_env());
+    }
+    let vmm = Arc::new(Mutex::new(vmm));
     let t = Instant::now();
     vmm.lock().unwrap().hv_restore(dir)?;
     println!("[restore] hv_restore returned in {:.1} ms", ms(t.elapsed()));
@@ -475,7 +488,7 @@ fn check_net(
     check_handshake_and_lease(&d, console, t, pend_saved, problems);
 }
 
-/// Whether the checkpoint in `dir` saved a reset from host port `port`, that
+/// Whether the checkpoint in `dir` saved a reset from port `port`, that
 /// is, whether the guest's dial to it was pending in the datapath. The
 /// pend client sleeps between dials and its SYN takes a moment to reach the
 /// host, so a checkpoint can land outside a pending dial.
@@ -583,13 +596,18 @@ impl Tick {
     }
 }
 
-/// The host TCP servers on loopback; the guest reaches them through the
-/// gateway address.
+/// The host TCP servers on loopback. The guest reaches `echo`, `idle`, and
+/// `stream` directly through the gateway address (`10.0.2.1`, which bypasses
+/// the proxy). `stall` runs as the datapath's HTTP CONNECT proxy and never
+/// answers, so guest dials to a non-gateway address (`192.0.2.1:<stall>`) stay
+/// pending in the datapath until the dial timeout or a checkpoint abort,
+/// without depending on kernel listen-backlog saturation (bypassed by macOS
+/// SYN cookies on loopback).
 struct Servers {
     echo: Server,
     idle: Server,
     stream: Server,
-    stall: Stall,
+    stall: Server,
 }
 
 impl Servers {
@@ -598,7 +616,7 @@ impl Servers {
             echo: Server::serve(echo, Behavior::Echo)?,
             idle: Server::serve(idle, Behavior::Idle)?,
             stream: Server::serve(stream, Behavior::Stream)?,
-            stall: Stall::serve(stall)?,
+            stall: Server::serve(stall, Behavior::Idle)?,
         })
     }
 
@@ -610,68 +628,15 @@ impl Servers {
             self.stall.port,
         ]
     }
-}
 
-/// A listener whose one-slot backlog the probe fills itself, so the kernel
-/// drops every further SYN: a connect to it stays pending until it times
-/// out.
-struct Stall {
-    port: u16,
-    _listener: TcpListener,
-    _queued: Vec<TcpStream>,
-}
-
-impl Stall {
-    fn serve(port: u16) -> Result<Self> {
-        // SAFETY: plain socket calls on a descriptor this function owns;
-        // `addr` outlives the bind.
-        let listener = unsafe {
-            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let listener = TcpListener::from_raw_fd(fd);
-            let one: libc::c_int = 1;
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                (&raw const one).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            let addr = libc::sockaddr_in {
-                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-                sin_family: libc::AF_INET as libc::sa_family_t,
-                sin_port: port.to_be(),
-                sin_addr: libc::in_addr {
-                    s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
-                },
-                sin_zero: [0; 8],
-            };
-            if libc::bind(
-                fd,
-                (&raw const addr).cast(),
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            ) != 0
-                || libc::listen(fd, 1) != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            listener
-        };
-        let addr = listener.local_addr()?;
-        let mut queued = Vec::new();
-        while let Ok(conn) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-            queued.push(conn);
-            if queued.len() > 16 {
-                return Err("the stall listener's backlog never filled".into());
-            }
+    fn stall_proxy_env(&self) -> ProxyEnvironment {
+        ProxyEnvironment {
+            http_proxy: Some(ProxyConfig {
+                host: "127.0.0.1".into(),
+                port: self.stall.port,
+            }),
+            ..ProxyEnvironment::default()
         }
-        Ok(Self {
-            port: addr.port(),
-            _listener: listener,
-            _queued: queued,
-        })
     }
 }
 

@@ -41,8 +41,9 @@
  * - dhcp: renews 10.0.2.2's lease every 300 ms the way a renewing client
  *   does, from a UDP socket bound to 10.0.2.2:68 with ciaddr set, and
  *   checks the ACK keeps the address; a NAK or another address is a FAIL;
- * - pend: dials 10.0.2.1:<stall>, whose host listener never completes a
- *   handshake, so the connect is pending in the datapath almost all the
+ * - pend: dials 192.0.2.1:<stall>, which the host datapath tunnels through
+ *   a local silent HTTP CONNECT proxy on 127.0.0.1:<stall> that never
+ *   answers, so the connect stays pending in the datapath almost all the
  *   time; prints how long each connect took to fail.
  *
  * The tick line gains
@@ -58,6 +59,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -207,6 +209,21 @@ static int if_set(int fd, unsigned long req, const char *addr) {
     return ioctl(fd, req, &ifr);
 }
 
+static int route_default(int fd, const char *gw) {
+    struct rtentry rt = {0};
+    char dev[] = "eth0";
+    struct sockaddr_in *dst = (struct sockaddr_in *)&rt.rt_dst;
+    struct sockaddr_in *mask = (struct sockaddr_in *)&rt.rt_genmask;
+    struct sockaddr_in *gate = (struct sockaddr_in *)&rt.rt_gateway;
+    dst->sin_family = AF_INET;
+    mask->sin_family = AF_INET;
+    gate->sin_family = AF_INET;
+    inet_pton(AF_INET, gw, &gate->sin_addr);
+    rt.rt_flags = RTF_UP | RTF_GATEWAY;
+    rt.rt_dev = dev;
+    return ioctl(fd, SIOCADDRT, &rt);
+}
+
 static int eth0_up(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     struct ifreq ifr = {0};
@@ -216,6 +233,8 @@ static int eth0_up(void) {
         return -1;
     ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
     int r = ioctl(fd, SIOCSIFFLAGS, &ifr);
+    if (!r)
+        r = route_default(fd, "10.0.2.1");
     if (!r && !ioctl(fd, SIOCGIFHWADDR, &ifr)) {
         unsigned char *m = (unsigned char *)ifr.ifr_hwaddr.sa_data;
         printf("spike-init: eth0 mac %02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3],
@@ -334,12 +353,14 @@ static void *tcp_client(void *arg) {
     }
 }
 
-/* Connects to the host's stalled listener; the connect fails only by a
- * reset (ECONNREFUSED), from the datapath's dial timeout or a restore. */
+/* Connects to a non-gateway TEST-NET-1 address on ports[3], which the host
+ * datapath tunnels through its local silent HTTP CONNECT proxy; the connect
+ * fails only by a reset (ECONNREFUSED), from the datapath's dial timeout or
+ * a restore. */
 static void *pend_client(void *arg) {
     (void)arg;
     struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(ports[3])};
-    inet_pton(AF_INET, "10.0.2.1", &to.sin_addr);
+    inet_pton(AF_INET, "192.0.2.1", &to.sin_addr);
     for (;;) {
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         uint64_t t = now_ms(CLOCK_MONOTONIC);
@@ -500,7 +521,8 @@ int main(void) {
         pthread_create(&t, NULL, vsock_server, NULL);
         pthread_create(&t, NULL, vsock_hold, NULL);
         pthread_create(&t, NULL, dhcp_client, NULL);
-        pthread_create(&t, NULL, pend_client, NULL);
+        if (ports[3])
+            pthread_create(&t, NULL, pend_client, NULL);
     }
     pthread_t console;
     pthread_create(&console, NULL, console_reader, NULL);
