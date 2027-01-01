@@ -3,15 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arcbox_connect::v1::{InjectContainerCaRequest, InjectContainerCaResponse};
+use arcbox_connect::v1::InjectContainerCaRequest;
 use arcbox_constants::paths::DOCKER_API_UNIX_SOCKET;
-use arcbox_local_ca::PublicAuthority;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
-use super::{
-    ContainerInspect, UNAVAILABLE_WARNING, effective_fingerprint, reconcile_container_layers,
-};
+use super::{ContainerInspect, PreflightDecision, evaluate_preflight, reconcile_container_layers};
 use crate::rpc::{ErrorResponse, RpcResponse};
 
 const MARKER_DIR: &str = "/run/arcbox/ca-injected";
@@ -60,20 +57,6 @@ pub async fn inject(req: InjectContainerCaRequest) -> RpcResponse {
             format!("invalid container id {id:?}"),
         ));
     }
-    if req.ca_pem.trim().is_empty() {
-        return RpcResponse::InjectContainerCa(InjectContainerCaResponse {
-            injected: false,
-            warnings: vec![UNAVAILABLE_WARNING.to_owned()],
-            ..Default::default()
-        });
-    }
-    let authority = match PublicAuthority::from_pem(req.ca_pem.as_bytes()) {
-        Ok(auth) => auth,
-        Err(err) => {
-            return RpcResponse::Error(ErrorResponse::new(400, format!("invalid CA PEM: {err}")));
-        }
-    };
-    let fingerprint = effective_fingerprint(&req.ca_fingerprint, &authority);
 
     let inspect = match inspect_container_json(&id).await {
         Ok(v) => v,
@@ -93,25 +76,20 @@ pub async fn inject(req: InjectContainerCaRequest) -> RpcResponse {
         id
     };
 
-    if inspect.is_opted_out() {
-        return RpcResponse::InjectContainerCa(InjectContainerCaResponse::default());
-    }
-    if let Some(reason) = inspect.unsupported_reason() {
-        return RpcResponse::InjectContainerCa(InjectContainerCaResponse {
-            injected: false,
-            warnings: vec![reason.to_owned()],
-            ..Default::default()
-        });
-    }
-    if fs::read_to_string(Path::new(MARKER_DIR).join(&full_id))
-        .is_ok_and(|cached| cached.trim() == fingerprint)
-    {
-        return RpcResponse::InjectContainerCa(InjectContainerCaResponse {
-            injected: true,
-            applied_fingerprint: fingerprint,
-            ..Default::default()
-        });
-    }
+    let cached = fs::read_to_string(Path::new(MARKER_DIR).join(&full_id)).ok();
+    let (authority, fingerprint) = match evaluate_preflight(
+        &inspect,
+        &req.ca_pem,
+        &req.ca_fingerprint,
+        cached.as_deref(),
+    ) {
+        Ok(PreflightDecision::Skip(resp)) => return RpcResponse::InjectContainerCa(resp),
+        Ok(PreflightDecision::Proceed {
+            authority,
+            fingerprint,
+        }) => (authority, fingerprint),
+        Err(msg) => return RpcResponse::Error(ErrorResponse::new(400, msg)),
+    };
 
     let (upper_dir, lower_dirs) = match inspect.graph_driver_overlay_dirs() {
         Some(paths) => paths,

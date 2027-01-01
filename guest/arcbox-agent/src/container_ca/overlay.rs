@@ -82,6 +82,10 @@ pub fn lookup_in_overlay(layers: &[&Path], container_path: &Path) -> OverlayEntr
             let candidate = layer.join(&cur_rel);
             let meta = candidate.symlink_metadata().ok();
             if is_overlay_whiteout(layer, &parent_rel, name, meta.as_ref()) {
+                if found_dir {
+                    next_active_end = next_active_end.min(layer_idx);
+                    break;
+                }
                 return OverlayEntry::Missing;
             }
             let Some(meta) = meta else {
@@ -89,6 +93,10 @@ pub fn lookup_in_overlay(layers: &[&Path], container_path: &Path) -> OverlayEntr
             };
             let ft = meta.file_type();
             if ft.is_symlink() {
+                if found_dir {
+                    next_active_end = next_active_end.min(layer_idx);
+                    break;
+                }
                 return OverlayEntry::Symlink;
             }
             if is_last {
@@ -107,11 +115,16 @@ pub fn lookup_in_overlay(layers: &[&Path], container_path: &Path) -> OverlayEntr
                 };
             }
             if !ft.is_dir() {
+                if found_dir {
+                    next_active_end = next_active_end.min(layer_idx);
+                    break;
+                }
                 return OverlayEntry::Missing;
             }
             found_dir = true;
-            if is_opaque_dir(&candidate) && next_active_end == active_end {
-                next_active_end = layer_idx + 1;
+            if is_opaque_dir(&candidate) {
+                next_active_end = next_active_end.min(layer_idx + 1);
+                break;
             }
         }
         if !found_dir {

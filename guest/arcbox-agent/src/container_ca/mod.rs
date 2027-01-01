@@ -175,6 +175,58 @@ pub fn effective_fingerprint(provided: &str, authority: &PublicAuthority) -> Str
     hex
 }
 
+/// Decision produced by [`evaluate_preflight`] after inspecting container metadata.
+pub enum PreflightDecision {
+    /// Return immediately without resolving or mutating OverlayFS layers.
+    Skip(InjectContainerCaResponse),
+    /// Proceed to reconcile OverlayFS trust bundles with the validated CA.
+    Proceed {
+        authority: Box<PublicAuthority>,
+        fingerprint: String,
+    },
+}
+
+/// Evaluates container opt-out and unsupported-state checks *before* validating
+/// `ca_pem`, matching host `arcbox-docker` CA injection precedence.
+pub fn evaluate_preflight(
+    inspect: &ContainerInspect,
+    ca_pem: &str,
+    ca_fingerprint: &str,
+    cached_fingerprint: Option<&str>,
+) -> Result<PreflightDecision, String> {
+    if inspect.is_opted_out() {
+        return Ok(PreflightDecision::Skip(InjectContainerCaResponse::default()));
+    }
+    if let Some(reason) = inspect.unsupported_reason() {
+        return Ok(PreflightDecision::Skip(InjectContainerCaResponse {
+            injected: false,
+            warnings: vec![reason.to_owned()],
+            ..Default::default()
+        }));
+    }
+    if ca_pem.trim().is_empty() {
+        return Ok(PreflightDecision::Skip(InjectContainerCaResponse {
+            injected: false,
+            warnings: vec![UNAVAILABLE_WARNING.to_owned()],
+            ..Default::default()
+        }));
+    }
+    let authority = PublicAuthority::from_pem(ca_pem.as_bytes())
+        .map_err(|err| format!("invalid CA PEM: {err}"))?;
+    let fingerprint = effective_fingerprint(ca_fingerprint, &authority);
+    if cached_fingerprint.is_some_and(|cached| cached.trim() == fingerprint) {
+        return Ok(PreflightDecision::Skip(InjectContainerCaResponse {
+            injected: true,
+            applied_fingerprint: fingerprint,
+            ..Default::default()
+        }));
+    }
+    Ok(PreflightDecision::Proceed {
+        authority: Box::new(authority),
+        fingerprint,
+    })
+}
+
 /// Reconciles the 5 standard CA trust bundles across `(upper_dir, lower_dirs)`.
 pub fn reconcile_container_layers(
     container_id: &str,
