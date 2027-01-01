@@ -45,13 +45,11 @@ mod platform {
         // Docker Desktop and OrbStack both set 1048576 in their guest VMs.
         raise_fd_limits();
 
-        // Mount host /private for macOS symlink targets (/tmp, /var/folders).
-        // Must come before tmpfs mounts so /private is available as a VirtioFS
-        // target. Guest /tmp and /var remain isolated tmpfs.
-        mount_virtiofs_optional(
-            arcbox_constants::virtiofs::TAG_PRIVATE,
-            arcbox_constants::virtiofs::MOUNT_PRIVATE,
-        );
+        // Decompose host /private into a read-only tmpfs skeleton containing
+        // only /private/tmp (RW), /private/var/folders (RW), and /private/etc
+        // (RO), falling back to legacy TAG_PRIVATE only if none of the split
+        // shares are exported. Must precede guest /tmp and /var tmpfs mounts.
+        mount_private_shares();
 
         // Writable layers on top of read-only EROFS.
         mount_tmpfs("/tmp");
@@ -296,6 +294,69 @@ mod platform {
             // debug, not warn — this share is optional.
             tracing::debug!(tag, mountpoint, error = %e, "virtiofs share not available");
         }
+    }
+
+    struct LinuxPrivateMountOps;
+
+    impl super::PrivateMountOps for LinuxPrivateMountOps {
+        fn is_mounted(&self, target: &str) -> bool {
+            crate::mount::is_mounted(target)
+        }
+
+        fn mkdir_p(&mut self, path: &str) -> Result<(), String> {
+            fs::create_dir_all(path).map_err(|e| e.to_string())
+        }
+
+        fn mount_tmpfs_rw(&mut self, target: &str) -> Result<(), String> {
+            mount(
+                Some("tmpfs"),
+                target,
+                Some("tmpfs"),
+                MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+                Some("mode=0755"),
+            )
+            .map_err(|e| e.to_string())
+        }
+
+        fn remount_tmpfs_ro(&mut self, target: &str) -> Result<(), String> {
+            mount(
+                Some("tmpfs"),
+                target,
+                None::<&str>,
+                MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY
+                    | MsFlags::MS_NODEV
+                    | MsFlags::MS_NOSUID
+                    | MsFlags::MS_NOEXEC,
+                Some("mode=0755"),
+            )
+            .map_err(|e| e.to_string())
+        }
+
+        fn umount(&mut self, target: &str) -> Result<(), String> {
+            nix::mount::umount(target).map_err(|e| e.to_string())
+        }
+
+        fn mount_virtiofs(
+            &mut self,
+            tag: &str,
+            target: &str,
+            read_only: bool,
+        ) -> Result<(), String> {
+            let flags = if read_only {
+                MsFlags::MS_RDONLY
+            } else {
+                MsFlags::empty()
+            };
+            mount(Some(tag), target, Some("virtiofs"), flags, None::<&str>)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// Mounts decomposed `/private` VirtioFS sub-shares over a read-only tmpfs
+    /// skeleton, with graceful fallback to legacy `TAG_PRIVATE`.
+    pub fn mount_private_shares() {
+        let _ = super::mount_private_shares_with(&mut LinuxPrivateMountOps);
     }
 
     /// Like `mount_virtiofs_optional` but passes `dax=always`.
@@ -1045,9 +1106,13 @@ exit 0
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::{detect_bridge_interface, detect_primary_interface};
+pub use platform::{detect_bridge_interface, detect_primary_interface, mount_private_shares};
 #[cfg(target_os = "linux")]
 pub use platform::{init_recovery_system, init_system, machine_init, raise_fd_limits};
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn mount_private_shares() {}
 
 #[cfg(not(target_os = "linux"))]
 pub fn init_recovery_system() {
@@ -1130,6 +1195,103 @@ pub fn verify_critical_mounts() -> Result<(), String> {
 )]
 pub fn verify_critical_mounts() -> Result<(), String> {
     Ok(())
+}
+
+/// Result of [`mount_private_shares_with`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateMountOutcome {
+    AlreadyMounted,
+    Split {
+        tmp: bool,
+        var_folders: bool,
+        etc: bool,
+    },
+    LegacyFallback,
+    Unavailable,
+}
+
+/// System-call seam for mounting `/private` in `SystemVm`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+trait PrivateMountOps {
+    fn is_mounted(&self, target: &str) -> bool;
+    fn mkdir_p(&mut self, path: &str) -> Result<(), String>;
+    fn mount_tmpfs_rw(&mut self, target: &str) -> Result<(), String>;
+    fn remount_tmpfs_ro(&mut self, target: &str) -> Result<(), String>;
+    fn umount(&mut self, target: &str) -> Result<(), String>;
+    fn mount_virtiofs(&mut self, tag: &str, target: &str, read_only: bool) -> Result<(), String>;
+}
+
+/// Mounts a tmpfs at `/private`, creates `/private/tmp`, `/private/var/folders`,
+/// and `/private/etc`, remounts `/private` itself read-only, and attaches the
+/// three narrow VirtioFS shares (`private-tmp` RW, `private-var-folders` RW,
+/// `private-etc` RO). Falls back to legacy `private` only when none of the
+/// split shares are exported.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn mount_private_shares_with<M: PrivateMountOps>(ops: &mut M) -> PrivateMountOutcome {
+    use arcbox_constants::virtiofs::{
+        MOUNT_PRIVATE, MOUNT_PRIVATE_ETC, MOUNT_PRIVATE_TMP, MOUNT_PRIVATE_VAR_FOLDERS,
+        TAG_PRIVATE, TAG_PRIVATE_ETC, TAG_PRIVATE_TMP, TAG_PRIVATE_VAR_FOLDERS,
+    };
+
+    if ops.is_mounted(MOUNT_PRIVATE) {
+        return PrivateMountOutcome::AlreadyMounted;
+    }
+    let _ = ops.mkdir_p(MOUNT_PRIVATE);
+    if let Err(error) = ops.mount_tmpfs_rw(MOUNT_PRIVATE) {
+        tracing::warn!(%error, "failed to mount /private tmpfs");
+        return PrivateMountOutcome::Unavailable;
+    }
+    for dir in [
+        MOUNT_PRIVATE_TMP,
+        MOUNT_PRIVATE_VAR_FOLDERS,
+        MOUNT_PRIVATE_ETC,
+    ] {
+        if let Err(error) = ops.mkdir_p(dir) {
+            tracing::warn!(dir, %error, "failed to create /private mountpoint directory");
+        }
+    }
+    if let Err(error) = ops.remount_tmpfs_ro(MOUNT_PRIVATE) {
+        tracing::warn!(%error, "failed to remount /private tmpfs read-only");
+        let _ = ops.umount(MOUNT_PRIVATE);
+        return PrivateMountOutcome::Unavailable;
+    }
+
+    let tmp = ops
+        .mount_virtiofs(TAG_PRIVATE_TMP, MOUNT_PRIVATE_TMP, false)
+        .is_ok();
+    let var_folders = ops
+        .mount_virtiofs(TAG_PRIVATE_VAR_FOLDERS, MOUNT_PRIVATE_VAR_FOLDERS, false)
+        .is_ok();
+    let etc = ops
+        .mount_virtiofs(TAG_PRIVATE_ETC, MOUNT_PRIVATE_ETC, true)
+        .is_ok();
+
+    if tmp || var_folders || etc {
+        tracing::info!(
+            tmp,
+            var_folders,
+            etc,
+            "mounted decomposed /private VirtioFS shares over read-only tmpfs"
+        );
+        return PrivateMountOutcome::Split {
+            tmp,
+            var_folders,
+            etc,
+        };
+    }
+
+    let _ = ops.umount(MOUNT_PRIVATE);
+    if ops
+        .mount_virtiofs(TAG_PRIVATE, MOUNT_PRIVATE, false)
+        .is_ok()
+    {
+        tracing::info!("mounted legacy /private VirtioFS share");
+        PrivateMountOutcome::LegacyFallback
+    } else {
+        tracing::debug!("no /private VirtioFS shares exported by host");
+        PrivateMountOutcome::Unavailable
+    }
 }
 
 /// Pure core of [`verify_critical_mounts`]: returns an error naming the targets
@@ -1221,6 +1383,110 @@ mod tests {
             super::plan_unprivileged_soft_limit((4096, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
             None
         );
+    }
+
+    #[derive(Default)]
+    struct FakePrivateOps {
+        already_mounted: bool,
+        exported_tags: std::collections::HashSet<&'static str>,
+        events: Vec<String>,
+    }
+
+    impl super::PrivateMountOps for FakePrivateOps {
+        fn is_mounted(&self, target: &str) -> bool {
+            self.already_mounted && target == "/private"
+        }
+
+        fn mkdir_p(&mut self, path: &str) -> Result<(), String> {
+            self.events.push(format!("mkdir:{path}"));
+            Ok(())
+        }
+
+        fn mount_tmpfs_rw(&mut self, target: &str) -> Result<(), String> {
+            self.events.push(format!("tmpfs-rw:{target}"));
+            Ok(())
+        }
+
+        fn remount_tmpfs_ro(&mut self, target: &str) -> Result<(), String> {
+            self.events.push(format!("tmpfs-ro:{target}"));
+            Ok(())
+        }
+
+        fn umount(&mut self, target: &str) -> Result<(), String> {
+            self.events.push(format!("umount:{target}"));
+            Ok(())
+        }
+
+        fn mount_virtiofs(
+            &mut self,
+            tag: &str,
+            target: &str,
+            read_only: bool,
+        ) -> Result<(), String> {
+            let mode = if read_only { "ro" } else { "rw" };
+            if self.exported_tags.contains(tag) {
+                self.events.push(format!("virtiofs:{tag}:{target}:{mode}"));
+                Ok(())
+            } else {
+                Err(format!("{tag} unavailable"))
+            }
+        }
+    }
+
+    #[test]
+    fn mount_private_shares_remounts_tmpfs_ro_after_mkdir_and_mounts_split_tags() {
+        let mut ops = FakePrivateOps {
+            exported_tags: ["private-tmp", "private-var-folders", "private-etc"]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::mount_private_shares_with(&mut ops),
+            super::PrivateMountOutcome::Split {
+                tmp: true,
+                var_folders: true,
+                etc: true,
+            }
+        );
+        assert_eq!(
+            ops.events,
+            vec![
+                "mkdir:/private",
+                "tmpfs-rw:/private",
+                "mkdir:/private/tmp",
+                "mkdir:/private/var/folders",
+                "mkdir:/private/etc",
+                "tmpfs-ro:/private",
+                "virtiofs:private-tmp:/private/tmp:rw",
+                "virtiofs:private-var-folders:/private/var/folders:rw",
+                "virtiofs:private-etc:/private/etc:ro",
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_private_shares_falls_back_to_legacy_only_when_split_tags_absent() {
+        let mut legacy = FakePrivateOps {
+            exported_tags: std::iter::once("private").collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::mount_private_shares_with(&mut legacy),
+            super::PrivateMountOutcome::LegacyFallback
+        );
+        assert!(legacy.events.contains(&"umount:/private".to_string()));
+        assert_eq!(
+            legacy.events.last().unwrap(),
+            "virtiofs:private:/private:rw"
+        );
+
+        let mut none = FakePrivateOps::default();
+        assert_eq!(
+            super::mount_private_shares_with(&mut none),
+            super::PrivateMountOutcome::Unavailable
+        );
+        assert_eq!(none.events.last().unwrap(), "umount:/private");
     }
 
     #[cfg(target_os = "linux")]
