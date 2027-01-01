@@ -4,7 +4,7 @@
 //! The guest no longer starts nfsd on its own, so the export has to be rebuilt
 //! for every VM incarnation. This drives the motivating case end to end — a
 //! System VM backend switch, i.e. `shutdown` → `set_backend` → `ensure_ready`
-//! — and asserts `~/ArcBox` serves the *new* guest afterwards.
+//! — and asserts `~/ArcBox/docker` serves the *new* guest afterwards.
 //!
 //! The host-side assertion deliberately reads a path that did not exist when
 //! the first mount was made (a container directory created after the switch),
@@ -29,7 +29,7 @@ use tonic::Request;
 use tracing_subscriber::EnvFilter;
 
 use arcbox_e2e::boot_assets::{resolve_boot_version, stage_dev_boot_assets, wait_for_nfs_mount};
-use arcbox_e2e::daemon::{DaemonConfig, DaemonHandle, connect_unix};
+use arcbox_e2e::daemon::{DaemonConfig, DaemonHandle, connect_unix, host_mounts};
 use arcbox_e2e::docker::docker_output;
 use arcbox_e2e::repo_root;
 
@@ -85,7 +85,7 @@ fn run_probe(root: &Path, test_dir: &Path, version: &str, image: &str) -> Result
     daemon.wait_ready_blocking(READY_TIMEOUT)?;
 
     let docker = |args: &[&str]| docker_output(&test_dir, args, DOCKER_TIMEOUT);
-    let mount_dir = test_dir.join("ArcBox");
+    let mount_dir = host_mounts(&test_dir).docker();
 
     println!("=== incarnation 1 (vz): export established ===");
     wait_for_nfs_mount(&mount_dir)?;

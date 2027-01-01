@@ -74,15 +74,15 @@ fn build_daemon_once(root: &Path) -> Result<()> {
 ///
 /// Mirrors what a starting daemon does — a non-blocking `LOCK_EX` — and
 /// releases immediately on success, so the probe never becomes the blocker
-/// the next daemon trips over.
+/// the next daemon trips over. A missing lock file (or missing `run/` parent
+/// directory before a freshly spawned daemon creates it) is treated as not
+/// held rather than an error, and the probe never creates the file itself.
 fn lock_is_held(path: &Path) -> Result<bool> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
+    };
 
     // SAFETY: `file` owns a valid fd for the duration of both calls.
     let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
@@ -304,11 +304,20 @@ fn graceful_shutdown_releases_lock_and_socket() -> Result<()> {
 #[test]
 fn lock_probe_detects_held_and_frees_what_it_takes() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("daemon.lock");
+    // Startup race: `<data_dir>/run/` does not exist before the daemon creates it.
+    let missing_parent = dir.path().join("run/daemon.lock");
+    assert!(
+        !lock_is_held(&missing_parent)?,
+        "a lock under a missing parent dir is not held"
+    );
+    assert!(
+        !missing_parent.exists(),
+        "probing must not create the lock file"
+    );
 
-    assert!(!lock_is_held(&path)?, "a fresh lock file is not held");
-    // Probing must not leave it held.
-    assert!(!lock_is_held(&path)?, "the probe released what it acquired");
+    let path = dir.path().join("daemon.lock");
+    assert!(!lock_is_held(&path)?, "a nonexistent lock file is not held");
+    assert!(!path.exists(), "probing must not create the lock file");
 
     let holder = OpenOptions::new()
         .create(true)
@@ -329,6 +338,8 @@ fn lock_probe_detects_held_and_frees_what_it_takes() -> Result<()> {
         !lock_is_held(&path)?,
         "closing the holder releases the lock"
     );
+    // Probing an existing unlocked file must not leave it held.
+    assert!(!lock_is_held(&path)?, "the probe released what it acquired");
     Ok(())
 }
 
