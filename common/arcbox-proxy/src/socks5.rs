@@ -11,6 +11,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use arcbox_fakeip::dns_log::{MAX_DNS_HOSTNAME_LEN, is_valid_rfc1123_hostname};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
@@ -21,8 +22,8 @@ const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
-/// Upper bound on the UDP ASSOCIATE handshake (TCP connect + greeting + reply).
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on SOCKS5 CONNECT and UDP ASSOCIATE handshakes.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Performs the no-auth SOCKS5 greeting on an established control stream: sends
 /// `[VER, 1, 0x00]` and requires the server to select method `0x00`.
@@ -45,10 +46,10 @@ pub(crate) async fn greet(stream: &mut TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Appends a SOCKS5 address (`ATYP | ADDR | PORT`) to `out`. IP-literal hosts
-/// use ATYP v4/v6; everything else is sent as a domain name (ATYP 0x03) so the
-/// proxy resolves it — avoiding fake-IP leaks.
-pub fn encode_addr(out: &mut Vec<u8>, host: &str, port: u16) {
+/// Validates and appends a SOCKS5 address (`ATYP | ADDR | PORT`) to `out`.
+///
+/// Accepts IPv4/IPv6 literals or strict RFC 1123 hostnames (`<= 253` bytes).
+pub fn try_encode_addr(out: &mut Vec<u8>, host: &str, port: u16) -> io::Result<()> {
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => {
             out.push(ATYP_IPV4);
@@ -58,25 +59,36 @@ pub fn encode_addr(out: &mut Vec<u8>, host: &str, port: u16) {
             out.push(ATYP_IPV6);
             out.extend_from_slice(&ip.octets());
         }
-        Err(_) => {
+        Err(_) if is_valid_rfc1123_hostname(host) => {
             out.push(ATYP_DOMAIN);
-            // DNS names are ≤253 bytes, so the 1-byte length field always fits.
-            // A longer `host` is malformed and cannot occur for a real
-            // destination, so assert it loudly in dev/test rather than silently
-            // truncating (which would misroute to a different name); clamp
-            // defensively in release.
             let bytes = host.as_bytes();
-            debug_assert!(
-                bytes.len() <= 255,
-                "SOCKS5 domain exceeds 255 bytes ({} bytes): {host}",
-                bytes.len()
-            );
-            let len = bytes.len().min(255);
-            out.push(len as u8);
-            out.extend_from_slice(&bytes[..len]);
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+        }
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("SOCKS5: invalid RFC 1123 target host {host:?}"),
+            ));
         }
     }
     out.extend_from_slice(&port.to_be_bytes());
+    Ok(())
+}
+
+/// Appends a SOCKS5 address (`ATYP | ADDR | PORT`) to `out` without panicking.
+///
+/// IP literals use ATYP v4/v6; domains are clamped to 253 bytes. Prefer
+/// [`try_encode_addr`] on untrusted inputs.
+pub fn encode_addr(out: &mut Vec<u8>, host: &str, port: u16) {
+    if try_encode_addr(out, host, port).is_err() {
+        out.push(ATYP_DOMAIN);
+        let bytes = host.as_bytes();
+        let len = bytes.len().min(MAX_DNS_HOSTNAME_LEN);
+        out.push(len as u8);
+        out.extend_from_slice(&bytes[..len]);
+        out.extend_from_slice(&port.to_be_bytes());
+    }
 }
 
 /// Decodes a SOCKS5 address from the front of `buf`, returning
@@ -167,42 +179,62 @@ fn unspecified_in_family(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Establishes a TCP tunnel via a SOCKS5 proxy (RFC 1928 CONNECT, no-auth subset).
+/// Establishes a TCP tunnel via a SOCKS5 proxy (RFC 1928 CONNECT, no-auth subset),
+/// bounded by [`HANDSHAKE_TIMEOUT`] (10 seconds).
 ///
-/// Hostnames are sent as ATYP=domain so the proxy resolves them (no fake-IP
-/// leak); IP literals use ATYP v4/v6. The returned stream is an end-to-end
-/// tunnel to `host:port`.
+/// Hostnames must be valid RFC 1123 names (`<= 253` bytes) and are sent as
+/// ATYP=domain so the proxy resolves them (no fake-IP leak); IP literals use
+/// ATYP v4/v6. The returned stream is an end-to-end tunnel to `host:port`.
 pub async fn connect_via_socks5(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(proxy).await?;
+    connect_via_socks5_with_timeout(proxy, host, port, HANDSHAKE_TIMEOUT).await
+}
 
-    // Phase 1: no-auth greeting (shared with the UDP-ASSOCIATE client).
-    greet(&mut stream).await?;
-
-    // Phase 2: CONNECT request via the shared address codec.
+async fn connect_via_socks5_with_timeout(
+    proxy: &str,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
     let mut req = vec![VER, 0x01, 0x00]; // VER | CMD=CONNECT | RSV
-    encode_addr(&mut req, host, port);
-    stream.write_all(&req).await?;
+    try_encode_addr(&mut req, host, port)?;
 
-    // Phase 3: response — [VER, REP, RSV] then the bind address (discarded).
-    let mut hdr = [0u8; 3];
-    stream.read_exact(&mut hdr).await?;
-    if hdr[0] != VER {
-        return Err(io::Error::other(format!(
-            "SOCKS5: unexpected version in response: {}",
-            hdr[0]
-        )));
-    }
-    if hdr[1] != 0x00 {
-        return Err(rep_error(hdr[1]));
-    }
-    let _bind = read_addr(&mut stream).await?;
+    tokio::time::timeout(timeout, async move {
+        let mut stream = TcpStream::connect(proxy).await?;
 
-    tracing::debug!(
-        proxy = %proxy,
-        target = %format!("{host}:{port}"),
-        "SOCKS5 tunnel established"
-    );
-    Ok(stream)
+        // Phase 1: no-auth greeting (shared with the UDP-ASSOCIATE client).
+        greet(&mut stream).await?;
+
+        // Phase 2: CONNECT request via the validated address codec.
+        stream.write_all(&req).await?;
+
+        // Phase 3: response — [VER, REP, RSV] then the bind address (discarded).
+        let mut hdr = [0u8; 3];
+        stream.read_exact(&mut hdr).await?;
+        if hdr[0] != VER {
+            return Err(io::Error::other(format!(
+                "SOCKS5: unexpected version in response: {}",
+                hdr[0]
+            )));
+        }
+        if hdr[1] != 0x00 {
+            return Err(rep_error(hdr[1]));
+        }
+        let _bind = read_addr(&mut stream).await?;
+
+        tracing::debug!(
+            proxy = %proxy,
+            target = %format!("{host}:{port}"),
+            "SOCKS5 tunnel established"
+        );
+        Ok(stream)
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "SOCKS5 CONNECT handshake timed out",
+        )
+    })?
 }
 
 /// Aborts the control-connection watcher task when the association is dropped,
@@ -316,7 +348,7 @@ impl Socks5UdpAssociation {
     /// is encoded by name when not an IP literal so the proxy resolves it.
     pub async fn send_to(&self, payload: &[u8], host: &str, port: u16) -> io::Result<usize> {
         let mut dgram = vec![0x00, 0x00, 0x00]; // RSV(2) | FRAG(0)
-        encode_addr(&mut dgram, host, port);
+        try_encode_addr(&mut dgram, host, port)?;
         dgram.extend_from_slice(payload);
         let sent = self.socket.send(&dgram).await?;
         debug_assert_eq!(
@@ -608,5 +640,47 @@ mod tests {
             got.is_none(),
             "fragmented datagram is skipped, flow survives"
         );
+    }
+
+    #[tokio::test]
+    async fn socks5_rejects_oversized_or_malformed_domains_without_panic_and_times_out() {
+        assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        let oversized = "a".repeat(300);
+        // Must never trigger a debug_assert! panic even if legacy `encode_addr` is called.
+        let mut raw = Vec::new();
+        encode_addr(&mut raw, &oversized, 443);
+
+        for bad in [
+            oversized.as_str(),
+            "evil.com\r\n",
+            "-leading.example",
+            "bad_name.example",
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(
+                try_encode_addr(&mut out, bad, 443).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            let err = connect_via_socks5("127.0.0.1:1", bad, 443)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stalled = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = connect_via_socks5_with_timeout(
+            &addr.to_string(),
+            "example.com",
+            443,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }
