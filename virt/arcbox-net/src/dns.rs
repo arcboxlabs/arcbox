@@ -12,7 +12,6 @@
 mod cache;
 mod upstream;
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -174,7 +173,7 @@ pub struct DnsForwarder {
     registry: Arc<RwLock<Registry>>,
     /// Response cache. Interior mutability keeps resolver I/O independent of
     /// the registry lock, so upstream forwarding cannot block local queries.
-    cache: std::sync::Mutex<HashMap<cache::DnsCacheKey, cache::CacheEntry>>,
+    cache: std::sync::Mutex<cache::DnsCache>,
     /// Live upstream list; re-loaded from the system resolver file when it
     /// changes.
     upstream: upstream::Upstreams,
@@ -195,7 +194,7 @@ impl DnsForwarder {
             config,
             local_hosts: Arc::default(),
             registry,
-            cache: std::sync::Mutex::new(HashMap::new()),
+            cache: std::sync::Mutex::new(cache::DnsCache::new()),
             upstream,
         }
     }
