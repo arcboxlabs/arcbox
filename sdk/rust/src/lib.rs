@@ -45,6 +45,6 @@ pub use sandbox::{
 };
 pub use types::{
     Capabilities, IdlePolicy, LifecycleUpdate, LocationCapability, NestedVirtCapability,
-    RunLocation, SandboxEvent, SandboxEventKind, SandboxInfo, SandboxState, SandboxSummary,
-    Snapshot, Update,
+    NetworkMode, NetworkSpec, RunLocation, SandboxEvent, SandboxEventKind, SandboxInfo,
+    SandboxState, SandboxSummary, Snapshot, Update,
 };

@@ -70,6 +70,7 @@ fn exited_frame(status: exit_status::Status) -> pb::ExecutionEvent {
 
 #[allow(
     refining_impl_trait,
+    clippy::unused_async_trait_impl,
     reason = "the trait returns `impl Encodable<M>`; naming the concrete body \
               type is strictly more informative and this mock is registered on a \
               Router rather than named by callers"
@@ -227,6 +228,7 @@ struct ReadySandboxService;
 
 #[allow(
     refining_impl_trait,
+    clippy::unused_async_trait_impl,
     reason = "the trait returns `impl Encodable<M>`; naming the concrete body \
               type is strictly more informative and this mock is registered on a \
               Router rather than named by callers"

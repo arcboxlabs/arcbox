@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use arcbox_connect::sandbox_v1 as pb;
 use buffa_types::google::protobuf::Timestamp;
 
+use crate::error::{Error, ErrorKind, Result};
+
 /// Lifecycle state of a sandbox. See `sandbox.proto` for the state
 /// machine. `Unknown` covers wire values this SDK predates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,143 @@ pub enum RunLocation {
     Host,
     /// A Firecracker microVM nested inside the System VM.
     Nested,
+}
+
+/// Sandbox network mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkMode {
+    /// Networked sandbox with public-internet egress enabled.
+    Enabled,
+    /// No network device.
+    None,
+}
+
+/// Outbound network and egress configuration for a sandbox or template default.
+///
+/// Networked sandboxes allow public-internet egress plus virtual-gateway DHCP
+/// and DNS by default while blocking access to the host loopback/gateway and
+/// private/link-local address ranges unless explicitly permitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkSpec {
+    /// Network mode (`None` leaves it to the daemon default: enabled).
+    pub mode: Option<NetworkMode>,
+    /// Host loopback TCP/UDP ports (`1..=65535`) explicitly reachable via the
+    /// sandbox virtual gateway when `allow_host` is `false`.
+    pub allow_host_ports: Vec<u16>,
+    /// Allow unrestricted egress to the host loopback via the virtual gateway.
+    pub allow_host: bool,
+    /// Allow egress to private, link-local, and local-network address ranges.
+    pub allow_local_network: bool,
+}
+
+impl NetworkSpec {
+    /// Empty specification (unset on the wire unless populated).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Explicitly enable sandbox networking.
+    #[must_use]
+    pub fn enabled() -> Self {
+        Self {
+            mode: Some(NetworkMode::Enabled),
+            ..Self::default()
+        }
+    }
+
+    /// Disable sandbox networking completely (no network device).
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            mode: Some(NetworkMode::None),
+            ..Self::default()
+        }
+    }
+
+    /// Set the sandbox network mode.
+    #[must_use]
+    pub fn with_mode(mut self, mode: NetworkMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Append a single host loopback port (`1..=65535`) reachable via the
+    /// virtual gateway.
+    #[must_use]
+    pub fn allow_host_port(mut self, port: u16) -> Self {
+        self.allow_host_ports.push(port);
+        self
+    }
+
+    /// Replace the list of allowed host loopback ports (`1..=65535`).
+    #[must_use]
+    pub fn allow_host_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        self.allow_host_ports = ports.into_iter().collect();
+        self
+    }
+
+    /// Allow or disallow unrestricted egress to the host loopback.
+    #[must_use]
+    pub fn allow_host(mut self, allow: bool) -> Self {
+        self.allow_host = allow;
+        self
+    }
+
+    /// Allow or disallow egress to private, link-local, and local-network ranges.
+    #[must_use]
+    pub fn allow_local_network(mut self, allow: bool) -> Self {
+        self.allow_local_network = allow;
+        self
+    }
+
+    pub(crate) fn is_unset(&self) -> bool {
+        self.mode.is_none()
+            && self.allow_host_ports.is_empty()
+            && !self.allow_host
+            && !self.allow_local_network
+    }
+
+    pub(crate) fn to_wire(&self, operation: &'static str) -> Result<Option<pb::NetworkSpec>> {
+        if self.is_unset() {
+            return Ok(None);
+        }
+        let has_allow_rules =
+            self.allow_host || !self.allow_host_ports.is_empty() || self.allow_local_network;
+        if self.mode == Some(NetworkMode::None) && has_allow_rules {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "network disabled (none) cannot be combined with allow_host, \
+                 allow_host_ports, or allow_local_network",
+                operation,
+            ));
+        }
+        for &port in &self.allow_host_ports {
+            if port == 0 {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "allow_host_ports entries must be between 1 and 65535",
+                    operation,
+                ));
+            }
+        }
+        let mode = match self.mode {
+            Some(NetworkMode::None) => pb::NetworkMode::NETWORK_MODE_NONE,
+            Some(NetworkMode::Enabled) | None => pb::NetworkMode::NETWORK_MODE_ENABLED,
+        };
+        Ok(Some(pb::NetworkSpec {
+            mode: mode.into(),
+            allow_host_ports: self
+                .allow_host_ports
+                .iter()
+                .copied()
+                .map(u32::from)
+                .collect(),
+            allow_host: self.allow_host,
+            allow_local_network: self.allow_local_network,
+            ..Default::default()
+        }))
+    }
 }
 
 /// What one run location can do, and whether it can right now.
@@ -444,5 +583,41 @@ mod tests {
         assert_eq!(seconds_to_wire(Some(Duration::from_millis(1))), 1);
         assert_eq!(seconds_to_wire(Some(Duration::from_secs(60))), 60);
         assert_eq!(seconds_to_wire(Some(Duration::from_millis(60_500))), 61);
+    }
+
+    #[test]
+    fn network_spec_validates_conflicts_and_port_bounds() {
+        assert!(
+            NetworkSpec::new()
+                .to_wire("sandbox.create")
+                .unwrap()
+                .is_none()
+        );
+
+        let wire = NetworkSpec::enabled()
+            .allow_host_port(8080)
+            .allow_local_network(true)
+            .to_wire("sandbox.create")
+            .unwrap()
+            .expect("network spec present");
+        assert_eq!(
+            wire.mode.as_known(),
+            Some(pb::NetworkMode::NETWORK_MODE_ENABLED)
+        );
+        assert_eq!(wire.allow_host_ports, vec![8080]);
+        assert!(!wire.allow_host);
+        assert!(wire.allow_local_network);
+
+        let conflict = NetworkSpec::none()
+            .allow_host(true)
+            .to_wire("sandbox.create")
+            .unwrap_err();
+        assert_eq!(conflict.kind(), ErrorKind::InvalidArgument);
+
+        let zero_port = NetworkSpec::new()
+            .allow_host_port(0)
+            .to_wire("sandbox.create")
+            .unwrap_err();
+        assert_eq!(zero_port.kind(), ErrorKind::InvalidArgument);
     }
 }
