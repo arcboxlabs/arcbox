@@ -835,3 +835,268 @@ async fn host_restore_matches_checkpoint_network_mode_without_override() {
         "--network none host checkpoint must restore with zero NICs"
     );
 }
+
+struct SocketBoundHvDriver(FakeDriver);
+
+struct SocketBoundPrepared {
+    inner: Box<dyn arcbox_vm_driver::PreparedVm>,
+    socket: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl arcbox_vm_driver::PreparedVm for SocketBoundPrepared {
+    fn id(&self) -> &VmId {
+        self.inner.id()
+    }
+
+    fn record(&self) -> arcbox_vm_driver::VmRecord {
+        self.inner.record()
+    }
+
+    fn alive(&self) -> bool {
+        self.inner.alive()
+    }
+
+    async fn boot(
+        &self,
+        spec: arcbox_vm_driver::VmSpec,
+    ) -> arcbox_vm_driver::Result<Box<dyn arcbox_vm_driver::VmHandle>> {
+        self.inner.boot(spec).await
+    }
+
+    async fn restore(
+        &self,
+        image: &arcbox_vm_driver::CheckpointImage,
+        spec: arcbox_vm_driver::RestoreSpec,
+    ) -> arcbox_vm_driver::Result<Box<dyn arcbox_vm_driver::VmHandle>> {
+        if !self.socket.exists() {
+            return Err(arcbox_vm_driver::Error::Driver {
+                driver: "hv",
+                message: format!("connect {}", self.socket.display()),
+                source: Some(Box::new(std::io::Error::from(std::io::ErrorKind::NotFound))),
+            });
+        }
+        self.inner.restore(image, spec).await
+    }
+
+    async fn discard(&self) -> arcbox_vm_driver::Result<arcbox_vm_driver::ExitStatus> {
+        self.inner.discard().await
+    }
+}
+
+#[async_trait::async_trait]
+impl arcbox_vm_driver::Prepare for SocketBoundHvDriver {
+    async fn prepare(
+        &self,
+        id: &VmId,
+        isolation: &arcbox_vm_driver::IsolationSpec,
+        runtime_dir: &std::path::Path,
+    ) -> arcbox_vm_driver::Result<Box<dyn arcbox_vm_driver::PreparedVm>> {
+        std::fs::create_dir_all(runtime_dir)?;
+        let socket = runtime_dir.join("vmm.sock");
+        std::fs::write(&socket, b"live")?;
+        std::fs::write(runtime_dir.join("vmm.log"), b"log")?;
+        let inner = self
+            .0
+            .prepare()
+            .unwrap()
+            .prepare(id, isolation, runtime_dir)
+            .await?;
+        Ok(Box::new(SocketBoundPrepared { inner, socket }))
+    }
+}
+
+#[async_trait::async_trait]
+impl arcbox_vm_driver::VmDriver for SocketBoundHvDriver {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        self.0.capabilities()
+    }
+
+    async fn boot(
+        &self,
+        spec: arcbox_vm_driver::VmSpec,
+        runtime_dir: &std::path::Path,
+    ) -> arcbox_vm_driver::Result<Box<dyn arcbox_vm_driver::VmHandle>> {
+        self.0.boot(spec, runtime_dir).await
+    }
+
+    async fn restore(
+        &self,
+        image: &arcbox_vm_driver::CheckpointImage,
+        spec: arcbox_vm_driver::RestoreSpec,
+        runtime_dir: &std::path::Path,
+    ) -> arcbox_vm_driver::Result<Box<dyn arcbox_vm_driver::VmHandle>> {
+        self.0.restore(image, spec, runtime_dir).await
+    }
+
+    fn adopt(&self) -> Option<&dyn arcbox_vm_driver::Adopt> {
+        self.0.adopt()
+    }
+
+    fn prepare(&self) -> Option<&dyn arcbox_vm_driver::Prepare> {
+        Some(self)
+    }
+}
+
+async fn await_pool_slot(
+    sandboxes_dir: &std::path::Path,
+    exclude: Option<&str>,
+) -> (String, std::path::PathBuf) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(entries) = std::fs::read_dir(sandboxes_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("pool-") || exclude == Some(name.as_str()) {
+                    continue;
+                }
+                let path = entry.path();
+                let staged_ok =
+                    std::fs::metadata(path.join("staged/rootfs.ext4")).is_ok_and(|m| m.len() == 6);
+                if path.join("vmm.sock").exists() && staged_ok {
+                    // Allow the background `pool.offer` right after staging to publish.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    return (name, path);
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "warm pool slot did not appear under {}",
+            sandboxes_dir.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// End-to-end HV warm-pool regression test: claiming a pre-warmed slot with a
+/// live `vmm.sock` preserves the socket across restore, `remove_computer`
+/// cleans up the adopted `sandboxes/pool-*` dir, and a broken slot whose
+/// `vmm.sock` is missing transparently falls back to a fresh cold prepare.
+#[tokio::test]
+async fn hv_warm_pool_preserves_socket_cleans_on_remove_and_falls_back_when_stale() {
+    let dir = tempfile::Builder::new()
+        .prefix("abx")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::write(dir.path().join("k"), b"kernel").unwrap();
+    std::fs::write(dir.path().join("r.ext4"), b"rootfs").unwrap();
+
+    let mut config = arcbox_computer_runtime::RuntimeConfig::default();
+    config.firecracker.data_dir = dir.path().to_string_lossy().into_owned();
+    config.firecracker.dmsetup_candidates = Some(Vec::new());
+    config.firecracker.pool_size = 1;
+    config.defaults.kernel = dir.path().join("k").to_string_lossy().into_owned();
+    config.defaults.rootfs = dir.path().join("r.ext4").to_string_lossy().into_owned();
+
+    let inner_driver = hv_driver();
+    let agent = arcbox_computer_runtime::testkit::agent::FakeAgentFactory::new();
+    let mut env = arcbox_computer_runtime::testkit::fake_environment(&config).unwrap();
+    env.driver = Arc::new(SocketBoundHvDriver(inner_driver.clone()));
+    env.agent = Arc::new(agent);
+    let manager =
+        arcbox_computer_runtime::ComputerManager::new_at(config, env, Placement::host(BUILD))
+            .unwrap()
+            .into_shared();
+
+    let mut events = manager.subscribe_events();
+    let (origin, _) = manager
+        .create_computer(ComputerSpec {
+            id: Some("origin".into()),
+            ..ComputerSpec::default()
+        })
+        .await
+        .unwrap();
+    support::await_action(&mut events, &origin, action::READY).await;
+    let snap = manager
+        .checkpoint_computer(&origin, "pool-snap".into(), HashMap::new())
+        .await
+        .unwrap();
+
+    // First restore populates the warm pool in the background.
+    let (c1, _) = manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("clone-1".into()),
+            snapshot_id: snap.snapshot_id.clone(),
+            network_override: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.inspect_computer(&c1).unwrap().state,
+        ComputerState::Ready
+    );
+
+    let sandboxes_dir = dir.path().join("sandboxes");
+    let (pool_1, pool_1_dir) = await_pool_slot(&sandboxes_dir, None).await;
+
+    // Second restore claims `pool_1`, preserving its live `vmm.sock`.
+    let (c2, _) = manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("clone-2".into()),
+            snapshot_id: snap.snapshot_id.clone(),
+            network_override: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.inspect_computer(&c2).unwrap().state,
+        ComputerState::Ready
+    );
+    assert!(
+        inner_driver
+            .restored_vms()
+            .contains(&VmId::new(&pool_1).unwrap()),
+        "clone-2 must have claimed pre-warmed slot {pool_1}"
+    );
+    assert!(pool_1_dir.join("vmm.sock").exists());
+    assert!(!pool_1_dir.join("state.json").exists());
+
+    // Removing `clone-2` cleans both `sandboxes/clone-2` and `sandboxes/pool_1`.
+    manager.remove_computer(&c2, false).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while manager.inspect_computer(&c2).is_ok() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!sandboxes_dir.join("clone-2").exists());
+    assert!(
+        !pool_1_dir.exists(),
+        "adopted pool slot dir {pool_1} must be removed on rm"
+    );
+
+    // Wait for the refill slot, break its `vmm.sock`, and verify cold fallback.
+    let (_pool_2, pool_2_dir) = await_pool_slot(&sandboxes_dir, Some(&pool_1)).await;
+    std::fs::remove_file(pool_2_dir.join("vmm.sock")).unwrap();
+
+    let (c3, _) = manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("clone-3".into()),
+            snapshot_id: snap.snapshot_id,
+            network_override: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.inspect_computer(&c3).unwrap().state,
+        ComputerState::Ready
+    );
+    assert!(
+        inner_driver
+            .restored_vms()
+            .contains(&VmId::new("clone-3").unwrap()),
+        "broken pool slot must fall back cleanly to cold prepare under clone-3"
+    );
+    assert!(
+        !pool_2_dir.exists(),
+        "broken pool slot dir must be cleaned up during fallback"
+    );
+    manager.shutdown().await;
+}
