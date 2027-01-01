@@ -6,10 +6,10 @@ use tempfile::TempDir;
 
 use crate::DaxMapper;
 use crate::fuse::{
-    FUSE_NO_FH, FUSE_SETUPMAPPING_FLAG_READ, FUSE_SETUPMAPPING_FLAG_WRITE, FuseBatchForgetIn,
-    FuseDirent, FuseEntryOut, FuseForgetOne, FuseGetxattrIn, FuseGetxattrOut, FuseInHeader,
-    FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader, FuseReadIn, FuseSetupMappingIn,
-    FuseSetxattrIn, open_flags,
+    FATTR_FH, FATTR_SIZE, FUSE_NO_FH, FUSE_SETUPMAPPING_FLAG_READ, FUSE_SETUPMAPPING_FLAG_WRITE,
+    FuseBatchForgetIn, FuseDirent, FuseEntryOut, FuseForgetOne, FuseGetxattrIn, FuseGetxattrOut,
+    FuseInHeader, FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader, FuseReadIn, FuseSetattrIn,
+    FuseSetupMappingIn, FuseSetxattrIn, open_flags,
 };
 use crate::passthrough::PassthroughFs;
 
@@ -364,4 +364,53 @@ fn xattr_lifecycle_and_readdirplus_reverse_index_coherence() {
 
     fs.forget(ino, 2);
     assert!(fs.getattr(ino).is_err());
+}
+
+#[test]
+fn fuse_setattr_fattr_fh_ftruncate_honors_handle_writability_on_0444_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let p = temp.path().join("ftrunc.bin");
+    std::fs::write(&p, b"0123456789").unwrap();
+
+    let fs = Arc::new(PassthroughFs::new(temp.path()).unwrap());
+    let d = FuseDispatcher::new(fs, DispatcherConfig::default());
+    let ino = lookup_ino(&d, b"ftrunc.bin\0");
+    let rw_fh = open_fh(&d, ino, open_flags::O_RDWR);
+    let ro_fh = open_fh(&d, ino, 0);
+
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    // SAFETY: FuseSetattrIn is an all-integer repr(C) struct valid when zeroed.
+    let mut trunc_rw: FuseSetattrIn = unsafe { std::mem::zeroed() };
+    trunc_rw.valid = FATTR_SIZE | FATTR_FH;
+    trunc_rw.fh = rw_fh;
+    trunc_rw.size = 5;
+    assert_eq!(
+        send_err(&d, FuseOpcode::Setattr, ino, Some(&trunc_rw), &[]),
+        0
+    );
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), 5);
+
+    d.dispatch(&make_req(
+        FuseOpcode::Release,
+        ino,
+        Some(&crate::fuse::FuseReleaseIn {
+            fh: rw_fh,
+            flags: 0,
+            release_flags: 0,
+            lock_owner: 0,
+        }),
+        &[],
+    ))
+    .unwrap();
+
+    let mut trunc_ro = trunc_rw;
+    trunc_ro.fh = ro_fh;
+    trunc_ro.size = 2;
+    assert_eq!(
+        send_err(&d, FuseOpcode::Setattr, ino, Some(&trunc_ro), &[]),
+        -libc::EACCES
+    );
 }

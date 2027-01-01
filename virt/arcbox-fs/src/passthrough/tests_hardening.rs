@@ -310,3 +310,167 @@ fn forget_evicts_zero_ref_inodes_resists_u64_max_dos_and_keeps_hardlinks() {
         w.join().unwrap();
     }
 }
+
+#[test]
+fn setattr_truncate_requires_writable_handle_on_0444_and_chmod_0000_recovers() {
+    let temp = TempDir::new().unwrap();
+    let fs = PassthroughFs::new(temp.path()).unwrap();
+
+    let (ino, _, rw_fh) = fs
+        .create(
+            PassthroughFs::ROOT_INODE,
+            OsStr::new("ro_mode.txt"),
+            0o644,
+            O_RDWR,
+        )
+        .unwrap();
+    fs.write(rw_fh, 0, b"0123456789", 0).unwrap();
+
+    // Open multiple O_RDONLY handles so hash iteration contains non-writable fds.
+    let mut ro_fhs = Vec::new();
+    for _ in 0..12 {
+        ro_fhs.push(fs.open(ino, 0).unwrap());
+    }
+
+    // Chmod 0o444 while rw_fh is still open: truncate must select the writable handle,
+    // never failing with EINVAL on an O_RDONLY fd.
+    fs.setattr(ino, Some(0o444), None, None, None, None, None)
+        .unwrap();
+    assert_eq!(
+        fs.setattr(ino, None, None, None, Some(6), None, None)
+            .unwrap()
+            .size,
+        6
+    );
+    assert_eq!(
+        fs.setattr_with_handle(ino, Some(rw_fh), None, None, None, Some(4), None, None)
+            .unwrap()
+            .size,
+        4
+    );
+
+    // Once the writable handle is closed, truncate on 0o444 with only O_RDONLY handles
+    // open must fail with EACCES (not EINVAL).
+    fs.release(rw_fh).unwrap();
+    assert_eq!(
+        fs.setattr(ino, None, None, None, Some(2), None, None)
+            .unwrap_err()
+            .to_errno(),
+        libc::EACCES
+    );
+    assert_eq!(
+        fs.setattr_with_handle(ino, Some(ro_fhs[0]), None, None, None, Some(2), None, None)
+            .unwrap_err()
+            .to_errno(),
+        libc::EACCES
+    );
+    for fh in ro_fhs {
+        fs.release(fh).unwrap();
+    }
+
+    // Chmod 0o000 -> 0o644 round-trips cleanly even when O_RDONLY cannot open the file.
+    assert_eq!(
+        fs.setattr(ino, Some(0o000), None, None, None, None, None)
+            .unwrap()
+            .mode
+            & 0o777,
+        0o000
+    );
+    assert_eq!(
+        fs.setattr(ino, Some(0o644), None, None, None, None, None)
+            .unwrap()
+            .mode
+            & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn rename_preserves_same_inode_hardlinks_cross_exchange_links_and_invalidates_neg_prefix() {
+    let temp = TempDir::new().unwrap();
+    let fs = PassthroughFs::new(temp.path()).unwrap();
+
+    // 1. POSIX same-inode hardlink rename("h1", "h2") is a no-op keeping both links live.
+    let (h_ino, _, h_fh) = fs
+        .create(PassthroughFs::ROOT_INODE, OsStr::new("h1"), 0o644, O_RDWR)
+        .unwrap();
+    fs.write(h_fh, 0, b"hard", 0).unwrap();
+    fs.release(h_fh).unwrap();
+    fs.link(h_ino, PassthroughFs::ROOT_INODE, OsStr::new("h2"))
+        .unwrap();
+    fs.rename(
+        PassthroughFs::ROOT_INODE,
+        OsStr::new("h1"),
+        PassthroughFs::ROOT_INODE,
+        OsStr::new("h2"),
+        0,
+    )
+    .unwrap();
+    assert!(temp.path().join("h1").exists() && temp.path().join("h2").exists());
+    fs.unlink(PassthroughFs::ROOT_INODE, OsStr::new("h2"))
+        .unwrap();
+    let rfh = fs.open(h_ino, 0).unwrap();
+    assert_eq!(fs.read(rfh, 0, 16).unwrap(), b"hard");
+    fs.release(rfh).unwrap();
+
+    // 2. RENAME_EXCHANGE with hardlinks of the same inode in both subtrees keeps both paths.
+    let (d1, _) = fs
+        .mkdir(PassthroughFs::ROOT_INODE, OsStr::new("d1"), 0o755)
+        .unwrap();
+    let (d2, _) = fs
+        .mkdir(PassthroughFs::ROOT_INODE, OsStr::new("d2"), 0o755)
+        .unwrap();
+    let (shared, _, sfh) = fs.create(d1, OsStr::new("s.txt"), 0o644, O_RDWR).unwrap();
+    fs.write(sfh, 0, b"both", 0).unwrap();
+    fs.release(sfh).unwrap();
+    fs.link(shared, d2, OsStr::new("s.txt")).unwrap();
+
+    fs.rename(
+        PassthroughFs::ROOT_INODE,
+        OsStr::new("d1"),
+        PassthroughFs::ROOT_INODE,
+        OsStr::new("d2"),
+        RENAME_EXCHANGE,
+    )
+    .unwrap();
+    fs.unlink(d1, OsStr::new("s.txt")).unwrap();
+    let sfh2 = fs.open(shared, 0).unwrap();
+    assert_eq!(fs.read(sfh2, 0, 16).unwrap(), b"both");
+    fs.release(sfh2).unwrap();
+
+    // 3. Descendant NegativeCache entries under destination are invalidated on directory rename.
+    let (dst, _) = fs
+        .mkdir(PassthroughFs::ROOT_INODE, OsStr::new("dst"), 0o755)
+        .unwrap();
+    assert!(fs.lookup(dst, OsStr::new("appear.txt")).is_err());
+    let (stg, _) = fs
+        .mkdir(PassthroughFs::ROOT_INODE, OsStr::new("stg"), 0o755)
+        .unwrap();
+    let (_, _, afh) = fs
+        .create(stg, OsStr::new("appear.txt"), 0o644, O_RDWR)
+        .unwrap();
+    fs.write(afh, 0, b"fresh", 0).unwrap();
+    fs.release(afh).unwrap();
+    fs.rmdir(PassthroughFs::ROOT_INODE, OsStr::new("dst"))
+        .unwrap();
+    fs.rename(
+        PassthroughFs::ROOT_INODE,
+        OsStr::new("stg"),
+        PassthroughFs::ROOT_INODE,
+        OsStr::new("dst"),
+        0,
+    )
+    .unwrap();
+    let (new_dst, _) = fs
+        .lookup(PassthroughFs::ROOT_INODE, OsStr::new("dst"))
+        .unwrap();
+    assert!(
+        fs.lookup(new_dst, OsStr::new("appear.txt")).is_ok(),
+        "stale negative cache descendant must be invalidated on rename"
+    );
+
+    fs.end_session().unwrap();
+    if let Some(cache) = fs.negative_cache() {
+        assert!(cache.is_empty());
+    }
+}
