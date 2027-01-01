@@ -157,6 +157,10 @@ pub(crate) const TCP_MIN_MSS: u16 = 536;
 /// >50 Gbps single-stream throughput across virtio/utun links.
 pub const HONORED_WINDOW_CAP: u32 = 2 * 1024 * 1024;
 
+/// Maximum payload bytes re-emitted in one standard-MTU RTO retransmission.
+/// Remaining unACKed bytes continue via NewReno partial-ACK recovery.
+pub(crate) const RTO_RETRANSMIT_MAX_BYTES: usize = 64 * 1024;
+
 /// Initial retransmission timeout for unACKed download bytes; doubles per
 /// retransmission up to [`MAX_RTO`]. Local RTTs are sub-millisecond, so
 /// 200 ms only ever fires on actual loss, not reordering.
@@ -418,9 +422,15 @@ pub(super) struct FastPathConn {
     /// Consecutive duplicate ACKs at the same `guest_acked` while data is
     /// in flight — three trigger fast retransmit.
     dup_acks: u8,
-    /// Set by the intercept when the dup-ACK threshold fires; consumed by
-    /// the next poll pass.
+    /// Set by the intercept when the dup-ACK threshold or a NewReno partial
+    /// ACK fires; consumed by the next poll pass.
     fast_retransmit: bool,
+    /// RFC 6582 NewReno recovery target (`our_seq` at recovery entry).
+    fast_recovery_until: Option<u32>,
+    /// `guest_acked` cursor for which the current recovery step already emitted.
+    retx_base: u32,
+    /// Sequence number past the bytes emitted by the last recovery step.
+    retx_sent_to: u32,
     /// Sequence number of our FIN when `host_eof` (the FIN needs
     /// retransmission too — a lost FIN wedges the close the same way).
     fin_seq: Option<u32>,

@@ -104,15 +104,89 @@ async fn polled_rto_retransmit_splits_large_in_flight() {
     assert_covers_in_bounded_frames(&bridge.poll_fast_path(), 1, IN_FLIGHT);
 }
 
-#[tokio::test]
-async fn polled_fast_retransmit_splits_large_in_flight() {
-    let dst_ip = Ipv4Addr::new(198, 18, 31, 2);
-    let (mut bridge, _key, _server) = polled_flow_in_flight(40301, dst_ip).await;
+fn assert_newreno_large_frame_recovery(
+    bridge: &mut TcpBridge,
+    key: &SynFlowKey,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    guest_seq: u32,
+    base_ack: u32,
+) {
     for _ in 0..3 {
-        let dup = make_guest_segment((40301, dst_ip, 443), 1, 1, 65535, 0x10, &[]);
+        let dup = make_guest_segment(
+            (src_port, dst_ip, 443),
+            guest_seq,
+            base_ack,
+            65535,
+            0x10,
+            &[],
+        );
         bridge.try_fast_path_intercept(&dup).expect("intercepted");
     }
-    assert_covers_in_bounded_frames(&bridge.poll_fast_path(), 1, IN_FLIGHT);
+    let first = bridge.poll_fast_path();
+    assert_eq!(first.len(), 1);
+    assert_eq!(tcp_seq_of(&first[0]), base_ack);
+    assert_eq!(
+        tcp_payload_len(&first[0]),
+        super::super::LARGE_FRAME_MAX_PAYLOAD
+    );
+    assert_eq!(bridge.fast_path_conns[key].rto, super::super::INITIAL_RTO);
+
+    // Further dup-ACKs from the same flight must not re-trigger storms or back off RTO.
+    for _ in 0..12 {
+        let dup = make_guest_segment(
+            (src_port, dst_ip, 443),
+            guest_seq,
+            base_ack,
+            65535,
+            0x10,
+            &[],
+        );
+        bridge.try_fast_path_intercept(&dup).expect("intercepted");
+    }
+    assert!(bridge.poll_fast_path().is_empty());
+    assert_eq!(bridge.fast_path_conns[key].rto, super::super::INITIAL_RTO);
+
+    // NewReno partial ACK immediately repairs the next missing chunk.
+    let next_seq = base_ack + super::super::LARGE_FRAME_MAX_PAYLOAD as u32;
+    let partial = make_guest_segment(
+        (src_port, dst_ip, 443),
+        guest_seq,
+        next_seq,
+        65535,
+        0x10,
+        &[],
+    );
+    bridge
+        .try_fast_path_intercept(&partial)
+        .expect("intercepted");
+    let second = bridge.poll_fast_path();
+    assert_eq!(second.len(), 1);
+    assert_eq!(tcp_seq_of(&second[0]), next_seq);
+    assert_eq!(
+        tcp_payload_len(&second[0]),
+        super::super::LARGE_FRAME_MAX_PAYLOAD
+    );
+
+    // Full recovery ACK exits fast recovery cleanly.
+    let full = make_guest_segment(
+        (src_port, dst_ip, 443),
+        guest_seq,
+        base_ack + IN_FLIGHT as u32,
+        65535,
+        0x10,
+        &[],
+    );
+    bridge.try_fast_path_intercept(&full).expect("intercepted");
+    assert!(bridge.poll_fast_path().is_empty());
+    assert!(bridge.fast_path_conns[key].fast_recovery_until.is_none());
+}
+
+#[tokio::test]
+async fn polled_fast_retransmit_uses_newreno_without_rto_backoff() {
+    let dst_ip = Ipv4Addr::new(198, 18, 31, 2);
+    let (mut bridge, key, _server) = polled_flow_in_flight(40301, dst_ip).await;
+    assert_newreno_large_frame_recovery(&mut bridge, &key, 40301, dst_ip, 1, 1);
 }
 
 /// Promotes an inline-owned large-frame flow and has the owner put
@@ -159,12 +233,104 @@ async fn inline_rto_retransmit_splits_large_in_flight() {
 }
 
 #[tokio::test]
-async fn inline_fast_retransmit_splits_large_in_flight() {
+async fn inline_fast_retransmit_uses_newreno_without_rto_backoff() {
     let dst_ip = Ipv4Addr::new(198, 18, 31, 4);
-    let (mut bridge, _promoted, _key) = inline_flow_in_flight(40303, dst_ip).await;
-    for _ in 0..3 {
-        let dup = make_guest_segment((40303, dst_ip, 443), 2000, 1000, 65535, 0x10, &[]);
-        bridge.try_fast_path_intercept(&dup);
+    let (mut bridge, _promoted, key) = inline_flow_in_flight(40303, dst_ip).await;
+    assert_newreno_large_frame_recovery(&mut bridge, &key, 40303, dst_ip, 2000, 1000);
+}
+
+#[tokio::test]
+async fn standard_mtu_stale_fast_retransmit_cleared_by_advancing_ack_and_rto_capped() {
+    let dst_ip = Ipv4Addr::new(198, 18, 32, 2);
+    let mut bridge = TcpBridge::new(GW_IP);
+    bridge.set_fast_path_macs(GW_MAC, GUEST_MAC);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, accepted) = tokio::join!(
+        tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let (mut server, _) = accepted.unwrap();
+    let key = SynFlowKey {
+        src_ip: GUEST_IP,
+        src_port: 41100,
+        dst_ip: dst_ip.into(),
+        dst_port: 443,
+    };
+    bridge.promote_to_fast_path(
+        key,
+        client.unwrap().into_std().unwrap(),
+        large_window_init(1, 1, 1460),
+    );
+
+    server.write_all(&vec![0x77; IN_FLIGHT]).await.unwrap();
+    let mut sent = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while sent < IN_FLIGHT && std::time::Instant::now() < deadline {
+        sent += bridge
+            .poll_fast_path()
+            .iter()
+            .map(|f| tcp_payload_len(f))
+            .sum::<usize>();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
-    assert_covers_in_bounded_frames(&bridge.poll_fast_path(), 1000, IN_FLIGHT);
+    assert_eq!(sent, IN_FLIGHT);
+
+    for _ in 0..3 {
+        let dup = make_guest_segment((41100, dst_ip, 443), 1, 1, 65535, 0x10, &[]);
+        bridge.try_fast_path_intercept(&dup).expect("intercepted");
+    }
+    let healed = make_guest_segment(
+        (41100, dst_ip, 443),
+        1,
+        1 + IN_FLIGHT as u32,
+        65535,
+        0x10,
+        &[],
+    );
+    bridge
+        .try_fast_path_intercept(&healed)
+        .expect("intercepted");
+    assert!(bridge.poll_fast_path().is_empty());
+
+    server.write_all(&vec![0x88; IN_FLIGHT]).await.unwrap();
+    let base = 1 + IN_FLIGHT as u32;
+    let mut sent2 = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while sent2 < IN_FLIGHT && std::time::Instant::now() < deadline {
+        sent2 += bridge
+            .poll_fast_path()
+            .iter()
+            .map(|f| tcp_payload_len(f))
+            .sum::<usize>();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(sent2, IN_FLIGHT);
+
+    backdate_rto_clock(&mut bridge, &key);
+    let rto_frames = bridge.poll_fast_path();
+    let rto_bytes: usize = rto_frames.iter().map(|f| tcp_payload_len(f)).sum();
+    assert_eq!(rto_bytes, super::super::RTO_RETRANSMIT_MAX_BYTES);
+    assert_eq!(
+        bridge.fast_path_conns[&key].rto,
+        super::super::INITIAL_RTO * 2
+    );
+
+    let partial = make_guest_segment(
+        (41100, dst_ip, 443),
+        1,
+        base + rto_bytes as u32,
+        65535,
+        0x10,
+        &[],
+    );
+    bridge
+        .try_fast_path_intercept(&partial)
+        .expect("intercepted");
+    let next_frames = bridge.poll_fast_path();
+    assert_eq!(next_frames.len(), 2);
+    assert_eq!(tcp_seq_of(&next_frames[0]), base + rto_bytes as u32);
+    assert_eq!(tcp_payload_len(&next_frames[0]), 1460);
+    assert_eq!(tcp_seq_of(&next_frames[1]), base + rto_bytes as u32 + 1460);
+    assert_eq!(tcp_payload_len(&next_frames[1]), 1460);
 }

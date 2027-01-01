@@ -1,4 +1,4 @@
-use super::segmentation::{FrameCtx, emit_data_frames};
+use super::segmentation::{FrameCtx, emit_data_frames, segment_payload_len};
 use super::{FastPathConn, SynFlowKey, TcpBridge};
 
 /// Returns `true` if `a >= b` in 32-bit modular TCP sequence space.
@@ -7,7 +7,76 @@ fn seq_ge(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) < 0x8000_0000
 }
 
+/// Returns `true` if `a > b` in 32-bit modular TCP sequence space.
+#[inline]
+fn seq_gt(a: u32, b: u32) -> bool {
+    a != b && seq_ge(a, b)
+}
+
 impl FastPathConn {
+    fn recovery_max_bytes(&self, ctx: &FrameCtx, is_fast: bool) -> usize {
+        let is_gso_v4 = ctx.large_frames
+            && self.remote_ip.is_ipv4()
+            && self.guest_ip.is_ipv4()
+            && self.peer_mss >= super::GSO_SEGMENT_MSS;
+        if is_fast {
+            if is_gso_v4 {
+                super::LARGE_FRAME_MAX_PAYLOAD
+            } else {
+                // Two MSS segments clear Linux's delayed-ACK threshold even when
+                // the guest OOO queue is empty (e.g. after a capped RTO).
+                segment_payload_len(ctx, self).saturating_mul(2)
+            }
+        } else if is_gso_v4 {
+            usize::MAX
+        } else {
+            super::RTO_RETRANSMIT_MAX_BYTES
+        }
+    }
+
+    /// Commits recovery state after [`Self::emit_recovery_frames`].
+    /// Fast retransmits preserve `rto` (RFC 6298 §5.5); only RTO timeouts double it.
+    fn finish_recovery_step(
+        &mut self,
+        acked: u32,
+        sent: u32,
+        emitted: usize,
+        emitted_fin: bool,
+        is_fast: bool,
+        now: std::time::Instant,
+    ) {
+        if emitted == 0 && !emitted_fin {
+            return;
+        }
+        tracing::debug!(
+            "Fast path{} retransmit {}:{} → {}:{} ({} bytes{} from seq={acked}, in_flight={}, cause={}, rto={:?})",
+            if self.inline_owned { " inline" } else { "" },
+            self.remote_ip,
+            self.remote_port,
+            self.guest_ip,
+            self.guest_port,
+            emitted,
+            if emitted_fin { "+FIN" } else { "" },
+            sent.wrapping_sub(acked),
+            if is_fast { "dup-acks" } else { "rto" },
+            self.rto,
+        );
+        let new_sent_to = acked
+            .wrapping_add(emitted as u32)
+            .wrapping_add(u32::from(emitted_fin));
+        self.retx_base = acked;
+        self.retx_sent_to = new_sent_to;
+        if is_fast {
+            self.fast_recovery_until.get_or_insert(sent);
+        } else {
+            self.rto = (self.rto * 2).min(super::MAX_RTO);
+            self.fast_recovery_until = seq_gt(sent, new_sent_to).then_some(sent);
+        }
+        self.fast_retransmit = false;
+        self.dup_acks = 0;
+        self.retransmits += 1;
+        self.last_progress = now;
+    }
     /// Emits recovery frames from `buf` starting at `acked` (capped by
     /// `max_bytes` and committed `our_seq`), plus our FIN when reached.
     #[allow(clippy::too_many_arguments)]
@@ -133,8 +202,7 @@ impl TcpBridge {
             // and move retransmit_seq beyond our_seq, so those bytes could
             // never be retransmitted — the flow would truncate or wedge.
             let sent = conn.our_seq.load(std::sync::atomic::Ordering::Relaxed);
-            let beyond_sent =
-                guest_ack.wrapping_sub(sent) != 0 && guest_ack.wrapping_sub(sent) < 0x8000_0000;
+            let beyond_sent = seq_gt(guest_ack, sent);
             if advance < 0x8000_0000 && !beyond_sent {
                 let prev_win = conn.guest_window.load(std::sync::atomic::Ordering::Relaxed);
                 let scaled_win = u32::from(tcp.window()) << conn.guest_wscale;
@@ -142,15 +210,35 @@ impl TcpBridge {
                 // suggestion) would obscure that this is a flag test.
                 let plain_ack = flags & (0x01 | 0x02 | 0x04) == 0;
                 if advance == 0 && payload_len == 0 && plain_ack && scaled_win == prev_win {
-                    let in_flight = sent.wrapping_sub(guest_ack);
-                    if in_flight > 0 && in_flight < 0x8000_0000 {
-                        conn.dup_acks = conn.dup_acks.saturating_add(1);
-                        if conn.dup_acks >= 3 {
-                            conn.fast_retransmit = true;
+                    if seq_gt(sent, guest_ack) {
+                        // RFC 6582 NewReno: trigger fast retransmit once per
+                        // hole so stale dup-ACKs from the same flight cannot
+                        // cause Go-Back-N storms or back off RTO.
+                        let already_recovering_hole = conn.fast_recovery_until.is_some()
+                            && !seq_gt(guest_ack, conn.retx_base);
+                        if !already_recovering_hole {
+                            conn.dup_acks = conn.dup_acks.saturating_add(1);
+                            if conn.dup_acks == 3 {
+                                conn.fast_retransmit = true;
+                                conn.fast_recovery_until.get_or_insert(sent);
+                                conn.retx_base = guest_ack;
+                                conn.retx_sent_to = guest_ack;
+                            }
                         }
                     }
                 } else if advance > 0 {
                     conn.dup_acks = 0;
+                    if let Some(recover) = conn.fast_recovery_until {
+                        if seq_ge(guest_ack, recover) {
+                            conn.fast_recovery_until = None;
+                            conn.fast_retransmit = false;
+                        } else if seq_ge(guest_ack, conn.retx_sent_to) {
+                            // RFC 6582 §3.2 partial ACK: repair next hole immediately.
+                            conn.fast_retransmit = true;
+                        }
+                    } else {
+                        conn.fast_retransmit = false;
+                    }
                 }
                 conn.guest_acked
                     .store(guest_ack, std::sync::atomic::Ordering::Release);
@@ -503,42 +591,34 @@ impl TcpBridge {
                     if !nothing_in_flight {
                         let timed_out = now.duration_since(conn.last_progress) >= conn.rto;
                         if conn.fast_retransmit || timed_out {
+                            let is_fast = conn.fast_retransmit;
                             let ring_base = *base;
-                            let _ = conn.emit_recovery_frames(
+                            let max_bytes = conn.recovery_max_bytes(&ctx, is_fast);
+                            let (emitted, emitted_fin) = conn.emit_recovery_frames(
                                 &ctx,
                                 ring_buf,
                                 ring_base,
                                 fin_seq,
                                 acked,
                                 sent,
-                                usize::MAX,
+                                max_bytes,
                                 &mut frames,
                             );
-                            tracing::debug!(
-                                "Fast path inline retransmit {}:{} → {}:{} ({} bytes from seq={acked}, cause={}, rto={:?})",
-                                conn.remote_ip,
-                                conn.remote_port,
-                                conn.guest_ip,
-                                conn.guest_port,
-                                in_flight,
-                                if conn.fast_retransmit {
-                                    "dup-acks"
-                                } else {
-                                    "rto"
-                                },
-                                conn.rto,
+                            conn.finish_recovery_step(
+                                acked,
+                                sent,
+                                emitted,
+                                emitted_fin,
+                                is_fast,
+                                now,
                             );
-                            conn.fast_retransmit = false;
-                            conn.dup_acks = 0;
-                            conn.retransmits += 1;
-                            conn.last_progress = now;
-                            conn.rto = (conn.rto * 2).min(super::MAX_RTO);
                         }
                     } else {
                         // Nothing in flight — keep the RTO clock parked so
                         // the next send starts a fresh timeout window.
                         conn.last_progress = now;
                         conn.fast_retransmit = false;
+                        conn.fast_recovery_until = None;
                     }
                 }
                 if let Some(fin_at) = conn.guest_fin_at {
@@ -686,44 +766,29 @@ impl TcpBridge {
             if in_flight > 0 && in_flight < 0x8000_0000 {
                 let timed_out = now.duration_since(conn.last_progress) >= conn.rto;
                 if conn.fast_retransmit || timed_out {
-                    let _ = conn.emit_recovery_frames(
+                    let is_fast = conn.fast_retransmit;
+                    let max_bytes = conn.recovery_max_bytes(&ctx, is_fast);
+                    let (emitted, emitted_fin) = conn.emit_recovery_frames(
                         &ctx,
                         &conn.retransmit_buf,
                         conn.retransmit_seq,
                         conn.fin_seq,
                         acked,
                         sent,
-                        usize::MAX,
+                        max_bytes,
                         &mut frames,
                     );
-                    tracing::debug!(
-                        "Fast path retransmit {}:{} → {}:{} ({} bytes from seq={acked}, cause={}, rto={:?})",
-                        conn.remote_ip,
-                        conn.remote_port,
-                        conn.guest_ip,
-                        conn.guest_port,
-                        in_flight,
-                        if conn.fast_retransmit {
-                            "dup-acks"
-                        } else {
-                            "rto"
-                        },
-                        conn.rto,
-                    );
-                    conn.fast_retransmit = false;
-                    conn.dup_acks = 0;
-                    conn.retransmits += 1;
-                    conn.last_progress = now;
-                    conn.rto = (conn.rto * 2).min(super::MAX_RTO);
+                    conn.finish_recovery_step(acked, sent, emitted, emitted_fin, is_fast, now);
                 }
             } else {
                 // Nothing in flight — keep the RTO clock parked so the next
                 // send starts a fresh timeout window.
                 conn.last_progress = now;
                 conn.fast_retransmit = false;
+                conn.fast_recovery_until = None;
             }
 
-            if conn.host_eof {
+            if conn.host_eof || conn.fast_recovery_until.is_some() {
                 continue;
             }
 

@@ -34,10 +34,10 @@ pub(super) fn segment_payload_len(ctx: &FrameCtx, conn: &FastPathConn) -> usize 
 /// IPv4 GSO-style frames of at most [`LARGE_FRAME_MAX_PAYLOAD`] bytes when
 /// enabled and the peer accepts 1460-byte segments, MSS-clamped segmentation
 /// otherwise (each emitted IP packet must fit every link on the path — e.g. a
-/// 1500-MTU docker bridge behind a 4000-MTU eth0). Retransmissions pass every
-/// in-flight byte (up to the honored window) in one call, so the split here is
-/// what keeps each frame within its budget. Does NOT advance `conn.our_seq` —
-/// retransmissions re-emit already-consumed sequence space.
+/// 1500-MTU docker bridge behind a 4000-MTU eth0). Retransmissions pass
+/// bounded ranges in one call, so the split here is what keeps each frame
+/// within its budget. Does NOT advance `conn.our_seq` — retransmissions
+/// re-emit already-consumed sequence space.
 pub(super) fn emit_data_frames(
     ctx: &FrameCtx,
     conn: &FastPathConn,
