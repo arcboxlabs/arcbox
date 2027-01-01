@@ -341,3 +341,6 @@ pub fn handle_file_write(reader: &mut impl Read, writer: &mut impl Write, header
         Err(e) => send_err(writer, &path_err_payload("write", &req.path, &e)),
     }
 }
+
+#[cfg(test)]
+mod tests;

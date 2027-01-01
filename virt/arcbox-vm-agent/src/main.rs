@@ -393,10 +393,9 @@ mod agent {
         READY_PORT, StartCommand, WaitPortReq,
     };
     use arcbox_vm_proto::file::{
-        ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FILE_ACK, FILE_DATA, FILE_DONE,
-        FILE_ERR, FILE_EVENT, FILE_LIST, FILE_LIST_REQ, FILE_MKDIR_REQ, FILE_MOVE_REQ, FILE_PORT,
-        FILE_READ_REQ, FILE_REMOVE_REQ, FILE_STAT, FILE_STAT_REQ, FILE_WATCH_REQ, FILE_WRITE_REQ,
-        FileStatDto, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK, ListDirReq, MAX_FILE_SIZE,
+        FILE_ACK, FILE_ERR, FILE_EVENT, FILE_LIST, FILE_LIST_REQ, FILE_MKDIR_REQ, FILE_MOVE_REQ,
+        FILE_PORT, FILE_READ_REQ, FILE_REMOVE_REQ, FILE_STAT, FILE_STAT_REQ, FILE_WATCH_REQ,
+        FILE_WRITE_REQ, FileStatDto, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK, ListDirReq,
         MakeDirReq, MoveReq, RemoveReq, StatReq, WatchReq,
     };
 
@@ -791,123 +790,23 @@ mod agent {
         }
     }
 
-    #[derive(serde::Deserialize)]
-    struct WriteReq {
-        path: String,
-        #[serde(default)]
-        mode: u32,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct ReadReq {
-        path: String,
-    }
-
     fn handle_file_write(mut conn: VsockStream, header_payload: &[u8]) {
-        let req: WriteReq = match serde_json::from_slice(header_payload) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut conn,
-                    FILE_ERR,
-                    format!("parse WriteReq: {e}").as_bytes(),
-                );
-                return;
-            }
-        };
-        let mode = if req.mode == 0 { 0o644 } else { req.mode };
-
-        // Collect FILE_DATA chunks until FILE_DONE.
-        let mut data: Vec<u8> = Vec::new();
-        loop {
-            match read_frame(&mut conn) {
-                Ok((FILE_DATA, chunk)) => {
-                    data.extend_from_slice(&chunk);
-                    if data.len() > MAX_FILE_SIZE {
-                        let _ = write_frame(
-                            &mut conn,
-                            FILE_ERR,
-                            format!("file too large (>{} bytes)", MAX_FILE_SIZE).as_bytes(),
-                        );
-                        return;
-                    }
-                }
-                Ok((FILE_DONE, _)) => break,
-                Ok((other, _)) => {
-                    let _ = write_frame(
-                        &mut conn,
-                        FILE_ERR,
-                        format!("expected FILE_DATA/DONE, got 0x{other:02x}").as_bytes(),
-                    );
-                    return;
-                }
-                Err(e) => {
-                    let _ = write_frame(&mut conn, FILE_ERR, format!("read data: {e}").as_bytes());
-                    return;
-                }
-            }
-        }
-
-        let path = std::path::Path::new(&req.path);
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            let msg = path_err_payload("create dirs", &req.path, &e);
-            let _ = write_frame(&mut conn, FILE_ERR, msg.as_bytes());
+        // SAFETY: `conn.fd` is a live connected socket; `F_DUPFD_CLOEXEC`
+        // duplicates it with `FD_CLOEXEC` so `file_io::handle_file_write` can
+        // borrow separate Read and Write handles cleanly.
+        let write_fd = unsafe { libc::fcntl(conn.fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if write_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = write_frame(&mut conn, FILE_ERR, format!("dup vsock: {err}").as_bytes());
             return;
         }
-
-        use std::os::unix::fs::OpenOptionsExt;
-        let result = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(&data)
-            });
-
-        match result {
-            Ok(()) => {
-                let _ = write_frame(&mut conn, FILE_ACK, &[]);
-            }
-            Err(e) => {
-                let msg = path_err_payload("write", &req.path, &e);
-                let _ = write_frame(&mut conn, FILE_ERR, msg.as_bytes());
-            }
-        }
+        // SAFETY: `write_fd` is a freshly duplicated socket descriptor.
+        let mut writer = unsafe { VsockStream::from_raw_fd(write_fd) };
+        arcbox_vm_agent::file_io::handle_file_write(&mut conn, &mut writer, header_payload);
     }
 
     fn handle_file_read(mut conn: VsockStream, header_payload: &[u8]) {
-        let req: ReadReq = match serde_json::from_slice(header_payload) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut conn,
-                    FILE_ERR,
-                    format!("parse ReadReq: {e}").as_bytes(),
-                );
-                return;
-            }
-        };
-
-        let data = match std::fs::read(&req.path) {
-            Ok(d) => d,
-            Err(e) => {
-                let msg = path_err_payload("read", &req.path, &e);
-                let _ = write_frame(&mut conn, FILE_ERR, msg.as_bytes());
-                return;
-            }
-        };
-
-        for chunk in data.chunks(MAX_FRAME_SIZE) {
-            if write_frame(&mut conn, FILE_DATA, chunk).is_err() {
-                return;
-            }
-        }
-        let _ = write_frame(&mut conn, FILE_DONE, &[]);
+        arcbox_vm_agent::file_io::handle_file_read(&mut conn, header_payload);
     }
 
     /// Decode a JSON request payload, answering `FILE_ERR` on parse failure.
@@ -924,16 +823,8 @@ mod agent {
         }
     }
 
-    /// Format a file-op failure with the machine-readable errno prefix the
-    /// host maps onto typed errors (`decode_file_err`, in the
-    /// arcbox-computer-runtime vm-proto file client).
     fn path_err_payload(op: &str, path: &str, e: &std::io::Error) -> String {
-        match e.raw_os_error() {
-            Some(libc::ENOENT) => format!("{ERR_NOT_FOUND}{path}"),
-            Some(libc::ENOTDIR) => format!("{ERR_NOT_A_DIRECTORY}{path}"),
-            Some(libc::ENOTEMPTY) => format!("{ERR_NOT_EMPTY}{path}"),
-            _ => format!("{op} '{path}': {e}"),
-        }
+        arcbox_vm_agent::file_io::path_err_payload(op, path, e)
     }
 
     /// Stat one path without following symlinks (the wire contract reports
@@ -2215,14 +2106,17 @@ mod agent {
         }
 
         #[test]
-        fn read_of_a_directory_reports_the_fallback_message() {
+        fn read_of_a_directory_is_rejected_with_invalid_input() {
             let dir = tempfile::tempdir().unwrap();
             let (conn, mut host) = conn_pair();
             handle_file_read(conn, &path_req(dir.path()));
             let (ty, payload) = read_frame(&mut host).unwrap();
             assert_eq!(ty, FILE_ERR);
             let msg = std::str::from_utf8(&payload).unwrap();
-            assert!(msg.starts_with("read '"), "unexpected payload: {msg}");
+            assert!(
+                msg.starts_with(arcbox_vm_proto::file::ERR_INVALID_INPUT),
+                "unexpected payload: {msg}"
+            );
         }
 
         #[test]
