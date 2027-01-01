@@ -67,4 +67,29 @@ mod tests {
             TemplateDefaults::decode_from_slice(&bytes).expect("decode buffa TemplateDefaults");
         assert_eq!(decoded.network.as_option(), Some(&net));
     }
+
+    #[test]
+    fn inject_container_ca_round_trip() {
+        use crate::v1::{InjectContainerCaRequest, InjectContainerCaResponse};
+
+        let req = InjectContainerCaRequest {
+            container_id: "ctr-123".into(),
+            ca_pem: "pem".into(),
+            ca_fingerprint: "sha256:0123".into(),
+            ..Default::default()
+        };
+        let decoded_req = InjectContainerCaRequest::decode_from_slice(&req.encode_to_vec())
+            .expect("decode buffa InjectContainerCaRequest");
+        assert_eq!(decoded_req, req);
+
+        let resp = InjectContainerCaResponse {
+            injected: true,
+            warnings: vec!["warn-1".into()],
+            applied_fingerprint: "sha256:0123".into(),
+            ..Default::default()
+        };
+        let decoded_resp = InjectContainerCaResponse::decode_from_slice(&resp.encode_to_vec())
+            .expect("decode buffa InjectContainerCaResponse");
+        assert_eq!(decoded_resp, resp);
+    }
 }

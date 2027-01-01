@@ -91,6 +91,11 @@ pub enum MessageType {
     OpenMachineWebRequest = 0x001B,
     /// Replaces the complete machine web policy.
     ReplaceMachineWebRequest = 0x001C,
+    /// Inject the host's local CA certificate into a container's writable
+    /// rootfs layer inside the guest (payload:
+    /// `arcbox.v1.InjectContainerCaRequest`). Answered with
+    /// [`Self::InjectContainerCaResponse`].
+    InjectContainerCaRequest = 0x001D,
     /// Ask a distro machine's agent to serve the machine's root over NFSv3
     /// on its bridge NIC (payload: `arcbox.v1.EnsureMachineExportRequest`).
     /// Answered with [`Self::EnsureMachineExportResponse`]. The host daemon
@@ -347,6 +352,9 @@ pub enum MessageType {
     OpenMachineWebResponse = 0x101B,
     /// Acknowledges the complete machine web policy.
     MachineWebAck = 0x101C,
+    /// Answers [`Self::InjectContainerCaRequest`] (payload:
+    /// `arcbox.v1.InjectContainerCaResponse`).
+    InjectContainerCaResponse = 0x101D,
     /// Answers [`Self::EnsureMachineExportRequest`] (payload:
     /// `arcbox.v1.EnsureMachineExportResponse`).
     EnsureMachineExportResponse = 0x10A8,
@@ -515,6 +523,7 @@ impl MessageType {
             0x001A => Some(Self::ReconcileGuestTrustRequest),
             0x001B => Some(Self::OpenMachineWebRequest),
             0x001C => Some(Self::ReplaceMachineWebRequest),
+            0x001D => Some(Self::InjectContainerCaRequest),
             0x00A8 => Some(Self::EnsureMachineExportRequest),
             0x0090 => Some(Self::KubernetesLoadBalancersRequest),
             // Sandbox CRUD requests.
@@ -600,6 +609,7 @@ impl MessageType {
             0x101A => Some(Self::ReconcileGuestTrustResponse),
             0x101B => Some(Self::OpenMachineWebResponse),
             0x101C => Some(Self::MachineWebAck),
+            0x101D => Some(Self::InjectContainerCaResponse),
             0x10A8 => Some(Self::EnsureMachineExportResponse),
             0x1090 => Some(Self::KubernetesLoadBalancersResponse),
             0x1030 => Some(Self::PortBindingsChanged),
@@ -790,6 +800,7 @@ mod tests {
             (0x001A, MessageType::ReconcileGuestTrustRequest),
             (0x001B, MessageType::OpenMachineWebRequest),
             (0x001C, MessageType::ReplaceMachineWebRequest),
+            (0x001D, MessageType::InjectContainerCaRequest),
             (0x00A8, MessageType::EnsureMachineExportRequest),
             (0x0090, MessageType::KubernetesLoadBalancersRequest),
             (0x100F, MessageType::MemoryPressureEvent),
@@ -804,6 +815,7 @@ mod tests {
             (0x101A, MessageType::ReconcileGuestTrustResponse),
             (0x101B, MessageType::OpenMachineWebResponse),
             (0x101C, MessageType::MachineWebAck),
+            (0x101D, MessageType::InjectContainerCaResponse),
             (0x10A8, MessageType::EnsureMachineExportResponse),
             (0x1090, MessageType::KubernetesLoadBalancersResponse),
             (0x1001, MessageType::PingResponse),
@@ -958,6 +970,7 @@ mod tests {
         assert!(MessageType::SandboxTemplateBuildRequest.is_sandbox_request());
         assert!(MessageType::SandboxTemplateDeleteRequest.is_sandbox_request());
         assert!(!MessageType::PingRequest.is_sandbox_request());
+        assert!(!MessageType::InjectContainerCaRequest.is_sandbox_request());
         assert!(!MessageType::SandboxCreateResponse.is_sandbox_request());
     }
 

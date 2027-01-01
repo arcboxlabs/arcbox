@@ -4770,6 +4770,36 @@ pub struct ImageFsPathsResponse {
     #[prost(string, repeated, tag = "1")]
     pub lower_dirs: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// Inject the host's local CA certificate into a container's writable layer
+/// inside the guest, replacing multi-round host `/archive` tar uploads (P-01).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InjectContainerCaRequest {
+    /// Full container ID (also the containerd snapshot key in the moby
+    /// namespace).
+    #[prost(string, tag = "1")]
+    pub container_id: ::prost::alloc::string::String,
+    /// PEM-encoded root CA certificate bundle to install.
+    #[prost(string, tag = "2")]
+    pub ca_pem: ::prost::alloc::string::String,
+    /// Content fingerprint of `ca_pem` for idempotency and deduplication.
+    #[prost(string, tag = "3")]
+    pub ca_fingerprint: ::prost::alloc::string::String,
+}
+/// Response to `InjectContainerCaRequest`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InjectContainerCaResponse {
+    /// True when the CA certificate was installed or already up to date.
+    #[prost(bool, tag = "1")]
+    pub injected: bool,
+    /// Non-fatal diagnostic warnings encountered while updating container
+    /// trust bundles.
+    #[prost(string, repeated, tag = "2")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Fingerprint of the CA certificate applied to the container rootfs
+    /// (empty when nothing was injected).
+    #[prost(string, tag = "3")]
+    pub applied_fingerprint: ::prost::alloc::string::String,
+}
 /// Ask the guest agent to bring up the read-only NFS export of the docker
 /// data mount (browsable on the host at `~/ArcBox`). The host daemon sends
 /// this only when the mount is enabled, so a daemon started with

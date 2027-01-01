@@ -731,6 +731,30 @@ message ImageFsPathsResponse {
     repeated string lower_dirs = 1;
 }
 
+// Inject the host's local CA certificate into a container's writable layer
+// inside the guest, replacing multi-round host `/archive` tar uploads (P-01).
+message InjectContainerCaRequest {
+    // Full container ID (also the containerd snapshot key in the moby
+    // namespace).
+    string container_id = 1;
+    // PEM-encoded root CA certificate bundle to install.
+    string ca_pem = 2;
+    // Content fingerprint of `ca_pem` for idempotency and deduplication.
+    string ca_fingerprint = 3;
+}
+
+// Response to `InjectContainerCaRequest`.
+message InjectContainerCaResponse {
+    // True when the CA certificate was installed or already up to date.
+    bool injected = 1;
+    // Non-fatal diagnostic warnings encountered while updating container
+    // trust bundles.
+    repeated string warnings = 2;
+    // Fingerprint of the CA certificate applied to the container rootfs
+    // (empty when nothing was injected).
+    string applied_fingerprint = 3;
+}
+
 // Ask the guest agent to bring up the read-only NFS export of the docker
 // data mount (browsable on the host at `~/ArcBox`). The host daemon sends
 // this only when the mount is enabled, so a daemon started with

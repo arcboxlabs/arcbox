@@ -108,7 +108,8 @@ pub mod agent {
         ContainerStats, ContainerWebService, DiskTrimRequest, DiskTrimResponse,
         EnsureMachineExportRequest, EnsureMachineExportResponse, EnsureNfsExportRequest,
         EnsureNfsExportResponse, GuestWebService, ImageFsPathsRequest, ImageFsPathsResponse,
-        IndexWebService, KubernetesDeleteRequest, KubernetesDeleteResponse, KubernetesHostPort,
+        IndexWebService, InjectContainerCaRequest, InjectContainerCaResponse,
+        KubernetesDeleteRequest, KubernetesDeleteResponse, KubernetesHostPort,
         KubernetesKubeconfigRequest, KubernetesKubeconfigResponse, KubernetesLoadBalancer,
         KubernetesLoadBalancersRequest, KubernetesLoadBalancersResponse, KubernetesServicePort,
         KubernetesStartRequest, KubernetesStartResponse, KubernetesStatusRequest,
@@ -225,17 +226,18 @@ pub use v1::{
 // Agent types
 pub use v1::{
     AgentPingRequest, AgentPingResponse, ContainerWebService, GuestWebService, IndexWebService,
-    KubernetesDeleteRequest, KubernetesDeleteResponse, KubernetesHostPort,
-    KubernetesKubeconfigRequest, KubernetesKubeconfigResponse, KubernetesLoadBalancer,
-    KubernetesLoadBalancersRequest, KubernetesLoadBalancersResponse, KubernetesServicePort,
-    KubernetesStartRequest, KubernetesStartResponse, KubernetesStatusRequest,
-    KubernetesStatusResponse, KubernetesStopRequest, KubernetesStopResponse,
-    ListGuestWebServicesRequest, ListGuestWebServicesResponse, MachineWebService,
-    PortBindingsChanged, PortBindingsRemoved, ReconcileHttpsAccessRequest,
-    ReconcileHttpsAccessResponse, RuntimeEnsureRequest, RuntimeEnsureResponse,
-    RuntimeStatusRequest, RuntimeStatusResponse, ServiceStatus, ShutdownRequest, ShutdownResponse,
-    StorageCheckRequest, StorageCheckResponse, StorageCheckResult, SystemInfo,
-    container_web_service, guest_web_service, machine_web_service, storage_check_request,
+    InjectContainerCaRequest, InjectContainerCaResponse, KubernetesDeleteRequest,
+    KubernetesDeleteResponse, KubernetesHostPort, KubernetesKubeconfigRequest,
+    KubernetesKubeconfigResponse, KubernetesLoadBalancer, KubernetesLoadBalancersRequest,
+    KubernetesLoadBalancersResponse, KubernetesServicePort, KubernetesStartRequest,
+    KubernetesStartResponse, KubernetesStatusRequest, KubernetesStatusResponse,
+    KubernetesStopRequest, KubernetesStopResponse, ListGuestWebServicesRequest,
+    ListGuestWebServicesResponse, MachineWebService, PortBindingsChanged, PortBindingsRemoved,
+    ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse, RuntimeEnsureRequest,
+    RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse, ServiceStatus,
+    ShutdownRequest, ShutdownResponse, StorageCheckRequest, StorageCheckResponse,
+    StorageCheckResult, SystemInfo, container_web_service, guest_web_service, machine_web_service,
+    storage_check_request,
 };
 pub use v1::{
     MachineWebAck, OpenMachineWebRequest, OpenMachineWebResponse, ReplaceMachineWebRequest,
@@ -306,5 +308,28 @@ mod tests {
         let bytes = defaults.encode_to_vec();
         let decoded = TemplateDefaults::decode(bytes.as_slice()).expect("decode TemplateDefaults");
         assert_eq!(decoded.network, Some(net));
+    }
+
+    #[test]
+    fn inject_container_ca_round_trip_and_reexports() {
+        let req = crate::InjectContainerCaRequest {
+            container_id: "ctr-123".into(),
+            ca_pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n".into(),
+            ca_fingerprint: "sha256:abcdef".into(),
+        };
+        let req_bytes = req.encode_to_vec();
+        let decoded_req = crate::agent::InjectContainerCaRequest::decode(req_bytes.as_slice())
+            .expect("decode InjectContainerCaRequest");
+        assert_eq!(decoded_req, req);
+
+        let resp = crate::v1::InjectContainerCaResponse {
+            injected: true,
+            warnings: vec!["skipped missing bundle".into()],
+            applied_fingerprint: "sha256:abcdef".into(),
+        };
+        let resp_bytes = resp.encode_to_vec();
+        let decoded_resp = crate::InjectContainerCaResponse::decode(resp_bytes.as_slice())
+            .expect("decode InjectContainerCaResponse");
+        assert_eq!(decoded_resp, resp);
     }
 }
