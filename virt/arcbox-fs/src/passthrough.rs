@@ -34,7 +34,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -199,7 +199,7 @@ impl PassthroughFs {
     }
 
     /// Constructs the full host path for a given parent inode and name.
-    #[allow(clippy::significant_drop_tightening)]
+    #[allow(dead_code, clippy::significant_drop_tightening)]
     fn get_path(&self, parent: u64, name: &OsStr) -> Result<PathBuf> {
         // A FUSE name must be a single safe path component. The guest must
         // never escape the shared root via `/`, `..`, `.`, an empty name, or an
@@ -246,7 +246,7 @@ impl PassthroughFs {
     }
 
     /// Creates `FuseAttr` from metadata.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(dead_code, clippy::cast_possible_truncation)]
     fn metadata_to_attr(ino: u64, metadata: &std::fs::Metadata) -> crate::fuse::FuseAttr {
         crate::fuse::FuseAttr {
             ino,
@@ -314,6 +314,7 @@ impl PassthroughFs {
     /// offset. A write-only open becomes read-write and `O_APPEND` is
     /// dropped, as virtiofsd does; a host `O_APPEND` would move each
     /// page write-back to the end of the file.
+    #[allow(dead_code)]
     fn apply_flags(&self, opts: &mut OpenOptions, flags: u32) {
         use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_RDWR, O_TRUNC, O_WRONLY};
         let writeback = self.writeback_cache.load(Ordering::Relaxed);
