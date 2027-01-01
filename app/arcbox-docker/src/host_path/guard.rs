@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+use arcbox_core::Runtime;
+
 use crate::error::{DockerError, Result};
 
 /// Guest mount point of the System VM's control-plane VirtioFS share.
@@ -31,14 +33,25 @@ pub struct MountPolicy {
 }
 
 impl MountPolicy {
+    /// Builds the active mount policy from `runtime` and host environment.
+    #[must_use]
+    pub fn from_runtime(runtime: &Runtime) -> Self {
+        let home_dir = dirs::home_dir();
+        let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute());
+        Self::with_dirs(runtime.config().data_dir.clone(), home_dir, xdg_config)
+    }
+
     /// Builds a mount policy from explicit `data_dir` and `home_dir` roots.
+    #[cfg(test)]
     #[must_use]
     pub fn new(data_dir: PathBuf, home_dir: Option<PathBuf>) -> Self {
         Self::with_dirs(data_dir, home_dir, None)
     }
 
     #[must_use]
-    pub(super) fn with_dirs(
+    fn with_dirs(
         data_dir: PathBuf,
         home_dir: Option<PathBuf>,
         xdg_config_home: Option<PathBuf>,
@@ -153,7 +166,7 @@ fn resolve_top_and_normalize(path: &Path) -> PathBuf {
 
 /// Pure lexical path normalization resolving `.` and `..` without touching the filesystem.
 #[must_use]
-pub fn lexical_normalize(path: &Path) -> PathBuf {
+pub(super) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     let mut rooted = false;
     for comp in path.components() {

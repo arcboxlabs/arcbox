@@ -52,7 +52,8 @@ pub async fn create_container(
     let (parts, body) = req.into_parts();
     let body_bytes = crate::error::read_bounded_body(body, MAX_CONTAINER_CREATE_BODY_BYTES).await?;
 
-    let body_bytes = crate::host_path::rewrite_create_body(body_bytes);
+    let mount_policy = crate::host_path::MountPolicy::from_runtime(&state.runtime);
+    let body_bytes = crate::host_path::validate_and_rewrite_create_body(body_bytes, &mount_policy)?;
     let route = route_container_create(&uri, &body_bytes);
     let requested_name = query_param(&uri, "name").map(str::to_string);
     tracing::Span::current().record("translator", route.translator.as_str());
