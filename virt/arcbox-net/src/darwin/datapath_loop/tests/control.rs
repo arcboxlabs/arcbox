@@ -28,7 +28,7 @@ async fn abort_tcp_returns_resets_at_snd_nxt_and_send_to_guest_delivers_them() {
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         let mut params = TcpFrameParams {
             src_ip: GUEST_IP,
-            dst_ip: Ipv4Addr::LOCALHOST,
+            dst_ip: GATEWAY_IP,
             src_port: 40500,
             dst_port: listener.local_addr().unwrap().port(),
             seq: 7001,

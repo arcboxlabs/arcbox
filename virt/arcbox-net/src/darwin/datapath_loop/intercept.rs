@@ -95,6 +95,67 @@ pub(super) fn process_inbound_cmd(
     }
 }
 
+/// Validated IPv4 + UDP header fields and exact UDP payload slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParsedIpv4Udp<'a> {
+    pub(super) src_ip: Ipv4Addr,
+    pub(super) src_port: u16,
+    pub(super) payload: &'a [u8],
+}
+
+/// Validates Ethernet + IPv4 + UDP bounds and slices the UDP payload strictly
+/// by `udp_len`, stripping any trailing Ethernet padding (`V-10`).
+pub(super) fn parse_ipv4_udp_datagram(frame: &[u8]) -> Option<ParsedIpv4Udp<'_>> {
+    if frame.len() < ETH_HEADER_LEN + 20 + 8
+        || frame[12..14] != [0x08, 0x00]
+        || (frame[ETH_HEADER_LEN] >> 4) != 4
+    {
+        return None;
+    }
+
+    let ip_start = ETH_HEADER_LEN;
+    let ihl = usize::from(frame[ip_start] & 0x0F) * 4;
+    let ip_total_len = usize::from(u16::from_be_bytes([
+        frame[ip_start + 2],
+        frame[ip_start + 3],
+    ]));
+    let ip_end = ip_start.checked_add(ip_total_len)?;
+    let l4_start = ip_start.checked_add(ihl)?;
+    let payload_start = l4_start.checked_add(8)?;
+    if ihl < 20 || payload_start > ip_end || ip_end > frame.len() {
+        return None;
+    }
+
+    // Reassembled datagrams have fragment flags/offset cleared by
+    // `FragmentReassembler`; drop raw unreassembled fragments defensively.
+    let flags_frag = u16::from_be_bytes([frame[ip_start + 6], frame[ip_start + 7]]);
+    if (flags_frag & 0x3FFF) != 0 {
+        return None;
+    }
+
+    let udp_len = usize::from(u16::from_be_bytes([
+        frame[l4_start + 4],
+        frame[l4_start + 5],
+    ]));
+    let udp_end = l4_start.checked_add(udp_len)?;
+    if udp_len < 8 || udp_end > ip_end {
+        return None;
+    }
+
+    let src_ip = Ipv4Addr::new(
+        frame[ip_start + 12],
+        frame[ip_start + 13],
+        frame[ip_start + 14],
+        frame[ip_start + 15],
+    );
+    let src_port = u16::from_be_bytes([frame[l4_start], frame[l4_start + 1]]);
+    Some(ParsedIpv4Udp {
+        src_ip,
+        src_port,
+        payload: &frame[payload_start..udp_end],
+    })
+}
+
 /// Handles a DHCP packet from the guest.
 #[allow(clippy::too_many_arguments)] // all parameters are required context for DHCP frame handling
 fn handle_dhcp(
@@ -106,15 +167,13 @@ fn handle_dhcp(
     guest_mac: [u8; 6],
     mtu: usize,
 ) {
-    let ip_start = ETH_HEADER_LEN;
-    let ihl = ((frame[ip_start] & 0x0F) as usize) * 4;
-    let l4_start = ip_start + ihl;
-    let dhcp_start = l4_start + 8;
-    if dhcp_start >= frame.len() {
+    let Some(udp) = parse_ipv4_udp_datagram(frame) else {
+        return;
+    };
+    let dhcp_data = udp.payload;
+    if dhcp_data.is_empty() {
         return;
     }
-
-    let dhcp_data = &frame[dhcp_start..];
     tracing::info!("DHCP packet from guest ({} bytes)", dhcp_data.len());
 
     match dhcp_server.handle_packet(dhcp_data) {
@@ -162,22 +221,15 @@ fn handle_dns(
     guest_mac: [u8; 6],
     mtu: usize,
 ) {
-    let ip_start = ETH_HEADER_LEN;
-    let ihl = ((frame[ip_start] & 0x0F) as usize) * 4;
-    let l4_start = ip_start + ihl;
-    let dns_start = l4_start + 8;
-    if dns_start >= frame.len() {
+    let Some(udp) = parse_ipv4_udp_datagram(frame) else {
+        return;
+    };
+    if udp.payload.is_empty() {
         return;
     }
-
-    let src_ip = Ipv4Addr::new(
-        frame[ip_start + 12],
-        frame[ip_start + 13],
-        frame[ip_start + 14],
-        frame[ip_start + 15],
-    );
-    let src_port = u16::from_be_bytes([frame[l4_start], frame[l4_start + 1]]);
-    let dns_data = &frame[dns_start..];
+    let src_ip = udp.src_ip;
+    let src_port = udp.src_port;
+    let dns_data = udp.payload;
 
     // Fast path: resolve from local host mappings (no I/O).
     if let Some(response) = dns_forwarder.try_resolve_locally(dns_data) {
