@@ -50,6 +50,11 @@ impl LifecycleActor {
         self.storage_stopping = true;
         self.storage_stop = Some(reservation);
         self.shared.health_monitor.stop();
+        self.fail_pending_reconfigures(|| {
+            EngineError::invalid_state(
+                "System VM storage is held for recovery; use abctl disk recover",
+            )
+        });
         self.pending_timeout = None;
         self.pending_stop = false;
         self.dispatch(machine, VmEvent::StopStorage);

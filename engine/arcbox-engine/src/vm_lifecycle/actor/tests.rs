@@ -359,3 +359,141 @@ async fn shutdown_stops_a_physical_vm_after_its_actor_failed_to_boot() {
     assert!(machines.get("default").is_some());
     assert_eq!(actor.public(), VmLifecycleState::Failed);
 }
+
+#[tokio::test]
+async fn reconfigure_and_restart_applies_settings_before_parked_ensure_ready_boots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, mut machine) = actor(dir.path());
+    actor
+        .shared
+        .machine_manager
+        .register_mock_machine("default", 3)
+        .unwrap();
+
+    // Advance the actor into `Running` without spawning a real boot sub-task.
+    actor.dispatch(
+        &mut machine,
+        VmEvent::Start {
+            create: false,
+            timeout_ms: 1_000,
+        },
+    );
+    actor.abort_inflight();
+    actor.dispatch(&mut machine, VmEvent::AgentReady);
+    assert_eq!(actor.public(), VmLifecycleState::Running);
+
+    let shared = Arc::clone(&actor.shared);
+    let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let applied_flag = Arc::clone(&applied);
+    let (reconfig_reply, mut reconfig_rx) = oneshot::channel();
+    actor.on_command(
+        &mut machine,
+        Command::ReconfigureAndRestart {
+            timeout: Some(Duration::from_secs(5)),
+            reconfigure: Box::new(move || {
+                shared.desired_cpus.store(8, Ordering::Release);
+                shared.desired_memory_mb.store(8192, Ordering::Release);
+                applied_flag.store(true, Ordering::Release);
+                Ok(())
+            }),
+            reply: reconfig_reply,
+        },
+    );
+    // Stop is now in flight; the reconfigure closure must NOT run while stopping.
+    assert_eq!(actor.public(), VmLifecycleState::Stopping);
+    assert!(!applied.load(Ordering::Acquire));
+    let stop_epoch = actor.epoch;
+
+    // A concurrent `EnsureReady` arrives mid-stop.
+    let (ready_reply, mut ready_rx) = oneshot::channel();
+    actor.on_command(
+        &mut machine,
+        Command::EnsureReady {
+            timeout: Duration::from_secs(5),
+            reply: ready_reply,
+        },
+    );
+    assert_eq!(
+        actor.epoch, stop_epoch,
+        "parked EnsureReady must not start a boot before stop finishes"
+    );
+
+    // Replace the real stop task (which fails on a mock VM ID) with a simulated
+    // clean `Stopped` completion at `stop_epoch` so we observe the exact atomic
+    // `Stopped -> reconfigure -> Start` handoff inside `on_internal`.
+    actor.inflight.take().unwrap().abort();
+    actor.on_internal(
+        &mut machine,
+        Completion {
+            epoch: stop_epoch,
+            outcome: InternalEvent::Stopped,
+        },
+    );
+
+    // Within the same `on_internal` turn, `reconfigure` ran BEFORE `VmEvent::Start`.
+    assert!(applied.load(Ordering::Acquire));
+    assert_eq!(actor.shared.desired_vm().cpus, 8);
+    assert_eq!(actor.shared.desired_vm().memory_mb, 8192);
+    assert_eq!(actor.public(), VmLifecycleState::Starting);
+    assert!(actor.epoch > stop_epoch);
+    let boot_epoch = actor.epoch;
+
+    // Finish the new boot and verify BOTH callers resolve with the ready CID.
+    actor.inflight.take().unwrap().abort();
+    actor.on_internal(
+        &mut machine,
+        Completion {
+            epoch: boot_epoch,
+            outcome: InternalEvent::AgentReady,
+        },
+    );
+    assert_eq!(reconfig_rx.try_recv().unwrap().unwrap(), 3);
+    assert_eq!(ready_rx.try_recv().unwrap().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn reconfigure_and_restart_aborts_without_mutating_when_stop_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, mut machine) = actor(dir.path());
+    actor
+        .shared
+        .machine_manager
+        .register_mock_machine("default", 3)
+        .unwrap();
+    actor.dispatch(
+        &mut machine,
+        VmEvent::Start {
+            create: false,
+            timeout_ms: 1_000,
+        },
+    );
+    actor.abort_inflight();
+    actor.dispatch(&mut machine, VmEvent::AgentReady);
+
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called_flag = Arc::clone(&called);
+    let (reply, rx) = oneshot::channel();
+    actor.on_command(
+        &mut machine,
+        Command::ReconfigureAndRestart {
+            timeout: None,
+            reconfigure: Box::new(move || {
+                called_flag.store(true, Ordering::Release);
+                Ok(())
+            }),
+            reply,
+        },
+    );
+
+    // Mock machine's fake VmId fails `stop()`, producing `InternalEvent::StopFailed`.
+    let event = completion(&mut actor).await;
+    assert!(matches!(event.outcome, InternalEvent::StopFailed(_)));
+    actor.on_internal(&mut machine, event);
+
+    assert!(
+        !called.load(Ordering::Acquire),
+        "reconfigure closure must not run when stopping the previous VM fails"
+    );
+    assert!(rx.await.unwrap().is_err());
+    assert_eq!(actor.public(), VmLifecycleState::Failed);
+}
