@@ -47,10 +47,16 @@ impl Runtime {
                 .config
                 .data_dir
                 .join(arcbox_constants::paths::guest::TLS);
-            // Distro machines also share this directory when System VM autostart is disabled or storage is held.
+            let share_tls_dir = arcbox_constants::paths::share_system_dir(&self.config.data_dir)
+                .join(arcbox_constants::paths::guest::TLS);
+            // Enforce private-key cleanup across both `<data_dir>/tls` and any
+            // previously staged `<data_dir>/share/system/tls` directory.
             tokio::task::spawn_blocking(move || {
                 std::fs::create_dir_all(&tls_dir)?;
                 arcbox_local_ca::remove_shared_private_key(&tls_dir)?;
+                if share_tls_dir.try_exists()? {
+                    arcbox_local_ca::remove_shared_private_key(&share_tls_dir)?;
+                }
                 Ok::<_, CoreError>(())
             })
             .await
@@ -208,9 +214,15 @@ mod tests {
 
         std::fs::remove_dir(&key).unwrap();
         std::fs::write(&key, b"legacy private key").unwrap();
+        let share_tls = arcbox_constants::paths::share_system_dir(directory.path())
+            .join(arcbox_constants::paths::guest::TLS);
+        let share_key = share_tls.join(arcbox_constants::paths::guest::TLS_CA_KEY);
+        std::fs::create_dir_all(&share_tls).unwrap();
+        std::fs::write(&share_key, b"stale staged private key").unwrap();
         runtime.prepare_host().await.unwrap();
 
         assert!(!key.try_exists().unwrap());
+        assert!(!share_key.try_exists().unwrap());
         assert_eq!(
             std::fs::read(certificate).unwrap(),
             b"published public root"

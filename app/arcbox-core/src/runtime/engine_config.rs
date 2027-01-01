@@ -35,14 +35,21 @@ pub fn stage_engine_config(data_dir: &Path, docker: &DockerConfig) -> Result<()>
     let overrides = docker.engine_overrides();
 
     if overrides.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(CoreError::config(format!(
-                "failed to remove stale {}: {e}",
-                path.display()
-            ))),
-        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CoreError::config(format!(
+                    "failed to remove stale {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+        arcbox_engine::machine::prepare_guest_shares(
+            data_dir,
+            arcbox_engine::GuestShareRole::SystemVm,
+        )?;
+        return Ok(());
     }
 
     let dir = path.parent().expect("engine config path has a parent");
@@ -58,6 +65,10 @@ pub fn stage_engine_config(data_dir: &Path, docker: &DockerConfig) -> Result<()>
             e.source_io()
         ))
     })?;
+    arcbox_engine::machine::prepare_guest_shares(
+        data_dir,
+        arcbox_engine::GuestShareRole::SystemVm,
+    )?;
     tracing::info!(
         path = %path.display(),
         keys = ?overrides.keys().collect::<Vec<_>>(),
@@ -81,6 +92,9 @@ mod tests {
     fn writes_overrides_and_removes_them_when_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let path = engine_config_path(dir.path());
+        let shared_path = arcbox_constants::paths::share_system_dir(dir.path())
+            .join(guest::CONFIG)
+            .join(guest::DOCKER_ENGINE_CONFIG);
 
         stage_engine_config(dir.path(), &docker_with_mirror()).unwrap();
         let written: serde_json::Value =
@@ -89,9 +103,16 @@ mod tests {
             written["registry-mirrors"],
             serde_json::json!(["https://mirror.example.com"])
         );
+        let shared_written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&shared_path).unwrap()).unwrap();
+        assert_eq!(shared_written, written);
 
         stage_engine_config(dir.path(), &DockerConfig::default()).unwrap();
         assert!(!path.exists(), "an emptied section removes the file");
+        assert!(
+            !shared_path.exists(),
+            "an emptied section removes the staged share/system file"
+        );
 
         // Removing when nothing was ever written is not an error.
         stage_engine_config(dir.path(), &DockerConfig::default()).unwrap();

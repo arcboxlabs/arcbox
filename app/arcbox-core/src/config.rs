@@ -252,10 +252,18 @@ impl Config {
         self.run_dir().join(arcbox_constants::paths::host::QEMU_RUN)
     }
 
-    /// Returns the path to the log directory (`log/`).
+    /// Returns the path to the host log directory (`log/`), where `daemon.log` lives.
     #[must_use]
     pub fn log_dir(&self) -> PathBuf {
         self.data_dir.join(arcbox_constants::paths::host::LOG)
+    }
+
+    /// Returns the path to the isolated System VM guest log directory
+    /// (`share/system/log/`), where `arcbox-agent` writes `agent.log`.
+    #[must_use]
+    pub fn system_guest_log_dir(&self) -> PathBuf {
+        arcbox_constants::paths::share_system_dir(&self.data_dir)
+            .join(arcbox_constants::paths::guest::LOG)
     }
 
     /// Returns the path to the persistent Docker data image (`data/docker.img`).

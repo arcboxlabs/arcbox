@@ -188,10 +188,19 @@ impl Runtime {
         )?;
         let copies = {
             let machine = machine.clone();
+            let data_dir = self.config.data_dir.clone();
             let directory = std::path::PathBuf::from(&progress.recovery_directory);
-            tokio::task::spawn_blocking(move || preserve::pair(&machine, &directory))
-                .await
-                .map_err(|error| CoreError::Machine(format!("preserve storage task: {error}")))??
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                // Reconcile any guest formatting progress from `<data_dir>/share/system/storage`
+                // back to `<data_dir>/data` before snapshotting the manifest.
+                arcbox_engine::machine::prepare_guest_shares(
+                    &data_dir,
+                    arcbox_engine::GuestShareRole::SystemVm,
+                )?;
+                preserve::pair(&machine, &directory)
+            })
+            .await
+            .map_err(|error| CoreError::Machine(format!("preserve storage task: {error}")))??
         };
         self.storage_recovery.owner.check_open()?;
         self.recovery_phase(
@@ -243,6 +252,8 @@ impl Runtime {
         // identities, which the manifest now records. The recovery directory
         // keeps the replaced manifest. An installed repair is a new inode too.
         arcbox_storage::rebind_pair(data.path.as_ref(), metadata.path.as_ref())?;
+        self.machine_manager
+            .prepare_guest_shares(arcbox_engine::GuestShareRole::SystemVm)?;
         self.recovery_phase(
             progress,
             Phase::Restarting,
