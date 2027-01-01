@@ -16,12 +16,14 @@ pub mod frame_buf;
 pub mod pool;
 pub mod ring;
 pub mod stats;
+pub mod tiered;
 
 pub use error::{Error, Result};
 pub use frame_buf::FrameBuf;
 pub use pool::{PacketBuffer, PacketPool, PacketRef};
 pub use ring::LockFreeRing;
 pub use stats::DatapathStats;
+pub use tiered::TieredPacketPool;
 
 /// Cache line size for padding (64 bytes on most architectures).
 pub const CACHE_LINE_SIZE: usize = 64;

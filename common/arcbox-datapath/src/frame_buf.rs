@@ -13,6 +13,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::pool::PacketPool;
+use super::tiered::TieredPacketPool;
 
 /// A frame buffer backed by either the [`PacketPool`] or a heap `Vec`.
 ///
@@ -38,6 +39,23 @@ impl FrameBuf {
     /// Falls back to `Heap` if the pool is exhausted.
     pub fn from_pool(pool: &Arc<PacketPool>, data: &[u8]) -> Self {
         Self::from_pool_with_prefix(pool, &[], data)
+    }
+
+    /// Allocates a frame from the appropriate tier (`2 KiB` or `64 KiB`) of a
+    /// [`TieredPacketPool`], falling back to `Heap` if that tier is exhausted.
+    pub fn from_tiered_pool(pool: &TieredPacketPool, data: &[u8]) -> Self {
+        Self::from_tiered_pool_with_prefix(pool, &[], data)
+    }
+
+    /// Copies a header and payload into one frame allocated from the matching
+    /// tier of a [`TieredPacketPool`] (`<= 2 KiB` vs `64 KiB` TSO/jumbo).
+    pub fn from_tiered_pool_with_prefix(
+        pool: &TieredPacketPool,
+        prefix: &[u8],
+        data: &[u8],
+    ) -> Self {
+        let len = prefix.len().saturating_add(data.len());
+        Self::from_pool_with_prefix(pool.select_tier(len), prefix, data)
     }
 
     /// Copies a header and payload into one owned frame without an intermediate buffer.

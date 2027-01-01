@@ -108,21 +108,21 @@ async fn main() {
                                     .ack
                                     .wrapping_add(u32::try_from(tcp.payload().len()).unwrap());
                                 acknowledgments[index] = build_tcp_ack_frame(&params[index]);
-                                assert!(
+                                assert_eq!(
                                     bridge
                                         .try_fast_path_intercept(&acknowledgments[index])
-                                        .unwrap()
-                                        .is_empty()
+                                        .unwrap(),
+                                    Vec::<u8>::new()
                                 );
                             }
                         }
                         assert_eq!(bytes, 1400);
                     } else {
-                        assert!(
+                        assert_eq!(
                             black_box(&mut bridge)
                                 .try_fast_path_intercept(black_box(&acknowledgments[index]))
-                                .unwrap()
-                                .is_empty()
+                                .unwrap(),
+                            Vec::<u8>::new()
                         );
                     }
                 }

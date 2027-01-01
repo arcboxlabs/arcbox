@@ -20,6 +20,7 @@ use super::{
     CACHE_LINE_SIZE, COMPACT_SMALL_POOL_CAPACITY, DEFAULT_POOL_CAPACITY, MAX_PACKET_SIZE,
     SMALL_PACKET_SIZE,
 };
+pub use crate::tiered::TieredPacketPool;
 
 /// Rounds `n` up to a multiple of [`CACHE_LINE_SIZE`] (64 bytes).
 #[inline]
