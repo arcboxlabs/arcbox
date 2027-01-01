@@ -573,34 +573,14 @@ mod agent {
     }
 
     fn handle_clock_sync(mut conn: VsockStream, payload: &[u8]) {
-        if payload.len() < 12 {
-            eprintln!(
-                "agent: MSG_CLOCK_SYNC: payload too short ({} bytes)",
-                payload.len()
-            );
-            let _ = write_frame(&mut conn, MSG_EXIT, &(-1i32).to_le_bytes());
-            return;
-        }
-        let secs = i64::from_le_bytes(payload[..8].try_into().unwrap());
-        let nanos = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-
-        // SAFETY: clock_settime requires CAP_SYS_TIME; vm-agent runs as root inside guest.
-        let ret = unsafe {
-            let ts = libc::timespec {
-                tv_sec: secs,
-                tv_nsec: libc::c_long::from(nanos),
-            };
-            libc::clock_settime(libc::CLOCK_REALTIME, &raw const ts)
+        let code = match arcbox_vm_agent::clock_sync::apply_clock_sync(payload) {
+            Ok(()) => 0i32,
+            Err(e) => {
+                eprintln!("agent: MSG_CLOCK_SYNC failed: {e}");
+                1i32
+            }
         };
-        if ret != 0 {
-            eprintln!(
-                "agent: clock_settime failed: {}",
-                std::io::Error::last_os_error()
-            );
-            let _ = write_frame(&mut conn, MSG_EXIT, &(-1i32).to_le_bytes());
-            return;
-        }
-        let _ = write_frame(&mut conn, MSG_EXIT, &0i32.to_le_bytes());
+        let _ = write_frame(&mut conn, MSG_EXIT, &code.to_le_bytes());
     }
 
     fn handle_net_reconfig(mut conn: VsockStream, payload: &[u8]) {
@@ -963,9 +943,8 @@ mod agent {
         let md = std::fs::symlink_metadata(path)?;
         let ft = md.file_type();
         let (kind, symlink_target) = if ft.is_symlink() {
-            let target = std::fs::read_link(path)
-                .map(|t| t.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let target =
+                std::fs::read_link(path).map_or_default(|t| t.to_string_lossy().into_owned());
             (KIND_SYMLINK, target)
         } else if ft.is_dir() {
             (KIND_DIR, String::new())
