@@ -680,16 +680,20 @@ async fn egress_hook_enforces_policy_across_boot_pause_resume_restore_and_rollba
         })
         .await
         .unwrap();
-    let (offline_id, _) = fixture
+    // On host placement (VZ/HV), restoring a networked checkpoint with
+    // `network_override: false` still preserves the checkpoint's NIC so the
+    // driver never rejects a NIC count mismatch (`abctl sandbox restore`).
+    let (preserved_id, preserved_ip) = fixture
         .manager
         .restore_computer(RestoreComputerSpec {
-            id: Some("egress-offline".into()),
+            id: Some("egress-preserved".into()),
             snapshot_id: snap.snapshot_id,
             network_override: false,
             ..Default::default()
         })
         .await
         .unwrap();
+    assert_ne!(preserved_ip, "");
 
     fixture.manager.remove_computer(&id, true).await.unwrap();
     fixture
@@ -699,7 +703,7 @@ async fn egress_hook_enforces_policy_across_boot_pause_resume_restore_and_rollba
         .unwrap();
     fixture
         .manager
-        .remove_computer(&offline_id, true)
+        .remove_computer(&preserved_id, true)
         .await
         .unwrap();
 
@@ -722,7 +726,7 @@ async fn egress_hook_enforces_policy_across_boot_pause_resume_restore_and_rollba
     );
 
     let calls = hook.calls.lock().unwrap().clone();
-    // Boot + Resume on egress-a, Restore on egress-clone (inherited policy), Restore on egress-offline (Disabled).
+    // Boot + Resume on egress-a, Restore on egress-clone and egress-preserved (both inherit policy).
     assert!(calls.contains(&HookCall::Prepare {
         id: "egress-a".into(),
         has_lease: true,
@@ -746,15 +750,88 @@ async fn egress_hook_enforces_policy_across_boot_pause_resume_restore_and_rollba
         id: "egress-clone".into(),
         has_lease: true,
         has_nic: true,
-        policy: expected_policy,
+        policy: expected_policy.clone(),
     }));
     assert!(calls.contains(&HookCall::Apply {
-        id: "egress-offline".into(),
-        has_lease: false,
-        has_nic: false,
-        policy: SandboxEgressPolicy::Disabled,
+        id: "egress-preserved".into(),
+        has_lease: true,
+        has_nic: true,
+        policy: expected_policy,
     }));
     assert!(calls.contains(&HookCall::Remove {
         id: "egress-fail".into()
     }));
+}
+
+/// Host sandbox restores match the checkpoint's networking even when the
+/// caller omits `network_override` (`abctl sandbox restore`) and even after
+/// the origin sandbox record has been removed; `--network none` checkpoints
+/// stay networkless with zero NICs.
+#[tokio::test]
+async fn host_restore_matches_checkpoint_network_mode_without_override() {
+    let fixture = Setup::host(hv_driver(), Placement::host(BUILD))
+        .build()
+        .await;
+
+    // 1. Networked checkpoint restored after removing origin record.
+    let net_src = fixture.ready("net-src").await;
+    let net_snap = fixture
+        .manager
+        .checkpoint_computer(&net_src, "net-snap".into(), HashMap::new())
+        .await
+        .unwrap();
+    fixture
+        .manager
+        .remove_computer(&net_src, true)
+        .await
+        .unwrap();
+    let (_net_clone, net_ip) = fixture
+        .manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("net-clone".into()),
+            snapshot_id: net_snap.snapshot_id,
+            network_override: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !net_ip.is_empty(),
+        "networked host checkpoint must allocate a fresh NIC on restore without network_override"
+    );
+
+    // 2. Networkless checkpoint stays networkless without network_override.
+    let none_src = "none-src".to_owned();
+    fixture
+        .manager
+        .create_computer(ComputerSpec {
+            id: Some(none_src.clone()),
+            network: ComputerNetworkSpec {
+                mode: "none".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fixture.await_state(&none_src, ComputerState::Ready).await;
+    let none_snap = fixture
+        .manager
+        .checkpoint_computer(&none_src, "none-snap".into(), HashMap::new())
+        .await
+        .unwrap();
+    let (_none_clone, none_ip) = fixture
+        .manager
+        .restore_computer(RestoreComputerSpec {
+            id: Some("none-clone".into()),
+            snapshot_id: none_snap.snapshot_id,
+            network_override: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        none_ip.is_empty(),
+        "--network none host checkpoint must restore with zero NICs"
+    );
 }

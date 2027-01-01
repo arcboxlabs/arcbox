@@ -223,12 +223,32 @@ impl ComputerManager {
         }
         restore_spec.vcpus = geometry.vcpus;
         restore_spec.memory_mib = geometry.memory_mib;
+        let origin_network = self
+            .records
+            .load(&snap_meta.vm_id)
+            .ok()
+            .flatten()
+            .map(|origin| origin.effective_spec.network);
+        let is_host_location = matches!(
+            self.services.placement.location,
+            crate::environment::RunLocation::Host
+        );
+        // Host drivers (VZ and HV) cannot drop or add NICs across a restore:
+        // a networked checkpoint must be restored with a fresh NIC even when
+        // the caller omits `network_override` (e.g. `abctl sandbox restore`).
+        // Fall back to `snap_meta.net_invariant` when the origin sandbox record
+        // has already been removed.
+        let snapshot_networked = origin_network
+            .as_ref()
+            .map_or(snap_meta.net_invariant, |net| net.mode != "none");
+        let allocate_network = request.network_override || (is_host_location && snapshot_networked);
+
         if matches!(request.origin, RestoreOrigin::Restore) {
-            if request.network_override {
+            if allocate_network {
                 if restore_spec.network == ComputerNetworkSpec::default()
-                    && let Ok(Some(origin_record)) = self.records.load(&snap_meta.vm_id)
+                    && let Some(origin_net) = origin_network
                 {
-                    restore_spec.network = origin_record.effective_spec.network;
+                    restore_spec.network = origin_net;
                 }
                 restore_spec.network.mode = "tap".into();
             } else {
@@ -238,7 +258,7 @@ impl ComputerManager {
                 };
             }
         } else if restore_spec.network.mode.is_empty() || restore_spec.network.mode == "enabled" {
-            restore_spec.network.mode = if request.network_override {
+            restore_spec.network.mode = if allocate_network {
                 "tap".into()
             } else {
                 "none".into()
@@ -297,7 +317,7 @@ impl ComputerManager {
 
         // Reserve network metadata, journal it, then materialize the TAP. This
         // mirrors Create so an agent crash never leaves an unowned interface.
-        let lease = if request.network_override {
+        let lease = if allocate_network {
             match self
                 .services
                 .network

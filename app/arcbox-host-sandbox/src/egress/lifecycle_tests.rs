@@ -289,26 +289,25 @@ async fn vz_and_hv_enforce_and_clear_all_egress_policies_across_boot_pause_resum
             harness.await_state(&clone2, ComputerState::Ready).await;
             harness.assert_live_policy(&clone2, expected_net, expected_hv);
 
-            let offline = format!("{id}-off");
+            // Restoring a host checkpoint with `network_override: false` preserves
+            // the checkpoint's network mode and egress policy (VZ/HV require the
+            // restored NIC list to match the checkpoint).
+            let inherited = format!("{id}-inherit");
             harness
                 .manager
                 .restore_computer(RestoreComputerSpec {
-                    id: Some(offline.clone()),
+                    id: Some(inherited.clone()),
                     snapshot_id: snap.snapshot_id,
                     network_override: false,
                     ..Default::default()
                 })
                 .await
                 .unwrap();
-            harness.await_state(&offline, ComputerState::Ready).await;
-            harness.assert_live_policy(
-                &offline,
-                &HostNetEgressPolicy::Disabled,
-                &HvEgressPolicy::Disabled,
-            );
+            harness.await_state(&inherited, ComputerState::Ready).await;
+            harness.assert_live_policy(&inherited, expected_net, expected_hv);
 
             // 4. Remove clears per-VM policies from both HostNetwork and HvDriver.
-            for target in [&id, &clone1, &clone2, &offline] {
+            for target in [&id, &clone1, &clone2, &inherited] {
                 harness.manager.remove_computer(target, true).await.unwrap();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while harness.manager.inspect_computer(target).is_ok() {
