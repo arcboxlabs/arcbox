@@ -129,7 +129,7 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
         driver,
         network,
         agents,
-        clock,
+        clock: _clock,
     } = inputs;
 
     // Track resources that need cleanup if anything between this point
@@ -381,12 +381,17 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
 
     let t_loaded = std::time::Instant::now();
 
-    // The restored guest's clock froze when it was saved. Nested, the push
-    // runs detached: vm-agent re-syncs itself from ptp_kvm on every
-    // accepted exec connection, and awaiting the push cost ~57 ms of the
-    // restore RPC (CORE-80). On the host the push is the only clock source
-    // and is awaited (`ClockPush`).
-    clock::push(new_id, &agent, clock, "restore").await;
+    // On snapshot restore, synchronise the frozen guest wall clock AND inject
+    // 32 bytes of fresh host CSPRNG entropy synchronously before marking READY
+    // (V-08). A failure or non-zero agent exit aborts the restore immediately
+    // so cloned sandboxes never execute workloads with identical CRNG state.
+    if let Err(error) = clock::push_restore_entropy(new_id, &agent, "restore").await {
+        return Err(RestoreFailure {
+            error,
+            prepared: Some(Arc::clone(&prepared)),
+            cow_handle: pending_cow,
+        });
+    }
 
     // Re-address the guest to the fresh allocation. The restored kernel
     // still carries the origin's `ip=` boot configuration, so without

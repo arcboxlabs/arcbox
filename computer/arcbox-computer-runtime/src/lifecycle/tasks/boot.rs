@@ -350,6 +350,7 @@ pub async fn do_boot(
         rootfs_path,
         isolation,
         dirty_tracking,
+        driver.capabilities().balloon,
     )
     .map_err(failed)?;
     let handle = prepared

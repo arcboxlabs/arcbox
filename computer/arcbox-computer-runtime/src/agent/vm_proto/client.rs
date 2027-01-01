@@ -59,6 +59,10 @@ impl GuestAgent for VmProtoAgent {
         clock::sync_clock(self.vsock.as_ref()).await
     }
 
+    async fn sync_clock_with_entropy(&self) -> Result<ClockSync> {
+        clock::sync_clock_with_entropy(self.vsock.as_ref()).await
+    }
+
     async fn reconfigure_network(&self, cmd: &NetReconfigCommand) -> Result<()> {
         net::reconfigure_network(self.vsock.as_ref(), cmd).await
     }

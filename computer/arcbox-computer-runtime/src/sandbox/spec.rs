@@ -33,6 +33,10 @@ use crate::sandbox::{ComputerSpec, NetworkAttachment, ipv4, netmask};
 /// adapter's addressing. A caller who pinned its own `ip=` keeps it. The
 /// guest-side vm-agent parses the parameter back via
 /// `KernelIpParam::from_str` to derive the DNS nameserver.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders the complete VM device contract in one place"
+)]
 pub fn build_vm_spec(
     id: &str,
     spec: &ComputerSpec,
@@ -41,6 +45,7 @@ pub fn build_vm_spec(
     rootfs: PathBuf,
     isolation: IsolationSpec,
     dirty_tracking: bool,
+    driver_supports_balloon: bool,
 ) -> Result<VmSpec> {
     let cmdline = match net {
         Some(net) if !spec.boot_args.contains("ip=") => {
@@ -74,8 +79,8 @@ pub fn build_vm_spec(
         vsock: Some(VsockSpec { guest_cid: 3 }),
         shares: Vec::new(),
         console: ConsoleSpec::Off,
-        balloon: false,
-        entropy: false,
+        balloon: driver_supports_balloon,
+        entropy: true,
         // Firecracker tracks dirty pages so checkpointing is always
         // available; the host drivers refuse the flag.
         dirty_tracking,
@@ -198,6 +203,7 @@ mod tests {
             PathBuf::from("/jail/rootfs.ext4"),
             IsolationSpec::None,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(vm.id.as_str(), "box");
@@ -225,10 +231,25 @@ mod tests {
             }
         );
         assert_eq!(vm.vsock.map(|v| v.guest_cid), Some(3));
-        assert!(vm.dirty_tracking && !vm.balloon && !vm.entropy);
+        assert!(vm.dirty_tracking && !vm.balloon && vm.entropy);
         assert_eq!(vm.console, ConsoleSpec::Off);
         vm.validate()
             .expect("the driver accepts what the manager builds");
+
+        // Host drivers advertising balloon capability enable VirtioBalloon
+        // free-page reporting alongside VirtioRng entropy (P-04 / V-08).
+        let host_vm = build_vm_spec(
+            "host-box",
+            &spec,
+            Some(&attachment()),
+            PathBuf::from("/host/vmlinux"),
+            PathBuf::from("/host/rootfs.ext4"),
+            IsolationSpec::None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(host_vm.balloon && host_vm.entropy && !host_vm.dirty_tracking);
 
         // A caller-pinned `ip=` is kept verbatim; no network means no NIC
         // and no `ip=` at all.
@@ -244,6 +265,7 @@ mod tests {
             "/r".into(),
             IsolationSpec::None,
             true,
+            false,
         )
         .unwrap();
         let BootSpec::Kernel { cmdline, .. } = &vm.boot else {
@@ -258,6 +280,7 @@ mod tests {
             "/r".into(),
             IsolationSpec::None,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(vm.nics, []);

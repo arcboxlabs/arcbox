@@ -50,7 +50,7 @@ pub async fn restore_paused(
     driver: &Arc<dyn VmDriver>,
     network: &dyn GuestNetwork,
     agents: &dyn GuestAgentFactory,
-    clock: ClockPush,
+    _clock: ClockPush,
 ) -> std::result::Result<ResumedRuntime, ResumeFailure> {
     // Incrementally-owned resources for the unwind. The lease is held
     // apart from the NIC because it is owed to the pool from `reserve`
@@ -180,12 +180,9 @@ pub async fn restore_paused(
         let settled_on_load = snap_meta.net_invariant.then(|| identity.clone()).flatten();
         let agent = agents.connect(Arc::clone(&handle), settled_on_load.as_ref())?;
 
-        // The guest wall clock froze at pause time. Nested, the push runs
-        // detached, mirroring restore and cold boot (CORE-80): vm-agent
-        // re-syncs itself from ptp_kvm on every accepted exec connection.
-        // On the host the push is the only clock source and is awaited
-        // (`ClockPush`).
-        clock::push(id, &agent, clock, "resume").await;
+        // Synchronise the frozen guest wall clock and reseed guest kernel
+        // entropy from the host CSPRNG before handing the resumed VM back (V-08).
+        clock::push_restore_entropy(id, &agent, "resume").await?;
 
         // Re-address the guest only when its snapshot is legacy-addressed.
         // An invariant guest (CORE-81) already holds the fixed link-local

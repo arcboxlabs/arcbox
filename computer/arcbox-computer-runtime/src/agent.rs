@@ -161,6 +161,11 @@ pub trait GuestAgent: Send + Sync {
     /// liveness.
     async fn sync_clock(&self) -> Result<ClockSync>;
 
+    /// Set the guest wall clock to the host's now and inject 32 bytes of fresh
+    /// host OS CSPRNG entropy (`MSG_CLOCK_SYNC` 44-byte frame) so snapshot
+    /// clones never share post-restore kernel CRNG output (`V-08`).
+    async fn sync_clock_with_entropy(&self) -> Result<ClockSync>;
+
     /// Re-address the guest after a restore onto a fresh network.
     async fn reconfigure_network(&self, cmd: &NetReconfigCommand) -> Result<()>;
 

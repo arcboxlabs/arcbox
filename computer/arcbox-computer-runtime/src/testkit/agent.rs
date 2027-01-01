@@ -80,6 +80,12 @@ enum Entry {
     Dir { mode: u32 },
 }
 
+#[derive(Clone)]
+enum FakeClockOutcome {
+    Outcome(ClockSync),
+    TransportError(String),
+}
+
 /// Everything a factory and the agents it builds share.
 #[derive(Default)]
 struct Shared {
@@ -87,6 +93,8 @@ struct Shared {
     fallback: Mutex<Option<Reply>>,
     started: Mutex<Vec<Vec<String>>>,
     clock_syncs: AtomicUsize,
+    entropy_reseeds: AtomicUsize,
+    entropy_outcome: Mutex<Option<FakeClockOutcome>>,
     net_reconfigs: Mutex<Vec<NetReconfigCommand>>,
     listening: Mutex<BTreeSet<u16>>,
     files: Mutex<BTreeMap<String, Entry>>,
@@ -182,10 +190,33 @@ impl FakeAgentFactory {
     }
 
     /// How many clock syncs reached the guest. The flows fire this
-    /// detached, so a test polls rather than asserting once.
+    /// detached on cold boot, so a test polls rather than asserting once.
     #[must_use]
     pub fn clock_syncs(&self) -> usize {
         self.shared.clock_syncs.load(Ordering::SeqCst)
+    }
+
+    /// How many post-restore 44B clock+entropy reseeds reached the guest.
+    #[must_use]
+    pub fn entropy_reseeds(&self) -> usize {
+        self.shared.entropy_reseeds.load(Ordering::SeqCst)
+    }
+
+    /// Script the outcome of [`GuestAgent::sync_clock_with_entropy`] calls.
+    pub fn set_entropy_sync_exit(&self, code: i32) -> &Self {
+        *lock(&self.shared.entropy_outcome) = Some(FakeClockOutcome::Outcome(if code == 0 {
+            ClockSync::Synced
+        } else {
+            ClockSync::AgentError(code)
+        }));
+        self
+    }
+
+    /// Script [`GuestAgent::sync_clock_with_entropy`] to fail with a transport error.
+    pub fn fail_entropy_sync(&self, message: impl Into<String>) -> &Self {
+        *lock(&self.shared.entropy_outcome) =
+            Some(FakeClockOutcome::TransportError(message.into()));
+        self
     }
 
     /// Every network reconfiguration the guest was sent — none at all for
@@ -271,6 +302,17 @@ impl GuestAgent for FakeAgent {
     async fn sync_clock(&self) -> Result<ClockSync> {
         self.shared.clock_syncs.fetch_add(1, Ordering::SeqCst);
         Ok(ClockSync::Synced)
+    }
+
+    async fn sync_clock_with_entropy(&self) -> Result<ClockSync> {
+        self.shared.clock_syncs.fetch_add(1, Ordering::SeqCst);
+        self.shared.entropy_reseeds.fetch_add(1, Ordering::SeqCst);
+        let outcome = lock(&self.shared.entropy_outcome).clone();
+        match outcome {
+            None => Ok(ClockSync::Synced),
+            Some(FakeClockOutcome::Outcome(outcome)) => Ok(outcome),
+            Some(FakeClockOutcome::TransportError(msg)) => Err(ComputerError::Vsock(msg)),
+        }
     }
 
     async fn reconfigure_network(&self, cmd: &NetReconfigCommand) -> Result<()> {

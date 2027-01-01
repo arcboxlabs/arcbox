@@ -429,3 +429,71 @@ async fn an_hv_template_create_restores_the_templates_snapshot() {
         "the template create restored the snapshot instead of booting"
     );
 }
+
+/// Restoring from a checkpoint reseeds guest entropy synchronously and fails
+/// the restore immediately (instead of reaching READY) if `vm-agent` returns a
+/// non-zero exit code or if the 44B `MSG_CLOCK_SYNC` RPC fails (`V-08`).
+#[tokio::test]
+async fn restore_reseeds_entropy_and_fails_closed_when_entropy_sync_fails() {
+    let fixture = Setup::host(hv_driver(), Placement::host(BUILD))
+        .build()
+        .await;
+    let source = fixture.ready("entropy-src").await;
+    let checkpoint = fixture
+        .manager
+        .checkpoint_computer(&source, "snap".into(), HashMap::new())
+        .await
+        .unwrap();
+
+    let restore_spec = |id: &str| arcbox_computer_runtime::sandbox::RestoreComputerSpec {
+        id: Some(id.into()),
+        snapshot_id: checkpoint.snapshot_id.clone(),
+        labels: HashMap::new(),
+        network_override: false,
+        ttl_seconds: 0,
+    };
+
+    // Normal restore succeeds and performs a 44B entropy reseed.
+    let (ok_id, _) = fixture
+        .manager
+        .restore_computer(restore_spec("clone-ok"))
+        .await
+        .unwrap();
+    fixture.await_state(&ok_id, ComputerState::Ready).await;
+    assert_eq!(fixture.agent().entropy_reseeds(), 1);
+
+    // Non-zero MSG_EXIT from vm-agent fails the restore instead of marking READY.
+    fixture.agent().set_entropy_sync_exit(1);
+    let err = fixture
+        .manager
+        .restore_computer(restore_spec("clone-bad-exit"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("entropy reseed"),
+        "expected entropy reseed rejection error, got: {err}"
+    );
+    assert!(
+        fixture
+            .manager
+            .inspect_computer(&"clone-bad-exit".into())
+            .is_err(),
+        "failed restore must unwind reservation rather than leaving a READY sandbox"
+    );
+
+    // Transport failure during entropy sync also fails the restore immediately.
+    fixture.agent().fail_entropy_sync("broken pipe");
+    assert!(
+        fixture
+            .manager
+            .restore_computer(restore_spec("clone-transport-err"))
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .manager
+            .inspect_computer(&"clone-transport-err".into())
+            .is_err()
+    );
+}
