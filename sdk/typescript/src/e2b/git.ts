@@ -8,7 +8,7 @@
  */
 
 import type { CommandResult, Commands } from "./commands";
-import { unsupported } from "./errors";
+import { InvalidArgumentError, unsupported } from "./errors";
 
 /** Options accepted by every git verb. */
 export interface GitRequestOpts {
@@ -33,6 +33,63 @@ export interface GitBranches {
   branches: string[];
 }
 
+/** Reject empty, control-character, or `-`-prefixed git positional/value arguments. */
+function assertSafeGitArg(name: string, value: string): void {
+  if (value.trim() === "") {
+    throw new InvalidArgumentError(`git ${name} must not be empty`, {
+      operation: "git",
+      context: { argument: name },
+    });
+  }
+  if (value.includes("\0") || value.includes("\r") || value.includes("\n")) {
+    throw new InvalidArgumentError(
+      `git ${name} must not contain NUL or newline characters`,
+      {
+        operation: "git",
+        context: { argument: name },
+      },
+    );
+  }
+  if (value[0] === "-" || value.trimStart()[0] === "-") {
+    throw new InvalidArgumentError(
+      `git ${name} must not start with '-': ${value}`,
+      {
+        operation: "git",
+        context: { argument: name },
+      },
+    );
+  }
+}
+
+/** Reject NUL bytes in free-text git values such as commit messages or config values. */
+function assertNoNul(name: string, value: string): void {
+  if (value.includes("\0")) {
+    throw new InvalidArgumentError(`git ${name} must not contain NUL`, {
+      operation: "git",
+      context: { argument: name },
+    });
+  }
+}
+
+/** Reject empty, NUL, or newline characters in single-line identity fields. */
+function assertSingleLineValue(name: string, value: string): void {
+  if (value.trim() === "") {
+    throw new InvalidArgumentError(`git ${name} must not be empty`, {
+      operation: "git",
+      context: { argument: name },
+    });
+  }
+  if (value.includes("\0") || value.includes("\r") || value.includes("\n")) {
+    throw new InvalidArgumentError(
+      `git ${name} must not contain NUL or newline characters`,
+      {
+        operation: "git",
+        context: { argument: name },
+      },
+    );
+  }
+}
+
 /** Shell-quote one argument so a path with spaces survives `sh -lc`. */
 function quote(value: string): string {
   return `'${value.replaceAll("'", String.raw`'\''`)}'`;
@@ -40,6 +97,7 @@ function quote(value: string): string {
 
 /** `git -C <path> …`, the form every verb below uses. */
 function git(path: string, args: string[]): string {
+  assertSafeGitArg("path", path);
   return `git -C ${quote(path)} ${args.map(quote).join(" ")}`;
 }
 
@@ -64,20 +122,30 @@ export class Git {
     path: string,
     opts: GitCloneOpts = {},
   ): Promise<CommandResult> {
+    assertSafeGitArg("url", url);
+    assertSafeGitArg("path", path);
     const args = ["clone"];
     if (opts.branch !== undefined) {
+      assertSafeGitArg("branch", opts.branch);
       args.push("--branch", opts.branch);
     }
     if (opts.depth !== undefined) {
+      if (!Number.isSafeInteger(opts.depth) || opts.depth <= 0) {
+        throw new InvalidArgumentError("git depth must be a positive integer", {
+          operation: "git.clone",
+          context: { depth: String(opts.depth) },
+        });
+      }
       args.push("--depth", String(opts.depth));
     }
-    args.push(url, path);
+    args.push("--", url, path);
     return this.#run(`git ${args.map(quote).join(" ")}`, opts);
   }
 
   /** Initialize a repository. */
   async init(path: string, opts: GitRequestOpts = {}): Promise<CommandResult> {
-    return this.#run(`git init ${quote(path)}`, opts);
+    assertSafeGitArg("path", path);
+    return this.#run(`git init -- ${quote(path)}`, opts);
   }
 
   /** Add a remote. */
@@ -87,7 +155,9 @@ export class Git {
     url: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["remote", "add", name, url]), opts);
+    assertSafeGitArg("name", name);
+    assertSafeGitArg("url", url);
+    return this.#run(git(path, ["remote", "add", "--", name, url]), opts);
   }
 
   /** Read a remote's URL. */
@@ -96,7 +166,8 @@ export class Git {
     name: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["remote", "get-url", name]), opts);
+    assertSafeGitArg("name", name);
+    return this.#run(git(path, ["remote", "get-url", "--", name]), opts);
   }
 
   /** Porcelain status of the working tree. */
@@ -104,7 +175,7 @@ export class Git {
     path: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["status", "--porcelain=v1"]), opts);
+    return this.#run(git(path, ["status", "--porcelain=v1", "--"]), opts);
   }
 
   /** List branches, with the current one called out. */
@@ -137,7 +208,8 @@ export class Git {
     name: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["branch", name]), opts);
+    assertSafeGitArg("name", name);
+    return this.#run(git(path, ["branch", "--", name]), opts);
   }
 
   /** Check out a branch. */
@@ -146,7 +218,11 @@ export class Git {
     name: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["checkout", name]), opts);
+    assertSafeGitArg("name", name);
+    return this.#run(
+      git(path, ["checkout", "--end-of-options", name, "--"]),
+      opts,
+    );
   }
 
   /** Delete a branch. */
@@ -155,7 +231,8 @@ export class Git {
     name: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["branch", "-D", name]), opts);
+    assertSafeGitArg("name", name);
+    return this.#run(git(path, ["branch", "-D", "--", name]), opts);
   }
 
   /** Stage paths (all of them when `paths` is empty). */
@@ -164,8 +241,11 @@ export class Git {
     paths: string[] = [],
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
+    for (let i = 0, len = paths.length; i < len; i++) {
+      assertSafeGitArg("pathspec", paths[i]!);
+    }
     const targets = paths.length === 0 ? ["."] : paths;
-    return this.#run(git(path, ["add", ...targets]), opts);
+    return this.#run(git(path, ["add", "--", ...targets]), opts);
   }
 
   /** Commit the staged tree. */
@@ -174,9 +254,12 @@ export class Git {
     message: string,
     opts: GitCommitOpts = {},
   ): Promise<CommandResult> {
+    assertNoNul("message", message);
     const args = ["commit", "-m", message];
     if (opts.author !== undefined) {
-      args.push("--author", `${opts.author.name} <${opts.author.email}>`);
+      assertSafeGitArg("author.name", opts.author.name);
+      assertSafeGitArg("author.email", opts.author.email);
+      args.push(`--author=${opts.author.name} <${opts.author.email}>`);
     }
     return this.#run(git(path, args), opts);
   }
@@ -188,8 +271,10 @@ export class Git {
     branch?: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    const args = ["push", remote];
+    assertSafeGitArg("remote", remote);
+    const args = ["push", "--", remote];
     if (branch !== undefined) {
+      assertSafeGitArg("branch", branch);
       args.push(branch);
     }
     return this.#run(git(path, args), opts);
@@ -202,8 +287,10 @@ export class Git {
     branch?: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    const args = ["pull", remote];
+    assertSafeGitArg("remote", remote);
+    const args = ["pull", "--", remote];
     if (branch !== undefined) {
+      assertSafeGitArg("branch", branch);
       args.push(branch);
     }
     return this.#run(git(path, args), opts);
@@ -216,8 +303,21 @@ export class Git {
     value: string,
     opts: GitRequestOpts & { scope?: "local" | "global" } = {},
   ): Promise<CommandResult> {
-    const scope = opts.scope === "global" ? "--global" : "--local";
-    return this.#run(git(path, ["config", scope, key, value]), opts);
+    assertSafeGitArg("key", key);
+    assertNoNul("value", value);
+    const rawScope: string | undefined = opts.scope;
+    if (
+      rawScope !== undefined &&
+      rawScope !== "local" &&
+      rawScope !== "global"
+    ) {
+      throw new InvalidArgumentError(
+        `git config scope must be 'local' or 'global', got '${rawScope}'`,
+        { operation: "git.setConfig" },
+      );
+    }
+    const scope = rawScope === "global" ? "--global" : "--local";
+    return this.#run(git(path, ["config", scope, "--", key, value]), opts);
   }
 
   /** Read a config value. */
@@ -226,7 +326,8 @@ export class Git {
     key: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
-    return this.#run(git(path, ["config", "--get", key]), opts);
+    assertSafeGitArg("key", key);
+    return this.#run(git(path, ["config", "--get", "--", key]), opts);
   }
 
   /** Set `user.name` and `user.email` for the repository. */
@@ -236,6 +337,8 @@ export class Git {
     email: string,
     opts: GitRequestOpts = {},
   ): Promise<CommandResult> {
+    assertSingleLineValue("user.name", name);
+    assertSingleLineValue("user.email", email);
     await this.setConfig(path, "user.name", name, opts);
     return this.setConfig(path, "user.email", email, opts);
   }
