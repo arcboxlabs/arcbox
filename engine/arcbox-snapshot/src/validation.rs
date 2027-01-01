@@ -7,7 +7,7 @@ use crate::error::{Result, SnapshotError};
 /// Suffix marking a staging directory, i.e. a snapshot still being written.
 ///
 /// The leading dot keeps it out of the catalog's `{snapshot_id}` namespace.
-pub const STAGING_SUFFIX: &str = ".partial";
+pub(crate) const STAGING_SUFFIX: &str = ".partial";
 
 /// Maximum permitted length of a snapshot or VM owner identifier in the catalog.
 ///
@@ -57,7 +57,7 @@ pub fn validate_snapshot_id(id: &str) -> Result<()> {
 }
 
 /// Rejects `path` if it exists on disk as a symbolic link.
-pub fn reject_symlink(path: &Path) -> Result<()> {
+pub(crate) fn reject_symlink(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(SnapshotError::config(format!(
             "refusing symlink in snapshot catalog path: {}",
@@ -100,7 +100,7 @@ fn reject_relative_components(path: &Path, label: &str) -> Result<()> {
 /// symlink traversal.
 ///
 /// Returns the canonicalized parent directory of `artifact_path`.
-pub fn validate_path_within_catalog_root(
+pub(crate) fn validate_path_within_catalog_root(
     catalog_root: &Path,
     expected_snap_dir: Option<&Path>,
     artifact_path: &Path,
