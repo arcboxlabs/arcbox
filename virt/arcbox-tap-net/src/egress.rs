@@ -394,6 +394,131 @@ pub(crate) fn remove_iptables_rules(iptables: &Path, rules: &[EgressRule]) -> Re
     }
 }
 
+const SWEEP_CHAINS: [(&str, &str); 3] = [
+    ("filter", SANDBOX_INPUT_CHAIN),
+    ("filter", SANDBOX_ALLOW_CHAIN),
+    ("nat", "PREROUTING"),
+];
+
+/// Sweep any surviving rules tagged `--comment "arcbox-egress:{tap}"` across
+/// `filter ARCBOX-SANDBOX-INPUT`, `filter ARCBOX-SANDBOX-ALLOW`, and
+/// `nat PREROUTING`, tolerating absent chains or rules.
+///
+/// Used when `clear_tap_egress_policy` finds no in-memory record for `tap`
+/// (e.g. after a supervised `arcbox-agent serve` respawn without VM reboot).
+pub(crate) fn sweep_tap_iptables_rules(iptables: &Path, tap: &str) -> Result<()> {
+    sweep_tap_rules_with(
+        tap,
+        |table, chain| list_iptables_chain(iptables, table, chain),
+        |rule| run_iptables(iptables, rule, "-D", true).map(|_| ()),
+    )
+}
+
+fn sweep_tap_rules_with<L, D>(tap: &str, mut list_chain: L, mut delete_rule: D) -> Result<()>
+where
+    L: FnMut(&'static str, &'static str) -> Result<Option<String>>,
+    D: FnMut(&EgressRule) -> Result<()>,
+{
+    if tap.is_empty() || tap.chars().any(char::is_whitespace) {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    for (table, chain) in SWEEP_CHAINS {
+        match list_chain(table, chain) {
+            Ok(Some(listing)) => {
+                for rule in parse_saved_tap_rules(table, chain, &listing, tap) {
+                    if let Err(err) = delete_rule(&rule) {
+                        errors.push(err.to_string());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(TapNetError::Network(errors.join("; ")))
+    }
+}
+
+fn list_iptables_chain(iptables: &Path, table: &str, chain: &str) -> Result<Option<String>> {
+    let output = std::process::Command::new(iptables)
+        .args(["-w", "2", "-t", table, "-S", chain])
+        .output()
+        .map_err(|e| TapNetError::Network(format!("run {}: {e}", iptables.display())))?;
+    if output.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+    }
+    if matches!(output.status.code(), Some(1 | 2)) {
+        return Ok(None);
+    }
+    Err(TapNetError::Network(format!(
+        "iptables -t {table} -S {chain}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
+/// Extract `-A <chain> ...` specs matching `--comment arcbox-egress:<tap>`
+/// from `iptables -S <chain>` output (handling both quoted and unquoted tokens).
+fn parse_saved_tap_rules(
+    table: &'static str,
+    chain: &'static str,
+    stdout: &str,
+    tap: &str,
+) -> Vec<EgressRule> {
+    let tag = format!("arcbox-egress:{tap}");
+    let mut matched = Vec::new();
+    for line in stdout.lines() {
+        let tokens = tokenize_iptables_line(line);
+        let [verb, chain_name, spec @ ..] = tokens.as_slice() else {
+            continue;
+        };
+        if verb != "-A" || chain_name != chain {
+            continue;
+        }
+        if spec
+            .windows(2)
+            .any(|pair| pair[0] == "--comment" && pair[1] == tag)
+        {
+            matched.push(EgressRule {
+                table,
+                chain,
+                spec: spec.to_vec(),
+            });
+        }
+    }
+    matched
+}
+
+fn tokenize_iptables_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.trim().chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                if let Some(escaped) = chars.next() {
+                    cur.push(escaped);
+                }
+            }
+            c if c.is_ascii_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 fn run_iptables(
     iptables: &Path,
     rule: &EgressRule,
@@ -552,6 +677,45 @@ mod tests {
                 "ARCBOX-SANDBOX-INPUT:DROP",
                 "ARCBOX-SANDBOX-ALLOW:tcp-reset",
                 "ARCBOX-SANDBOX-ALLOW:DROP",
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_parses_and_deletes_only_exact_tap_rules_across_all_chains() {
+        let mut deleted = Vec::new();
+        sweep_tap_rules_with(
+            "vmtap0-2",
+            |table, chain| {
+                Ok(match (table, chain) {
+                    ("filter", SANDBOX_INPUT_CHAIN) => None, // missing chain tolerated
+                    ("filter", SANDBOX_ALLOW_CHAIN) => Some(
+                        "-N ARCBOX-SANDBOX-ALLOW\n\
+                         -A ARCBOX-SANDBOX-ALLOW -i vmtap0-2 -d 10.0.2.1/32 -m comment --comment \"arcbox-egress:vmtap0-2\" -j ACCEPT\n\
+                         -A ARCBOX-SANDBOX-ALLOW -i vmtap0-20 -d 10.0.2.1/32 -m comment --comment \"arcbox-egress:vmtap0-20\" -j ACCEPT\n"
+                            .into(),
+                    ),
+                    ("nat", "PREROUTING") => Some(
+                        "-P PREROUTING ACCEPT\n\
+                         -A PREROUTING -d 172.20.0.2/32 -m comment --comment arcbox-nat -j DNAT --to-destination 169.254.100.2\n\
+                         -A PREROUTING -i vmtap0-2 -d 169.254.100.1/32 -p tcp -m multiport --dports 8080 -m comment --comment arcbox-egress:vmtap0-2 -j DNAT --to-destination 10.0.2.1\n"
+                            .into(),
+                    ),
+                    _ => unreachable!(),
+                })
+            },
+            |rule| {
+                deleted.push(format!("{}:{} {}", rule.table, rule.chain, rule.spec.join(" ")));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            deleted,
+            vec![
+                "filter:ARCBOX-SANDBOX-ALLOW -i vmtap0-2 -d 10.0.2.1/32 -m comment --comment arcbox-egress:vmtap0-2 -j ACCEPT",
+                "nat:PREROUTING -i vmtap0-2 -d 169.254.100.1/32 -p tcp -m multiport --dports 8080 -m comment --comment arcbox-egress:vmtap0-2 -j DNAT --to-destination 10.0.2.1",
             ]
         );
     }

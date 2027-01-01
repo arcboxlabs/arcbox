@@ -795,21 +795,28 @@ impl TapNetwork {
     }
 
     /// Remove any per-TAP egress override rules installed for `tap_name`.
+    ///
+    /// When `tap_policies` has no in-memory entry (for example after an
+    /// `arcbox-agent serve` respawn without a VM reboot), sweeps any surviving
+    /// `arcbox-egress:{tap_name}` rules from the kernel chains directly.
     #[allow(
         clippy::unnecessary_wraps,
         reason = "Linux removes iptables rules; non-Linux test builds track state in memory"
     )]
     pub fn clear_tap_egress_policy(&self, tap_name: &str) -> Result<()> {
-        let Some(previous) = self.tap_policies.lock().unwrap().remove(tap_name) else {
-            return Ok(());
-        };
+        let previous = self.tap_policies.lock().unwrap().remove(tap_name);
         #[cfg(target_os = "linux")]
         {
-            let rules = egress::tap_policy_rules(tap_name, self.gateway, &previous);
-            egress::remove_iptables_rules(
-                std::path::Path::new(IptablesLegacy::DEFAULT_PATH),
-                &rules,
-            )?;
+            let iptables = std::path::Path::new(IptablesLegacy::DEFAULT_PATH);
+            match previous {
+                Some(prev) => {
+                    let rules = egress::tap_policy_rules(tap_name, self.gateway, &prev);
+                    egress::remove_iptables_rules(iptables, &rules)?;
+                }
+                None => {
+                    egress::sweep_tap_iptables_rules(iptables, tap_name)?;
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = previous;
