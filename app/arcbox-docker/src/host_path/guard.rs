@@ -22,6 +22,9 @@ use crate::error::{DockerError, Result};
 
 /// Guest mount point of the System VM's control-plane VirtioFS share.
 const GUEST_ARCBOX_MOUNT: &str = "/arcbox";
+/// Per-process guest `/proc` entries that are magic links into another view
+/// of the guest filesystem (`/proc/1/root/arcbox` is guest `/arcbox`).
+const PROC_MAGIC_LINKS: &[&str] = &["root", "cwd", "fd", "map_files"];
 /// Maximum symlink expansions permitted while resolving a single mount source.
 const MAX_SYMLINK_HOPS: usize = 40;
 
@@ -139,6 +142,11 @@ impl MountPolicy {
                 "bind mount source '{raw_source}' targets protected guest directory '{GUEST_ARCBOX_MOUNT}'"
             )));
         }
+        if through_guest_magic_link(candidate) {
+            return Err(DockerError::BadRequest(format!(
+                "bind mount source '{raw_source}' goes through a guest /proc or /dev/fd magic link"
+            )));
+        }
         if self
             .host_roots
             .iter()
@@ -156,6 +164,40 @@ fn push_unique(roots: &mut Vec<PathBuf>, path: PathBuf) {
     if !roots.contains(&path) {
         roots.push(path);
     }
+}
+
+/// Whether `path` names or goes through a guest `/proc/<pid>/{root,cwd,fd,map_files}`
+/// (including `self`, `thread-self`, and `task/<tid>` forms) or `/dev/fd` magic link.
+///
+/// Guest dockerd and runc resolve these inside the System VM, where they reach
+/// guest `/arcbox`; the host has no `/proc`, so host-side symlink resolution
+/// sees only missing components. A plain `/proc` bind stays allowed.
+fn through_guest_magic_link(path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix("/") else {
+        return false;
+    };
+    let parts: Vec<&str> = relative.iter().map(|p| p.to_str().unwrap_or("")).collect();
+    match parts.as_slice() {
+        ["dev", "fd", ..] => true,
+        ["proc", process, rest @ ..] if is_process_dir(process) => {
+            let entries = match rest {
+                ["task", thread, tail @ ..] if is_pid(thread) => tail,
+                other => other,
+            };
+            entries
+                .first()
+                .is_some_and(|entry| PROC_MAGIC_LINKS.contains(entry))
+        }
+        _ => false,
+    }
+}
+
+fn is_process_dir(name: &str) -> bool {
+    name == "self" || name == "thread-self" || is_pid(name)
+}
+
+fn is_pid(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn resolve_top_and_normalize(path: &Path) -> PathBuf {

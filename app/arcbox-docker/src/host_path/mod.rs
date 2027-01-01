@@ -222,8 +222,13 @@ fn validate_mounts_array(mounts_val: &mut Value, policy: &MountPolicy) -> Result
 
         for (key, val) in mount.iter_mut() {
             if key.eq_ignore_ascii_case("Source") || key.eq_ignore_ascii_case("Src") {
+                // Only bind sources are host paths; `volume`, `image`, `tmpfs`, and
+                // `cluster` sources are names or references (`alpine/git`).
+                if !is_bind {
+                    continue;
+                }
                 if let Some(src) = val.as_str() {
-                    if (is_bind && !src.is_empty()) || looks_like_bind_path(src) {
+                    if !src.is_empty() {
                         let rewritten = validate_and_resolve_source(src, policy)?;
                         if rewritten != src {
                             *val = Value::String(rewritten);

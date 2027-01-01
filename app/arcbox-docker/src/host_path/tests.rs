@@ -128,6 +128,18 @@ fn mount_policy_blocks_guest_and_host_arcbox_roots() {
         "/tmp/../arcbox",
         "/tmp/../../arcbox/bin",
         "../.arcbox",
+        "/proc/1/root",
+        "/proc/1/root/arcbox",
+        "/proc/self/root/arcbox/share",
+        "/proc/thread-self/root/arcbox",
+        "/proc/1/cwd/x",
+        "/proc/self/fd/3",
+        "/proc/123/map_files/7f00-7f01",
+        "/proc/1/task/1/root/arcbox",
+        "/proc/self/task/42/cwd",
+        "/proc/./1/../self/root/arcbox",
+        "/dev/fd",
+        "/dev/fd/5/arcbox",
     ] {
         let err = policy.validate_source(forbidden).unwrap_err();
         assert_eq!(
@@ -144,6 +156,13 @@ fn mount_policy_blocks_guest_and_host_arcbox_roots() {
         "/Users/me/.config/arcbox-notes",
         "/arcbox-other/work",
         "/tmp/my-build-ctx",
+        "/proc",
+        "/proc/1",
+        "/proc/meminfo",
+        "/proc/sys/kernel",
+        "/proc/self/status",
+        "/proc/rootfs",
+        "/dev/fdisk",
     ] {
         assert!(policy.validate_source(allowed).is_ok(), "{allowed}");
     }
@@ -184,6 +203,9 @@ fn mount_policy_catches_symlinks_dangling_targets_and_nonexistent_leaves() {
     let to_guest_arcbox = links.join("to-guest-arcbox");
     symlink("/arcbox", &to_guest_arcbox).unwrap();
 
+    let to_proc_root = links.join("to-proc-root");
+    symlink("/proc/self/root", &to_proc_root).unwrap();
+
     // Chained relative symlink: chain_a -> nested/chain_b -> ../../home/.arcbox
     let chain_b = links.join("nested/chain_b");
     symlink("../../home/.arcbox", &chain_b).unwrap();
@@ -209,6 +231,7 @@ fn mount_policy_catches_symlinks_dangling_targets_and_nonexistent_leaves() {
         to_uncreated_config.join("config.toml"),
         to_guest_arcbox.clone(),
         to_guest_arcbox.join("bin/vm-agent"),
+        to_proc_root.join("arcbox"),
         chain_a.clone(),
         chain_a.join("future/subpath"),
         loop_1,
@@ -270,6 +293,18 @@ fn validate_bodies_cover_binds_mounts_volumes_and_case_variants() {
     });
     let bytes = Bytes::from(serde_json::to_vec(&good_payload).unwrap());
     assert!(validate_and_rewrite_create_body(bytes, &policy).is_ok());
+
+    // Non-bind mount sources are names or image references, not host paths.
+    let non_bind_mounts = serde_json::json!({"HostConfig": {"Mounts": [
+        {"Type": "image", "Source": "alpine/git", "Target": "/git"},
+        {"Type": "image", "Source": "docker.io/library/alpine:3", "Target": "/alpine"},
+        {"Type": "volume", "Source": "myvol", "Target": "/data"},
+        {"Type": "tmpfs", "Target": "/scratch"}
+    ]}});
+    let bytes = Bytes::from(serde_json::to_vec(&non_bind_mounts).unwrap());
+    let rewritten = validate_and_rewrite_create_body(bytes, &policy).unwrap();
+    let rewritten: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+    assert_eq!(rewritten["HostConfig"]["Mounts"][0]["Source"], "alpine/git");
 
     // Volume create DriverOpts.device is also guarded, while empty/normal volume creates pass.
     assert!(validate_and_rewrite_volume_create_body(Bytes::new(), &policy).is_ok());
