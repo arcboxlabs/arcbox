@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(values(&argv, "-pidfile"), ["/data/run/qemu/vm.pid"]);
         assert!(argv.iter().any(|a| a == "-no-reboot"));
         assert!(argv.iter().any(|a| a == "-nodefaults"));
-        assert!(values(&argv, "-initrd").is_empty());
+        assert_eq!(values(&argv, "-initrd"), [] as [&str; 0]);
 
         let with_initrd = QemuArgs {
             initrd: Some(Path::new("/boot/initrd")),
@@ -468,7 +468,7 @@ mod tests {
         offline.net_fd = None;
         offline.bridge_net = None;
         let argv = render(&offline);
-        assert!(values(&argv, "-netdev").is_empty());
+        assert_eq!(values(&argv, "-netdev"), [] as [&str; 0]);
         assert!(
             !values(&argv, "-device")
                 .iter()

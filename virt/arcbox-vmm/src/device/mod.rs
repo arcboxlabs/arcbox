@@ -118,6 +118,9 @@ pub struct DeviceManager {
     /// GPA where the guest RAM region starts (e.g. 0x40000000).
     /// Used to translate descriptor GPAs to memory slice offsets.
     guest_ram_gpa: u64,
+    /// Shared GPA-keyed guest memory accessor (avoids constructing whole-RAM
+    /// `&mut [u8]` slices while vCPUs and workers access guest RAM).
+    guest_mem: RwLock<Option<Arc<arcbox_virtio::GuestMemWriter>>>,
     /// IRQ trigger callback for injecting interrupts into the guest.
     irq_callback: Option<DeviceIrqCallback>,
     /// DeviceId of the primary VirtioNet (NIC1) for targeted IRQ delivery
@@ -210,6 +213,7 @@ impl DeviceManager {
             guest_ram_base: None,
             guest_ram_size: 0,
             guest_ram_gpa: 0,
+            guest_mem: RwLock::new(None),
             irq_callback: None,
             primary_net_device_id: None,
             primary_net: None,
@@ -246,6 +250,26 @@ impl DeviceManager {
         self.guest_ram_base = Some(base);
         self.guest_ram_size = size;
         self.guest_ram_gpa = gpa_base;
+        let writer = if !base.is_null() && size > 0 {
+            // SAFETY: upheld by caller contract on `set_guest_memory`.
+            Some(Arc::new(unsafe {
+                arcbox_virtio::GuestMemWriter::new(base, size, gpa_base as usize)
+            }))
+        } else {
+            None
+        };
+        *self
+            .guest_mem
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
+    }
+
+    /// Returns a cloned handle to the GPA-keyed guest memory accessor, if active.
+    pub(crate) fn guest_memory(&self) -> Option<Arc<arcbox_virtio::GuestMemWriter>> {
+        self.guest_mem
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Sets the callback used to inject interrupts into the guest.
@@ -395,35 +419,17 @@ impl DeviceManager {
     /// device's GSI and MMIO state. Returns `None` if prerequisites are
     /// missing — caller decides whether to tolerate the absence.
     fn build_device_ctx(&self, device_id: DeviceId) -> Option<arcbox_virtio::DeviceCtx> {
-        let ram_base = self.guest_ram_base?;
-        if self.guest_ram_size == 0 {
-            return None;
-        }
+        let mem = self.guest_memory()?;
         let device = self.devices.get(&device_id)?;
         let irq = device.info.irq?;
         let mmio_arc = device.mmio_state.as_ref()?.clone();
         let irq_callback = self.irq_callback.as_ref()?.clone();
 
-        // SAFETY: `ram_base` is the host mapping returned by the platform
-        // hypervisor and is valid for `guest_ram_size` bytes for the
-        // lifetime of the DeviceManager (same contract as the other
-        // GuestMemWriter constructions in this crate).
-        let mem = unsafe {
-            arcbox_virtio::GuestMemWriter::new(
-                ram_base,
-                self.guest_ram_size,
-                self.guest_ram_gpa as usize,
-            )
-        };
-
         let completion = IoCompletion::new(mmio_arc, irq, irq_callback);
         let raise_irq: Arc<dyn Fn(u32) + Send + Sync> =
             Arc::new(move |reason: u32| completion.raise(reason));
 
-        Some(arcbox_virtio::DeviceCtx {
-            mem: Arc::new(mem),
-            raise_irq,
-        })
+        Some(arcbox_virtio::DeviceCtx { mem, raise_irq })
     }
 
     /// Sets the bridge NIC host fd (NIC2 — vmnet bridge). The fd is stored

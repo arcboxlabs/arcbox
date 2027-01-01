@@ -84,10 +84,12 @@ fn save(dir: &Path, run_ms: u64) -> Result<()> {
     let ram = Ram::anon(ram_size)?;
     ram.bytes_mut()[..GUEST.len()].copy_from_slice(GUEST);
     for (i, word) in ram.bytes_mut()[4 << 20..(4 << 20) + fill]
-        .chunks_exact_mut(8)
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
         .enumerate()
     {
-        word.copy_from_slice(&(i as u64 | 1).to_le_bytes());
+        *word = (i as u64 | 1).to_le_bytes();
     }
     // SAFETY: `ram` outlives the VM's use of the mapping: the vCPU thread is
     // joined and `vm` dropped before `ram` at the end of this function.

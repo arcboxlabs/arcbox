@@ -251,21 +251,18 @@ impl VirtioBlock {
     pub fn process_descriptor_chain(
         &self,
         descriptors: &[Descriptor],
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
     ) -> Result<(usize, BlockStatus)> {
         if descriptors.is_empty() {
             return Err(VirtioError::InvalidQueue("Empty descriptor chain".into()));
         }
 
         let header_desc = &descriptors[0];
-        let header_start = header_desc.addr as usize;
-        let header_end = header_start + BlockRequestHeader::SIZE;
+        let header_bytes = memory
+            .slice(header_desc.addr as usize, BlockRequestHeader::SIZE)
+            .ok_or_else(|| VirtioError::InvalidQueue("Header out of bounds".into()))?;
 
-        if header_end > memory.len() {
-            return Err(VirtioError::InvalidQueue("Header out of bounds".into()));
-        }
-
-        let header = BlockRequestHeader::from_bytes(&memory[header_start..header_end])
+        let header = BlockRequestHeader::from_bytes(header_bytes)
             .ok_or_else(|| VirtioError::InvalidQueue("Failed to parse header".into()))?;
 
         let request_type = BlockRequestType::try_from(header.request_type)?;
@@ -282,13 +279,11 @@ impl VirtioBlock {
                         continue; // Status byte
                     }
 
-                    let start = desc.addr as usize;
-                    let end = start + desc.len as usize;
-                    if end > memory.len() {
-                        return Err(VirtioError::InvalidQueue("Data out of bounds".into()));
-                    }
-
-                    let data = &mut memory[start..end];
+                    // SAFETY: writable descriptor buffers are device-owned during request execution.
+                    let data = unsafe { memory.slice_mut(desc.addr as usize, desc.len as usize) }
+                        .ok_or_else(|| {
+                        VirtioError::InvalidQueue("Data out of bounds".into())
+                    })?;
                     match self.handle_read(current_sector, data) {
                         Ok(n) => {
                             total_bytes += n;
@@ -306,13 +301,9 @@ impl VirtioBlock {
                         continue;
                     }
 
-                    let start = desc.addr as usize;
-                    let end = start + desc.len as usize;
-                    if end > memory.len() {
-                        return Err(VirtioError::InvalidQueue("Data out of bounds".into()));
-                    }
-
-                    let data = &memory[start..end];
+                    let data = memory
+                        .slice(desc.addr as usize, desc.len as usize)
+                        .ok_or_else(|| VirtioError::InvalidQueue("Data out of bounds".into()))?;
                     match self.handle_write(header.sector + (total_bytes as u64 / 512), data) {
                         Ok(n) => total_bytes += n,
                         Err(_) => return Ok((0, BlockStatus::IoErr)),
@@ -332,12 +323,10 @@ impl VirtioBlock {
                     if desc.is_write_only() {
                         continue;
                     }
-                    let start = desc.addr as usize;
-                    let end = start + desc.len as usize;
-                    if end > memory.len() {
-                        return Err(VirtioError::InvalidQueue("Data out of bounds".into()));
-                    }
-                    list.extend_from_slice(&memory[start..end]);
+                    let data = memory
+                        .slice(desc.addr as usize, desc.len as usize)
+                        .ok_or_else(|| VirtioError::InvalidQueue("Data out of bounds".into()))?;
+                    list.extend_from_slice(data);
                 }
                 let result = if matches!(request_type, BlockRequestType::Discard) {
                     self.handle_discard_list(&list)
@@ -355,12 +344,12 @@ impl VirtioBlock {
                     if !desc.is_write_only() || desc.len == 1 {
                         continue;
                     }
-                    let start = desc.addr as usize;
-                    let end = start + desc.len as usize;
-                    if end > memory.len() {
-                        return Err(VirtioError::InvalidQueue("Data out of bounds".into()));
-                    }
-                    match self.handle_get_id(&mut memory[start..end]) {
+                    // SAFETY: writable descriptor buffers are device-owned during request execution.
+                    let data = unsafe { memory.slice_mut(desc.addr as usize, desc.len as usize) }
+                        .ok_or_else(|| {
+                        VirtioError::InvalidQueue("Data out of bounds".into())
+                    })?;
+                    match self.handle_get_id(data) {
                         Ok(n) => return Ok((n, BlockStatus::Ok)),
                         Err(_) => return Ok((0, BlockStatus::IoErr)),
                     }

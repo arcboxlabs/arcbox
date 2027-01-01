@@ -783,8 +783,9 @@ impl Server {
                         Behavior::Idle => while let Ok(1..) = conn.read(&mut buf) {},
                         Behavior::Stream => {
                             for word in (0u64..).step_by(buf.len() / 8) {
-                                for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
-                                    chunk.copy_from_slice(&(word + i as u64).to_le_bytes());
+                                for (i, chunk) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate()
+                                {
+                                    *chunk = (word + i as u64).to_le_bytes();
                                 }
                                 if conn.write_all(&buf).is_err() {
                                     break;
