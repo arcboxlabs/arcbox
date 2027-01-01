@@ -129,6 +129,7 @@ from memory. Every new file is added to the index below.
 
 ### Logs
 
+- [2027-01-01 — Host `st_dev` remount drift heals under lock, and HV retires synchronous HVC block I/O after APFS CoW unshare stalls](logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md)
 - [2026-12-29 — HV `rx-inject` skips idle `InlineConn` `readv` scans on channel wakeups, `IcmpProxy` drops non-Echo frames before `EINVAL`, and guest/daemon steady-state log floods are silenced](logs/2026-12-29-hv-rx-inject-selective-readv-icmp-and-log-noise.md)
 - [2026-12-25 — Headless locked macOS Keychain skips CDSA unlock traps with backoff, and `[tls] enabled = false` disables local HTTPS cleanly](logs/2026-12-25-headless-keychain-locked-and-tls-config.md)
 - [2026-12-24 — System VM `serve` raises `RLIMIT_NOFILE` for BuildKit `RUN` steps, and `daemon.json` seeds a 20 GB BuildKit GC cache budget](logs/2026-12-24-guest-buildkit-nofile-and-gc.md)
