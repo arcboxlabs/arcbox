@@ -3,9 +3,9 @@
 //! Creates symlinks like `/usr/local/bin/docker` → `.app/Contents/MacOS/xbin/docker`
 //! so Docker CLI tools from the app bundle are available system-wide.
 
-use std::fs;
-use std::os::unix::fs as unix_fs;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{self as unix_fs, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use arcbox_constants::paths::is_arcbox_owned;
 use arcbox_helper::HelperError;
@@ -30,44 +30,76 @@ fn link_at(bin_dir: &Path, name: &CliName, target: &CliTarget) -> Result<(), Hel
     let link_path = bin_dir.join(name.as_str());
     let target_path = Path::new(target.as_str());
 
-    ensure_safe_cli_target(target_path, target)?;
-    if prepare_symlink_slot(&link_path, target_path, is_arcbox_owned)? == Slot::AlreadyCorrect {
+    let verified_target = ensure_safe_cli_target(target_path, target)?;
+    if prepare_symlink_slot(&link_path, &verified_target, is_arcbox_owned)? == Slot::AlreadyCorrect
+    {
         return Ok(());
     }
 
     fs::create_dir_all(bin_dir).map_err(|e| HelperError::io("create_dir", bin_dir, e))?;
 
-    unix_fs::symlink(target_path, &link_path).map_err(|e| HelperError::io("symlink", &link_path, e))
+    unix_fs::symlink(&verified_target, &link_path)
+        .map_err(|e| HelperError::io("symlink", &link_path, e))
 }
 
 fn unlink_at(bin_dir: &Path, name: &CliName) -> Result<(), HelperError> {
     remove_owned_symlink(&bin_dir.join(name.as_str()), is_arcbox_owned)
 }
 
-fn ensure_safe_cli_target(target_path: &Path, display: &CliTarget) -> Result<(), HelperError> {
-    let meta = fs::symlink_metadata(target_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            HelperError::CliTargetMissing {
-                target: display.to_string(),
-            }
-        } else {
-            HelperError::io("stat", target_path, e)
-        }
-    })?;
+fn ensure_safe_cli_target(target_path: &Path, display: &CliTarget) -> Result<PathBuf, HelperError> {
+    ensure_safe_cli_target_with(target_path, display, verify_release_cli_signature)
+}
 
-    if meta.file_type().is_symlink() {
-        return Err(HelperError::CliTargetIsSymlink {
-            target: display.to_string(),
-        });
-    }
+fn ensure_safe_cli_target_with(
+    target_path: &Path,
+    display: &CliTarget,
+    verify_signature: impl FnOnce(&Path) -> Result<(), HelperError>,
+) -> Result<PathBuf, HelperError> {
+    reject_intermediate_symlinks(target_path, display)?;
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target_path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HelperError::CliTargetMissing {
+                target: display.to_string(),
+            });
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(HelperError::CliTargetIsSymlink {
+                target: display.to_string(),
+            });
+        }
+        Err(e) => {
+            if let Ok(meta) = fs::symlink_metadata(target_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(HelperError::CliTargetIsSymlink {
+                        target: display.to_string(),
+                    });
+                }
+                if !meta.file_type().is_file() {
+                    return Err(HelperError::CliTargetNotFile {
+                        target: display.to_string(),
+                    });
+                }
+            }
+            return Err(HelperError::io("open", target_path, e));
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|e| HelperError::io("fstat", target_path, e))?;
     if !meta.file_type().is_file() {
         return Err(HelperError::CliTargetNotFile {
             target: display.to_string(),
         });
     }
 
-    let canonical = fs::canonicalize(target_path)
-        .map_err(|e| HelperError::io("canonicalize", target_path, e))?;
+    let canonical = fd_canonical_path(&file, target_path)?;
     if !is_arcbox_owned(&canonical) {
         return Err(HelperError::CliTargetEscaped {
             target: display.to_string(),
@@ -75,7 +107,143 @@ fn ensure_safe_cli_target(target_path: &Path, display: &CliTarget) -> Result<(),
         });
     }
 
+    verify_signature(&canonical)?;
+
+    // Re-check that `canonical` still resolves to the exact same regular-file
+    // inode we pinned via `file`, closing any swap window around signature check.
+    let post_meta =
+        fs::symlink_metadata(&canonical).map_err(|e| HelperError::io("stat", &canonical, e))?;
+    if post_meta.file_type().is_symlink() {
+        return Err(HelperError::CliTargetIsSymlink {
+            target: display.to_string(),
+        });
+    }
+    if !post_meta.file_type().is_file()
+        || post_meta.dev() != meta.dev()
+        || post_meta.ino() != meta.ino()
+        || post_meta.len() != meta.len()
+        || post_meta.mtime() != meta.mtime()
+        || post_meta.mtime_nsec() != meta.mtime_nsec()
+    {
+        return Err(HelperError::validation(format!(
+            "CLI target '{}' changed during verification",
+            display
+        )));
+    }
+
+    Ok(canonical)
+}
+
+fn reject_intermediate_symlinks(
+    target_path: &Path,
+    display: &CliTarget,
+) -> Result<(), HelperError> {
+    let mut current = target_path.parent();
+    while let Some(dir) = current {
+        if dir == Path::new("/") || dir == Path::new("/Users") || dir == Path::new("/Applications")
+        {
+            break;
+        }
+        if (dir.starts_with("/Users") || dir.starts_with("/Applications"))
+            && fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(HelperError::CliTargetIsSymlink {
+                target: display.to_string(),
+            });
+        }
+        current = dir.parent();
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn fd_canonical_path(file: &File, fallback_path: &Path) -> Result<PathBuf, HelperError> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `file` holds an open descriptor and `buf` provides `PATH_MAX`
+    // writable bytes, which macOS `F_GETPATH` NUL-terminates on success.
+    let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if ret == -1 {
+        return Err(HelperError::io(
+            "fcntl(F_GETPATH)",
+            fallback_path,
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let cstr = CStr::from_bytes_until_nul(&buf)
+        .map_err(|e| HelperError::io("fcntl(F_GETPATH)", fallback_path, e))?;
+    Ok(PathBuf::from(OsStr::from_bytes(cstr.to_bytes())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fd_canonical_path(_file: &File, fallback_path: &Path) -> Result<PathBuf, HelperError> {
+    fs::canonicalize(fallback_path).map_err(|e| HelperError::io("canonicalize", fallback_path, e))
+}
+
+#[cfg(debug_assertions)]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_release_cli_signature(_path: &Path) -> Result<(), HelperError> {
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn verify_release_cli_signature(path: &Path) -> Result<(), HelperError> {
+    verify_arcbox_cli_signature(path)
+}
+
+#[cfg(all(target_os = "macos", any(test, not(debug_assertions))))]
+fn static_validation_flags() -> security_framework::os::macos::code_signing::Flags {
+    use security_framework::os::macos::code_signing::Flags;
+    Flags::CHECK_ALL_ARCHITECTURES | Flags::STRICT_VALIDATE
+}
+
+#[cfg(all(target_os = "macos", any(test, not(debug_assertions))))]
+fn static_team_requirement(team_id: &str) -> String {
+    format!(
+        "anchor apple generic and \
+         certificate leaf[subject.OU] = \"{team_id}\""
+    )
+}
+
+#[cfg(all(target_os = "macos", any(test, not(debug_assertions))))]
+fn verify_static_code_requirement(path: &Path, requirement_str: &str) -> Result<(), HelperError> {
+    use core_foundation::url::CFURL;
+    use security_framework::os::macos::code_signing::{Flags, SecRequirement, SecStaticCode};
+
+    let url = CFURL::from_path(path, false).ok_or_else(|| {
+        HelperError::validation(format!(
+            "CLI target '{}' cannot be converted to CFURL",
+            path.display()
+        ))
+    })?;
+    let static_code = SecStaticCode::from_path(&url, Flags::NONE).map_err(|err| {
+        HelperError::validation(format!(
+            "CLI target '{}' static code inspection failed: {err}",
+            path.display()
+        ))
+    })?;
+    let requirement = requirement_str
+        .parse::<SecRequirement>()
+        .map_err(|err| HelperError::other(format!("invalid static code requirement: {err}")))?;
+    static_code
+        .check_validity(static_validation_flags(), &requirement)
+        .map_err(|err| {
+            HelperError::validation(format!(
+                "CLI target '{}' failed code signature verification: {err}",
+                path.display()
+            ))
+        })
+}
+
+#[cfg(all(target_os = "macos", any(test, not(debug_assertions))))]
+fn verify_arcbox_cli_signature(path: &Path) -> Result<(), HelperError> {
+    verify_static_code_requirement(
+        path,
+        &static_team_requirement(crate::server::peer_auth::TEAM_ID),
+    )
 }
 
 /// Outcome of inspecting a destination path before creating a managed symlink.
@@ -228,5 +396,66 @@ mod tests {
             assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(foreign));
             fs::remove_file(&link).unwrap();
         }
+    }
+
+    #[test]
+    fn rejects_directory_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let xbin_dir = dir.path().join("ArcBox.app/Contents/MacOS/xbin/docker");
+        fs::create_dir_all(&xbin_dir).unwrap();
+
+        let fake_display = "/Applications/ArcBox.app/Contents/MacOS/xbin/docker"
+            .parse::<CliTarget>()
+            .unwrap();
+        let err = ensure_safe_cli_target(&xbin_dir, &fake_display).unwrap_err();
+        assert!(matches!(err, HelperError::CliTargetNotFile { .. }), "{err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn static_signature_verifier_rejects_unsigned_and_non_arcbox_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let unsigned_script = dir.path().join("docker");
+        fs::write(&unsigned_script, b"#!/bin/sh\necho pwned\n").unwrap();
+
+        let err = super::verify_arcbox_cli_signature(&unsigned_script).unwrap_err();
+        assert!(
+            matches!(err, HelperError::Validation(_)),
+            "unsigned script must fail static code signature check, got: {err}"
+        );
+
+        // `/bin/ls` is validly Apple-signed, but does not carry ArcBox Team ID 422ACSY6Y5.
+        let apple_bin = Path::new("/bin/ls");
+        super::verify_static_code_requirement(apple_bin, "anchor apple")
+            .expect("/bin/ls must satisfy anchor apple");
+        let wrong_team = super::verify_arcbox_cli_signature(apple_bin).unwrap_err();
+        assert!(
+            matches!(wrong_team, HelperError::Validation(_)),
+            "non-ArcBox signed binary must be rejected, got: {wrong_team}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ensure_safe_cli_target_propagates_signature_rejection() {
+        let home = std::env::var("HOME").expect("HOME required");
+        let scratch =
+            PathBuf::from(home).join(format!(".arcbox-cli-sig-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let xbin = scratch.join("ArcBox.app/Contents/MacOS/xbin");
+        fs::create_dir_all(&xbin).unwrap();
+        let unsigned = xbin.join("docker");
+        fs::write(&unsigned, b"#!/bin/sh\necho unsigned\n").unwrap();
+
+        let target = unsigned.to_str().unwrap().parse::<CliTarget>().unwrap();
+        let res = super::ensure_safe_cli_target_with(
+            &unsigned,
+            &target,
+            super::verify_arcbox_cli_signature,
+        );
+        let _ = fs::remove_dir_all(&scratch);
+
+        let err = res.expect_err("unsigned bundle binary must be rejected");
+        assert!(matches!(err, HelperError::Validation(_)), "{err}");
     }
 }
