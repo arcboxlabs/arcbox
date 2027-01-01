@@ -101,6 +101,19 @@ impl CaInjectionCache {
         }
     }
 
+    /// Drops an `Injected` entry for `container_id` (keeping an `OptedOut`
+    /// one) once a start or restart has consumed or superseded it.
+    pub(crate) fn forget_injected(&self, container_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(
+            inner.entries.get(container_id),
+            Some(CaCacheEntry::Injected { .. })
+        ) {
+            inner.entries.remove(container_id);
+            inner.lru_order.retain(|id| id != container_id);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.inner
@@ -183,6 +196,14 @@ mod tests {
         cache.remove("c1");
         assert_eq!(cache.len(), 1);
         assert!(cache.lookup(1, "c1").is_none());
+
+        // `forget_injected` drops injected entries but keeps opt-outs.
+        cache.record_opted_out(1, "c4");
+        cache.forget_injected("c4");
+        assert_eq!(cache.lookup(1, "c4"), Some(CaCacheEntry::OptedOut));
+        cache.forget_injected("c3");
+        assert!(cache.lookup(1, "c3").is_none());
+        cache.record_injected(1, "c3", "fp-3".into(), Vec::new());
 
         // Advancing VM restart generation drops stale entries from old guests.
         assert!(cache.lookup(2, "c3").is_none());

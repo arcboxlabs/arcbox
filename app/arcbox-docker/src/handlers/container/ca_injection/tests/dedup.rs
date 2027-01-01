@@ -59,7 +59,8 @@ async fn create_and_start_reconciles_once_and_reruns_on_ca_rotation() {
     };
     assert_eq!(guest.state.ca_cache.len(), 1);
 
-    // 2. `docker start` with the same active CA skips reconciliation completely.
+    // 2. `docker start` with the same active CA skips reconciliation completely
+    //    and consumes the create-time entry.
     let started = operation(guest.state.clone(), "test", "start")
         .await
         .unwrap();
@@ -70,8 +71,9 @@ async fn create_and_start_reconciles_once_and_reruns_on_ca_rotation() {
         assert_eq!(data.writes, 1);
         assert_eq!(data.archive_requests, archives_after_create);
     }
+    assert_eq!(guest.state.ca_cache.len(), 0);
 
-    // 3. Stop + start again with unchanged CA still skips `/archive`.
+    // 3. Stop + start again reconciles: container code may have rewritten its bundles.
     assert_eq!(
         operation(guest.state.clone(), "test", "stop")
             .await
@@ -86,12 +88,16 @@ async fn create_and_start_reconciles_once_and_reruns_on_ca_rotation() {
             .status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        guest.data.lock().unwrap().archive_requests,
-        archives_after_create
-    );
+    let archives_after_second_start = {
+        let data = guest.data.lock().unwrap();
+        assert!(data.archive_requests > archives_after_create);
+        // The bundle already holds the active CA, so the rewrite is skipped.
+        assert_eq!(data.writes, 1);
+        data.archive_requests
+    };
+    assert_eq!(guest.state.ca_cache.len(), 0);
 
-    // 4. Stop + rotate active CA -> next `start` detects fingerprint mismatch and re-reconciles.
+    // 4. Stop + rotate active CA -> next `start` rewrites the bundle to the new root.
     assert_eq!(
         operation(guest.state.clone(), "test", "stop")
             .await
@@ -110,20 +116,32 @@ async fn create_and_start_reconciles_once_and_reruns_on_ca_rotation() {
     {
         let data = guest.data.lock().unwrap();
         assert_eq!(data.writes, 2);
-        assert!(data.archive_requests > archives_after_create);
+        assert!(data.archive_requests > archives_after_second_start);
         let bundle = String::from_utf8_lossy(&data.bundle);
         assert!(bundle.contains(std::str::from_utf8(&ca_v2).unwrap().trim()));
         assert!(!bundle.contains(std::str::from_utf8(&ca_v1).unwrap().trim()));
     }
 
-    // 5. `docker rm` evicts the cached container entry.
+    // 5. `docker rm` evicts a cached create-time entry that no start consumed.
+    assert_eq!(
+        operation(guest.state.clone(), "test", "stop")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        create(guest.state.clone()).await.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(guest.state.ca_cache.len(), 1);
     assert_eq!(
         remove(guest.state.clone(), "test").await.status(),
         StatusCode::NO_CONTENT
     );
     assert_eq!(guest.state.ca_cache.len(), 0);
 
-    // 6. Opt-out containers cache `OptedOut` on create and skip root loading on start.
+    // 6. Opt-out containers cache `OptedOut` on create and skip root loading on every start.
     let mut opted_out_meta = metadata();
     opted_out_meta["Config"]["Labels"] = json!({ OPT_OUT: "false" });
     let opted_out = guest::Guest::new(opted_out_meta).await;
@@ -136,6 +154,21 @@ async fn create_and_start_reconciles_once_and_reruns_on_ca_rotation() {
         StatusCode::CREATED
     );
     assert_eq!(opted_out.state.ca_cache.len(), 1);
+    assert_eq!(
+        operation(opted_out.state.clone(), "test", "start")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(opted_out.state.ca_cache.len(), 1);
+    assert_eq!(
+        operation(opted_out.state.clone(), "test", "stop")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(
         operation(opted_out.state.clone(), "test", "start")
             .await

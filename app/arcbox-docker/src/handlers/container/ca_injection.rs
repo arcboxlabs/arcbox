@@ -192,8 +192,12 @@ pub(super) async fn proxy_start(
 }
 
 /// Reconciles CA trust bundles before `start_container`, skipping guest I/O
-/// completely when `after_create` (or a previous start) already recorded an
-/// opt-out or injected the currently active CA fingerprint.
+/// when the container opted out or when `after_create` injected the currently
+/// active CA fingerprint.
+///
+/// The create-time `Injected` entry covers only create -> first start: once
+/// container code has run it may rewrite its bundles (`update-ca-certificates`),
+/// so every later start reconciles again, matching `restart`.
 pub(super) async fn reconcile_for_start(
     state: &AppState,
     id: &str,
@@ -202,6 +206,28 @@ pub(super) async fn reconcile_for_start(
     if !state.runtime.config().tls.enabled {
         return Ok(Vec::new());
     }
+    let result = reconcile_for_start_inner(state, id, inspect).await;
+    state.ca_cache.forget_injected(id);
+    result
+}
+
+/// Reconciles before `restart_container`; never leaves an `Injected` entry
+/// behind for a later start to skip on.
+pub(super) async fn reconcile_for_restart(
+    state: &AppState,
+    id: &str,
+    inspect: &[u8],
+) -> Result<Vec<String>> {
+    let result = reconcile_with_inspect(state, id, inspect).await;
+    state.ca_cache.forget_injected(id);
+    result
+}
+
+async fn reconcile_for_start_inner(
+    state: &AppState,
+    id: &str,
+    inspect: &[u8],
+) -> Result<Vec<String>> {
     let generation = state.runtime.system_vm_restart_generation();
     match state.ca_cache.lookup(generation, id) {
         Some(CaCacheEntry::OptedOut) => Ok(Vec::new()),

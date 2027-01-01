@@ -226,7 +226,7 @@ pub async fn restart_container(
     tracing::Span::current().record("container_id", lifecycle.id.as_str());
     let uri = lifecycle.uri(&uri)?;
     let warnings =
-        ca_injection::reconcile_with_inspect(&state, &lifecycle.id, &lifecycle.inspect).await?;
+        ca_injection::reconcile_for_restart(&state, &lifecycle.id, &lifecycle.inspect).await?;
     let mut response = ca_injection::proxy_start(&state, &uri, req).await?;
     ca_injection::report_warnings(&mut response, warnings);
 

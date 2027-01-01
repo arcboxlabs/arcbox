@@ -232,6 +232,24 @@ async fn guest_agent_inject_container_ca_runs_end_to_end_without_archive_roundtr
             assert_eq!(calls[1].ca_pem.as_bytes(), ca_v2.as_slice());
             assert_ne!(calls[1].ca_fingerprint, calls[0].ca_fingerprint);
         }
+
+        // A later stop + start with an unchanged CA reconciles again (one-shot dedup).
+        assert_eq!(
+            operation(guest.state.clone(), "test", "stop")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            operation(guest.state.clone(), "test", "start")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 3);
+        assert_eq!(guest.state.ca_cache.len(), 0);
         let data = guest.data.lock().unwrap();
         assert_eq!(data.archive_requests, 0);
         assert_eq!(data.writes, 0);
