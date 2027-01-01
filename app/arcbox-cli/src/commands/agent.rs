@@ -181,6 +181,23 @@ where
     Ok(env)
 }
 
+/// Reject explicit network/egress flags when attaching to a pre-existing
+/// sandbox whose network configuration was already fixed at creation time.
+fn ensure_action_accepts_network(
+    id: &str,
+    action: &Action,
+    has_network_override: bool,
+) -> Result<()> {
+    if has_network_override && matches!(action, Action::Attach | Action::WaitReady) {
+        bail!(
+            "sandbox '{id}' already exists — network and egress flags only apply when \
+             creating a sandbox. Use --id <name> for a new sandbox, or recreate it after \
+             `abctl sandbox rm {id}`"
+        );
+    }
+    Ok(())
+}
+
 /// Run an agent session, creating or reusing its sandbox as needed.
 pub async fn execute(def: &AgentDef, args: AgentArgs) -> Result<()> {
     let network = args.egress.to_proto()?;
@@ -192,7 +209,9 @@ pub async fn execute(def: &AgentDef, args: AgentArgs) -> Result<()> {
     let client = SandboxServiceClient::new(transport.clone(), config.clone());
 
     let existing = inspect(&client, &id).await?;
-    match plan_action(existing.as_ref().map(state_of)) {
+    let action = plan_action(existing.as_ref().map(state_of));
+    ensure_action_accepts_network(&id, &action, network.is_some())?;
+    match action {
         Action::Attach => {}
         Action::WaitReady => wait_ready(&client, &id).await?,
         Action::Refuse => {
@@ -494,5 +513,21 @@ mod tests {
             panic!("expected claude command");
         };
         assert!(args_conflict.egress.to_proto().is_err());
+    }
+
+    #[test]
+    fn reused_sandbox_rejects_explicit_egress_flags() {
+        for action in [Action::Attach, Action::WaitReady] {
+            assert!(ensure_action_accepts_network("agent-claude", &action, false).is_ok());
+            let err = ensure_action_accepts_network("agent-claude", &action, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("only apply when creating a sandbox"), "{err}");
+            assert!(err.contains("--id <name>"), "{err}");
+            assert!(err.contains("abctl sandbox rm agent-claude"), "{err}");
+        }
+        for action in [Action::Create, Action::Recreate] {
+            assert!(ensure_action_accepts_network("agent-claude", &action, true).is_ok());
+        }
     }
 }

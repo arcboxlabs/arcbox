@@ -406,8 +406,6 @@ pub struct RestoreArgs {
     /// Sandbox auto-destruction timeout in seconds (0 = no limit)
     #[arg(long, default_value = "0")]
     pub ttl: u32,
-    #[command(flatten)]
-    pub egress: SandboxNetworkArgs,
 }
 
 #[derive(Args)]
@@ -1993,5 +1991,24 @@ mod tests {
                 "labels": {"team": "infra"},
             })
         );
+    }
+
+    #[test]
+    fn sandbox_restore_does_not_accept_create_only_egress_flags() {
+        use clap::Parser as _;
+
+        for flag in [
+            vec!["--network", "none"],
+            vec!["--allow-host"],
+            vec!["--allow-host-port", "8080"],
+            vec!["--allow-local-network"],
+        ] {
+            let mut argv = vec!["abctl", "sandbox", "restore", "snap-1"];
+            argv.extend(flag);
+            assert!(
+                crate::commands::Cli::try_parse_from(&argv).is_err(),
+                "restore must reject {argv:?}"
+            );
+        }
     }
 }
