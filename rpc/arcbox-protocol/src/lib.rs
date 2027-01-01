@@ -283,3 +283,28 @@ pub type PingRequest = AgentPingRequest;
 
 /// Backward compatibility: Ping response (alias for `AgentPingResponse`).
 pub type PingResponse = AgentPingResponse;
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use crate::sandbox_v1::{NetworkMode, NetworkSpec, TemplateDefaults};
+
+    #[test]
+    fn sandbox_network_spec_and_template_defaults_round_trip() {
+        let net = NetworkSpec {
+            mode: NetworkMode::Enabled as i32,
+            allow_host_ports: vec![3000, 8080],
+            allow_host: false,
+            allow_local_network: true,
+        };
+        let defaults = TemplateDefaults {
+            network: Some(net.clone()),
+            ..Default::default()
+        };
+
+        let bytes = defaults.encode_to_vec();
+        let decoded = TemplateDefaults::decode(bytes.as_slice()).expect("decode TemplateDefaults");
+        assert_eq!(decoded.network, Some(net));
+    }
+}

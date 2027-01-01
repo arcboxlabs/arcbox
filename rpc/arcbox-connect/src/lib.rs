@@ -41,3 +41,30 @@ pub use arcbox::v1;
 /// crate generates.
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/arcbox_connect.protoset"));
+
+#[cfg(test)]
+mod tests {
+    use buffa::Message;
+
+    use crate::sandbox_v1::{NetworkMode, NetworkSpec, TemplateDefaults};
+
+    #[test]
+    fn sandbox_network_spec_and_template_defaults_round_trip() {
+        let net = NetworkSpec {
+            mode: NetworkMode::Enabled.into(),
+            allow_host_ports: vec![3000, 8080],
+            allow_host: false,
+            allow_local_network: true,
+            ..Default::default()
+        };
+        let defaults = TemplateDefaults {
+            network: Some(net.clone()).into(),
+            ..Default::default()
+        };
+
+        let bytes = defaults.encode_to_vec();
+        let decoded =
+            TemplateDefaults::decode_from_slice(&bytes).expect("decode buffa TemplateDefaults");
+        assert_eq!(decoded.network.as_option(), Some(&net));
+    }
+}
