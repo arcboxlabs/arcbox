@@ -26,6 +26,40 @@ const MAX_PACKET: usize = 512;
 /// Upstream forwarding timeout.
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv4Subnet {
+    net: u32,
+    mask: u32,
+}
+
+impl Ipv4Subnet {
+    const DEFAULT_SANDBOX: Self = Self::new(Ipv4Addr::new(172, 20, 0, 0), 16);
+    const INVARIANT_SANDBOX: Self = Self::new(Ipv4Addr::new(169, 254, 100, 0), 30);
+
+    const fn new(addr: Ipv4Addr, prefix_len: u8) -> Self {
+        let mask = if prefix_len == 0 {
+            0
+        } else {
+            !0u32 << (32 - prefix_len)
+        };
+        Self {
+            net: addr.to_bits() & mask,
+            mask,
+        }
+    }
+
+    fn parse(cidr: &str) -> Option<Self> {
+        let (ip_str, prefix_str) = cidr.trim().split_once('/')?;
+        let ip: Ipv4Addr = ip_str.parse().ok()?;
+        let prefix: u8 = prefix_str.parse().ok()?;
+        (prefix <= 32).then(|| Self::new(ip, prefix))
+    }
+
+    const fn contains(self, ip: Ipv4Addr) -> bool {
+        (ip.to_bits() & self.mask) == self.net
+    }
+}
+
 /// Current resource claims and addresses, keyed by owner identity.
 /// Keep guards within synchronous memory operations so teardown can revoke authority.
 pub type DnsRegistry = Arc<RwLock<Registry>>;
@@ -34,6 +68,7 @@ pub type DnsRegistry = Arc<RwLock<Registry>>;
 pub struct GuestDnsServer {
     domain: Domain,
     registry: DnsRegistry,
+    sandbox_subnet: Ipv4Subnet,
     cancel: CancellationToken,
 }
 
@@ -47,8 +82,35 @@ impl GuestDnsServer {
         Ok(Self {
             domain,
             registry: Arc::new(RwLock::new(registry)),
+            sandbox_subnet: Ipv4Subnet::DEFAULT_SANDBOX,
             cancel,
         })
+    }
+
+    /// Configures an additional sandbox pool CIDR (e.g. from `vmm.toml`) whose
+    /// peers are isolated from internal container and machine DNS discovery.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[must_use]
+    pub fn with_sandbox_cidr(mut self, cidr: &str) -> Self {
+        if let Some(subnet) = Ipv4Subnet::parse(cidr) {
+            self.sandbox_subnet = subnet;
+        }
+        self
+    }
+
+    /// Whether `peer` belongs to a nested Firecracker sandbox subnet.
+    #[must_use]
+    pub fn is_sandbox_peer(&self, peer: IpAddr) -> bool {
+        let v4 = match peer {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(mapped) => mapped,
+                None => return false,
+            },
+        };
+        Ipv4Subnet::DEFAULT_SANDBOX.contains(v4)
+            || Ipv4Subnet::INVARIANT_SANDBOX.contains(v4)
+            || self.sandbox_subnet.contains(v4)
     }
 
     /// Returns the suffix shared by DNS registration and HTTP discovery.
@@ -110,11 +172,18 @@ impl GuestDnsServer {
                 result = sock.recv_from(&mut buf) => {
                     let (len, peer) = result?;
                     let data = &buf[..len];
+                    let from_sandbox = self.is_sandbox_peer(peer.ip());
 
-                    match self.handle_query(data).await {
+                    match self.handle_query_from(data, peer.ip()).await {
                         Ok(response) => {
                             if let Err(e) = sock.send_to(&response, peer).await {
                                 tracing::warn!(error = %e, "dns: failed to send response");
+                            }
+                        }
+                        Err(e) if from_sandbox => {
+                            tracing::debug!(error = %e, %peer, "dns: sandbox query rejected without gateway fallback");
+                            if let Ok(fail) = arcbox_dns::build_servfail(data) {
+                                let _ = sock.send_to(&fail, peer).await;
                             }
                         }
                         Err(e) => {
@@ -137,13 +206,41 @@ impl GuestDnsServer {
         }
     }
 
-    /// Handles a single DNS query: local lookup, then forward.
-    async fn handle_query(&self, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    /// Handles a single DNS query from `peer`: local policy/lookup, then forward.
+    async fn handle_query_from(&self, data: &[u8], peer: IpAddr) -> anyhow::Result<Vec<u8>> {
         let query = DnsQuery::parse(data)?;
-        match self.local_response(data, &query)? {
+        match self.response_for_peer(data, &query, peer)? {
             Some(response) => Ok(response),
             None => self.forward_to_gateway(data).await,
         }
+    }
+
+    fn response_for_peer(
+        &self,
+        data: &[u8],
+        query: &DnsQuery,
+        peer: IpAddr,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if self.is_sandbox_peer(peer) {
+            return self.sandbox_response(data, query);
+        }
+        self.local_response(data, query)
+    }
+
+    fn sandbox_response(&self, data: &[u8], query: &DnsQuery) -> anyhow::Result<Option<Vec<u8>>> {
+        let name = query.name.trim_end_matches('.').to_ascii_lowercase();
+        let domain = self.domain.as_str();
+        let domain_suffix = format!(".{domain}");
+        let tld = name.rsplit('.').next().unwrap_or("");
+        let is_internal = matches!(tld, "local" | "localhost" | "internal")
+            || name == domain
+            || name.ends_with(&domain_suffix)
+            || name == "host";
+        if is_internal {
+            return Ok(Some(arcbox_dns::build_nxdomain(data)?));
+        }
+        // Never expose internal short-name container/sandbox claims to sandboxes.
+        Ok(None)
     }
 
     fn local_response(&self, data: &[u8], query: &DnsQuery) -> anyhow::Result<Option<Vec<u8>>> {
@@ -529,5 +626,85 @@ mod tests {
             }
             assert!(local_query(&server, "remote.local", qtype).is_none());
         }
+    }
+
+    #[test]
+    fn sandbox_peers_get_nxdomain_for_internal_domains_and_cannot_discover_containers() {
+        let server =
+            GuestDnsServer::new("containers.test".parse().unwrap(), CancellationToken::new())
+                .unwrap()
+                .with_sandbox_cidr("10.99.0.0/16");
+        register(&server, "web.demo", "c1", Ipv4Addr::new(172, 17, 0, 2));
+        register(&server, "redis", "c2", Ipv4Addr::new(172, 17, 0, 3));
+        server.register_sandbox("sib", "172.20.0.9").unwrap();
+
+        let mk_packet = |name: &str, qtype: DnsRecordType| {
+            let mut packet = vec![0xab, 0xcd, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                packet.push(u8::try_from(label.len()).unwrap());
+                packet.extend_from_slice(label.as_bytes());
+            }
+            packet.push(0);
+            packet.extend_from_slice(&u16::from(qtype).to_be_bytes());
+            packet.extend_from_slice(&1_u16.to_be_bytes());
+            packet
+        };
+
+        for peer in [
+            "172.20.0.2".parse::<IpAddr>().unwrap(),
+            "::ffff:172.20.0.2".parse().unwrap(),
+            "169.254.100.2".parse().unwrap(),
+            "10.99.1.5".parse().unwrap(),
+        ] {
+            assert!(server.is_sandbox_peer(peer), "{peer}");
+            for blocked in [
+                "arcbox.local",
+                "web.arcbox.local",
+                "ubuntu.machine.arcbox.local",
+                "sib.sandbox.arcbox.local",
+                "containers.test",
+                "web.demo.containers.test",
+                "sib.sandbox.containers.test",
+                "host",
+                "host.docker.internal",
+                "gateway.docker.internal",
+                "printer.local",
+                "api.localhost",
+            ] {
+                for qtype in [DnsRecordType::A, DnsRecordType::from(28)] {
+                    let pkt = mk_packet(blocked, qtype);
+                    let query = DnsQuery::parse(&pkt).unwrap();
+                    let resp = server
+                        .response_for_peer(&pkt, &query, peer)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(resp[3] & 0x0f, 3, "{blocked} from {peer} must NXDOMAIN");
+                }
+            }
+
+            // Registered short container names and external domains do NOT resolve locally.
+            for pass_through in ["redis", "web.demo", "example.com", "api.openai.com"] {
+                let pkt = mk_packet(pass_through, DnsRecordType::A);
+                let query = DnsQuery::parse(&pkt).unwrap();
+                assert!(
+                    server
+                        .response_for_peer(&pkt, &query, peer)
+                        .unwrap()
+                        .is_none(),
+                    "{pass_through} from {peer} must skip internal registry"
+                );
+            }
+        }
+
+        // Non-sandbox System VM peers continue resolving container names locally.
+        let system_peer: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(!server.is_sandbox_peer(system_peer));
+        let pkt = mk_packet("redis", DnsRecordType::A);
+        let query = DnsQuery::parse(&pkt).unwrap();
+        let resp = server
+            .response_for_peer(&pkt, &query, system_peer)
+            .unwrap()
+            .unwrap();
+        assert!(resp.ends_with(&[172, 17, 0, 3]));
     }
 }

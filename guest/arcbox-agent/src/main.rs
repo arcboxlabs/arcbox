@@ -313,7 +313,10 @@ async fn main() -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
 
     // Start the guest DNS server (0.0.0.0:53).
-    let dns = std::sync::Arc::new(dns_server::GuestDnsServer::new(domain, cancel.clone())?);
+    let dns_server = dns_server::GuestDnsServer::new(domain, cancel.clone())?;
+    #[cfg(target_os = "linux")]
+    let dns_server = dns_server.with_sandbox_cidr(&config::load().runtime.network.cidr);
+    let dns = std::sync::Arc::new(dns_server);
     let dns_handle = {
         let dns = Arc::clone(&dns);
         tokio::spawn(async move {
