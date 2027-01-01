@@ -84,6 +84,13 @@ impl NatEngineConfig {
         self
     }
 
+    /// Sets the maximum connection tracking table capacity.
+    #[must_use]
+    pub fn with_conntrack_size(mut self, size: usize) -> Self {
+        self.conntrack_size = size;
+        self
+    }
+
     /// Disables the fast path cache.
     #[must_use]
     pub fn without_fast_cache(mut self) -> Self {
