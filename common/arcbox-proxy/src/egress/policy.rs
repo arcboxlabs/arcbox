@@ -121,7 +121,11 @@ impl EgressPolicy {
                 if dst_ip == IpAddr::V4(gateway_ip) {
                     return localhost;
                 }
-                match unwrap_embedded_ipv4(dst_ip) {
+                let effective = unwrap_embedded_ipv4(dst_ip);
+                if effective == IpAddr::V4(gateway_ip) {
+                    return EgressAction::Deny;
+                }
+                match effective {
                     IpAddr::V4(v4) if matches!(v4.octets()[0], 0 | 127) => EgressAction::Deny,
                     IpAddr::V6(v6) if v6.is_loopback() || v6.is_unspecified() => EgressAction::Deny,
                     _ => EgressAction::Allow { target_ip: dst_ip },
@@ -134,13 +138,16 @@ impl EgressPolicy {
             } => {
                 let host_ok =
                     *allow_host || dst_port.is_some_and(|p| allow_host_ports.contains(&p));
-                let effective = unwrap_embedded_ipv4(dst_ip);
-                if dst_ip == IpAddr::V4(gateway_ip) || effective == IpAddr::V4(gateway_ip) {
+                if dst_ip == IpAddr::V4(gateway_ip) {
                     return if host_ok {
                         localhost
                     } else {
                         EgressAction::Deny
                     };
+                }
+                let effective = unwrap_embedded_ipv4(dst_ip);
+                if effective == IpAddr::V4(gateway_ip) {
+                    return EgressAction::Deny;
                 }
                 match effective {
                     IpAddr::V4(v4)
@@ -176,7 +183,7 @@ impl EgressPolicy {
         }
         let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = clean.parse::<IpAddr>() {
-            if ip == IpAddr::V4(gateway_ip)
+            if unwrap_embedded_ipv4(ip) == IpAddr::V4(gateway_ip)
                 || self.evaluate_ip(ip, Some(port), gateway_ip) == EgressAction::Deny
             {
                 return Err(io::Error::new(
@@ -212,7 +219,7 @@ impl EgressPolicy {
         }
         let mut allowed = Vec::with_capacity(resolved.len());
         for addr in resolved {
-            if addr.ip() == IpAddr::V4(gateway_ip)
+            if unwrap_embedded_ipv4(addr.ip()) == IpAddr::V4(gateway_ip)
                 || self.evaluate_ip(addr.ip(), Some(addr.port()), gateway_ip) == EgressAction::Deny
             {
                 if matches!(self, Self::SandboxRestricted { .. }) {
@@ -286,7 +293,9 @@ const fn is_ula_ipv6(ip: Ipv6Addr) -> bool {
     (ip.octets()[0] & 0xfe) == 0xfc
 }
 
-/// Returns true if `host` uses a local/private DNS suffix (`localhost`, `*.local`, `*.internal`).
+/// Returns true if `host` uses a local/private DNS suffix (`localhost`,
+/// `*.local`, `*.internal`) or a non-canonical `inet_aton` numeric/hex IPv4
+/// form (`127.1`, `0177.0.0.1`, `2130706433`, `0x7f000001`, `0x7f.0.0.1`).
 #[must_use]
 pub fn is_restricted_local_hostname(host: &str) -> bool {
     let trimmed = host.trim().trim_end_matches('.');
@@ -295,7 +304,17 @@ pub fn is_restricted_local_hostname(host: &str) -> bool {
             tld.eq_ignore_ascii_case("localhost")
                 || tld.eq_ignore_ascii_case("local")
                 || tld.eq_ignore_ascii_case("internal")
+                || (!tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+                || is_hex_int_label(tld)
         })
+}
+
+#[inline]
+fn is_hex_int_label(label: &str) -> bool {
+    label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -354,6 +373,20 @@ mod tests {
         assert_eq!(by_port.evaluate_ip(GW.into(), None, GW), EgressAction::Deny);
         let host_ok = EgressPolicy::sandbox_restricted().with_allow_host(true);
         assert_eq!(host_ok.evaluate_ip(GW.into(), None, GW), lo);
+        let all_open = EgressPolicy::sandbox_restricted()
+            .with_allow_host(true)
+            .with_allow_host_ports([8080])
+            .with_allow_local_network(true);
+        for embedded_gw in ["::ffff:10.0.2.1", "64:ff9b::0a00:0201"] {
+            let ip: IpAddr = embedded_gw.parse().unwrap();
+            assert_eq!(all_open.evaluate_ip(ip, Some(8080), GW), EgressAction::Deny);
+            assert!(all_open.check_proxy_target(embedded_gw, 8080, GW).is_err());
+            assert!(
+                all_open
+                    .check_proxy_target(&format!("[{embedded_gw}]"), 8080, GW)
+                    .is_err()
+            );
+        }
 
         let lan = EgressPolicy::sandbox_restricted().with_allow_local_network(true);
         for s in "10.0.2.99 172.20.0.5 192.168.1.10 100.100.100.100 fd00::1234".split_whitespace() {
@@ -374,7 +407,8 @@ mod tests {
         let strict = EgressPolicy::sandbox_restricted();
         let bad = "localhost api.localhost printer.local app.arcbox.local \
             metadata.google.internal host.docker.internal 127.0.0.1 169.254.169.254 \
-            10.0.2.1 [::1] [::ffff:127.0.0.1] [64:ff9b::7f00:1]";
+            10.0.2.1 [::1] [::ffff:127.0.0.1] [64:ff9b::7f00:1] \
+            127.1 0177.0.0.1 2130706433 0x7f000001 0X7F000001 0x7f.0.0.1 0x7f.0x1 0";
         for host in bad.split_whitespace() {
             assert!(strict.check_proxy_target(host, 443, GW).is_err(), "{host}");
         }
@@ -383,11 +417,15 @@ mod tests {
                 .check_proxy_target("api.anthropic.com", 443, GW)
                 .is_ok()
         );
-        assert!(
-            strict
-                .resolve_and_check_host("127.0.0.1", 80, GW)
-                .await
-                .is_err()
-        );
+        assert!(strict.check_proxy_target("1password.com", 443, GW).is_ok());
+        for bad_dns in ["127.0.0.1", "::ffff:10.0.2.1", "64:ff9b::0a00:0201"] {
+            let open = EgressPolicy::sandbox_restricted()
+                .with_allow_host(true)
+                .with_allow_local_network(true);
+            assert!(
+                open.resolve_and_check_host(bad_dns, 80, GW).await.is_err(),
+                "{bad_dns}"
+            );
+        }
     }
 }

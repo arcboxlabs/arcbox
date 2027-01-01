@@ -583,10 +583,21 @@ mod tests {
 
         let by_port = DefaultEgress::with_policy(
             gw,
-            None,
+            Some(env(false, false, true)),
             2,
             EgressPolicy::sandbox_restricted().with_allow_host_ports([port]),
         );
+        for embedded_gw in ["::ffff:10.0.2.1", "64:ff9b::0a00:0201"] {
+            let out = by_port.resolve(mk(embedded_gw, port, None)).await.unwrap();
+            assert!(matches!(out, EgressOutcome::Reject), "{embedded_gw}");
+        }
+        for shorthand in ["127.1", "0177.0.0.1", "2130706433", "0x7f000001"] {
+            let out = by_port
+                .resolve(mk("198.18.0.20", port, Some(shorthand)))
+                .await
+                .unwrap();
+            assert!(matches!(out, EgressOutcome::Reject), "{shorthand}");
+        }
         let bad = mk(
             "10.0.2.1",
             port.wrapping_add(1),
