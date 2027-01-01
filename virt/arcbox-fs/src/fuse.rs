@@ -82,6 +82,14 @@ pub mod falloc_flags {
     pub const FALLOC_FL_UNSHARE_RANGE: u32 = 0x40;
 }
 
+/// `renameat2(2)` flags carried in `FUSE_RENAME2` (Linux UAPI values).
+pub mod rename_flags {
+    /// Do not overwrite an existing target (`RENAME_NOREPLACE`).
+    pub const RENAME_NOREPLACE: u32 = 1 << 0;
+    /// Atomically exchange old and new paths (`RENAME_EXCHANGE`).
+    pub const RENAME_EXCHANGE: u32 = 1 << 1;
+}
+
 // FUSE init flags
 pub const FUSE_ASYNC_READ: u32 = 1 << 0;
 pub const FUSE_POSIX_LOCKS: u32 = 1 << 1;

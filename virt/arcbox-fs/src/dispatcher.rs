@@ -40,8 +40,8 @@ use crate::fuse::{
     FuseAccessIn, FuseAttr, FuseAttrOut, FuseBatchForgetIn, FuseCreateIn, FuseDirent, FuseEntryOut,
     FuseFallocateIn, FuseFlushIn, FuseForgetIn, FuseForgetOne, FuseFsyncIn, FuseGetxattrIn,
     FuseGetxattrOut, FuseInHeader, FuseLinkIn, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseMknodIn,
-    FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRenameIn,
-    FuseSetattrIn, FuseSetxattrIn, FuseStatfsOut, FuseWriteIn, FuseWriteOut,
+    FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRename2In,
+    FuseRenameIn, FuseSetattrIn, FuseSetxattrIn, FuseStatfsOut, FuseWriteIn, FuseWriteOut,
 };
 use crate::passthrough::PassthroughFs;
 
@@ -182,6 +182,7 @@ impl FuseDispatcher {
             FuseOpcode::Rmdir => self.handle_rmdir(&ctx, body, &mut response),
             FuseOpcode::Symlink => self.handle_symlink(&ctx, body, &mut response),
             FuseOpcode::Rename => self.handle_rename(&ctx, body, &mut response),
+            FuseOpcode::Rename2 => self.handle_rename2(&ctx, body, &mut response),
             FuseOpcode::Link => self.handle_link(&ctx, body, &mut response),
             FuseOpcode::Open => self.handle_open(&ctx, body, &mut response),
             FuseOpcode::Read => self.handle_read(&ctx, body, &mut response),

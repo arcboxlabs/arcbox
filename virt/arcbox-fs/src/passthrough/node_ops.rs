@@ -214,50 +214,109 @@ impl PassthroughFs {
         self.register_created(&parent_rel, name, stat_file_type(&st), &st)
     }
 
-    /// Removes a file.
+    fn unlink_entry(&self, parent: u64, name: &OsStr, flags: libc::c_int) -> Result<()> {
+        let name_cstr = validate_component(name)?;
+        let (parent_fd, parent_rel) = self.open_dir_inode(parent)?;
+        // SAFETY: `parent_fd` is a live directory fd and `unlinkat` never follows leaf symlinks.
+        if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name_cstr.as_ptr(), flags) } != 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+        let rel = join_rel(&parent_rel, name);
+        if let Ok(mut table) = self.inodes.write() {
+            table.detach_path(&rel);
+        }
+        Ok(())
+    }
+
+    /// Removes a non-directory entry via `unlinkat(..., 0)`.
     pub fn unlink(&self, parent: u64, name: &OsStr) -> Result<()> {
-        let path = self.get_path(parent, name)?;
-        std::fs::remove_file(&path).map_err(FsError::io)?;
-        let rel = self.relative_path(&path);
-        if let Ok(mut table) = self.inodes.write() {
-            table.detach_path(&rel);
-        }
-        Ok(())
+        self.unlink_entry(parent, name, 0)
     }
 
-    /// Removes a directory.
+    /// Removes an empty directory via `unlinkat(..., AT_REMOVEDIR)`.
     pub fn rmdir(&self, parent: u64, name: &OsStr) -> Result<()> {
-        let path = self.get_path(parent, name)?;
-        std::fs::remove_dir(&path).map_err(FsError::io)?;
-        let rel = self.relative_path(&path);
-        if let Ok(mut table) = self.inodes.write() {
-            table.detach_path(&rel);
-        }
-        Ok(())
+        self.unlink_entry(parent, name, libc::AT_REMOVEDIR)
     }
 
-    /// Renames a file or directory.
+    /// Renames a file or directory via `renameat` / `renameatx_np` / `renameat2`,
+    /// cascading updated paths across all cached descendants.
     pub fn rename(
         &self,
         parent: u64,
         name: &OsStr,
         new_parent: u64,
         new_name: &OsStr,
-        _flags: u32,
+        flags: u32,
     ) -> Result<()> {
-        let old_path = self.get_path(parent, name)?;
-        let new_path = self.get_path(new_parent, new_name)?;
+        use crate::fuse::rename_flags::{RENAME_EXCHANGE, RENAME_NOREPLACE};
 
-        std::fs::rename(&old_path, &new_path).map_err(FsError::io)?;
-        self.invalidate_negative_cache(&old_path);
-        self.invalidate_negative_cache(&new_path);
+        if (flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE)) != 0
+            || (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE))
+                == (RENAME_NOREPLACE | RENAME_EXCHANGE)
+        {
+            return Err(FsError::io(std::io::Error::from_raw_os_error(libc::EINVAL)));
+        }
 
-        let old_relative = self.relative_path(&old_path);
-        let new_relative = self.relative_path(&new_path);
+        let old_cstr = validate_component(name)?;
+        let new_cstr = validate_component(new_name)?;
+        let (old_fd, old_parent_rel) = self.open_dir_inode(parent)?;
+        let (new_fd, new_parent_rel) = self.open_dir_inode(new_parent)?;
+
+        let ret = if flags == 0 {
+            // SAFETY: both directory fds are live and names are NUL-terminated.
+            unsafe {
+                libc::renameat(
+                    old_fd.as_raw_fd(),
+                    old_cstr.as_ptr(),
+                    new_fd.as_raw_fd(),
+                    new_cstr.as_ptr(),
+                )
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let df = if (flags & RENAME_NOREPLACE) != 0 {
+                    libc::RENAME_EXCL
+                } else {
+                    libc::RENAME_SWAP
+                };
+                // SAFETY: both directory fds are live and names are NUL-terminated.
+                unsafe {
+                    libc::renameatx_np(
+                        old_fd.as_raw_fd(),
+                        old_cstr.as_ptr(),
+                        new_fd.as_raw_fd(),
+                        new_cstr.as_ptr(),
+                        df,
+                    )
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: both directory fds are live and names are NUL-terminated.
+                unsafe {
+                    libc::renameat2(
+                        old_fd.as_raw_fd(),
+                        old_cstr.as_ptr(),
+                        new_fd.as_raw_fd(),
+                        new_cstr.as_ptr(),
+                        flags,
+                    )
+                }
+            }
+        };
+        if ret != 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+
+        let old_rel = join_rel(&old_parent_rel, name);
+        let new_rel = join_rel(&new_parent_rel, new_name);
+        self.invalidate_negative_cache(&self.root.join(&old_rel));
+        self.invalidate_negative_cache(&self.root.join(&new_rel));
         self.inodes
             .write()
             .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?
-            .cascade_rename(&old_relative, &new_relative, false);
+            .cascade_rename(&old_rel, &new_rel, (flags & RENAME_EXCHANGE) != 0);
         Ok(())
     }
 }
