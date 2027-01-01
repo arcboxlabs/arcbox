@@ -18,9 +18,11 @@ pub const MAX_SNAPSHOT_ID_LEN: usize = 128;
 
 /// Validate a snapshot or catalog owner identifier.
 ///
-/// Enforces `^[A-Za-z0-9_.-]+$`, non-empty, at most [`MAX_SNAPSHOT_ID_LEN`]
-/// bytes, not `.` or `..`, and not reserved for `.partial` staging directories.
-/// Rejects path separators (`/`, `\`), NUL, whitespace, and non-ASCII bytes.
+/// Enforces `^[A-Za-z0-9_.-]+$` with no leading `.` (since leading-dot
+/// directories are reserved for `.partial` staging and excluded by catalog
+/// scans), non-empty, and at most [`MAX_SNAPSHOT_ID_LEN`] bytes.
+/// Rejects `.`, `..`, hidden names, path separators (`/`, `\`), NUL,
+/// whitespace, and non-ASCII bytes.
 ///
 /// # Errors
 ///
@@ -35,14 +37,9 @@ pub fn validate_snapshot_id(id: &str) -> Result<()> {
             "snapshot id must be at most {MAX_SNAPSHOT_ID_LEN} characters"
         )));
     }
-    if id == "." || id == ".." {
+    if id.starts_with('.') {
         return Err(SnapshotError::config(format!(
-            "invalid snapshot id {id:?}: relative directory segments are not allowed"
-        )));
-    }
-    if id.starts_with('.') && id.ends_with(STAGING_SUFFIX) {
-        return Err(SnapshotError::config(format!(
-            "invalid snapshot id {id:?}: reserved staging directory suffix"
+            "invalid snapshot id {id:?}: leading '.' is not allowed"
         )));
     }
     let valid = id
@@ -247,8 +244,10 @@ mod tests {
             "",
             ".",
             "..",
+            ".hidden",
+            "..foo",
+            ".snap_01",
             "../evil",
-            "..",
             "a/b",
             "a\\b",
             "/abs",
