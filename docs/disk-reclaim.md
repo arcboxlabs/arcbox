@@ -1,5 +1,16 @@
 # Disk reclaim — how freed guest space returns to the host
 
+> **Current HV datapath (amended by [ADR 0012](adr/0012-hv-block-io-runs-off-vcpu-threads.md)):**
+> `ARCBOX_HVC_PROBE` now returns `0` on the HV backend so no `/dev/arcboxhvc*`
+> block device is registered and host filesystem syscalls never block `hv-vcpu-N`
+> threads. On HV today, the System VM mounts its Btrfs data disk via `/dev/vdb`
+> (multi-queue async `VirtioBlock`), and both `discard=async` and host-scheduled
+> or manual `FITRIM` (`abctl disk compact`) punch 4 KiB-aligned holes through
+> `virt/arcbox-vmm/src/vmm/darwin_hv/blk_worker.rs::process_discard`. Item 2
+> (`FITRIM` in the agent) and item 3 (`app/arcbox-daemon/src/disk_reclaim.rs`
+> scheduling) below remain the active contract; the HV HVC hypercall rows record
+> the 2026-09-27 rollout before ADR 0012 retired the synchronous HVC fast path.
+
 Measured 2026-09-27 on Apple Silicon, macOS 26.4, boot assets 0.8.6
 (kernel 6.18.38-arcbox), APFS host volume. Each cell is the host-side
 physical allocation of the image (`stat -f %b` × 512; `du -k` agreed within

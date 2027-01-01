@@ -3,7 +3,7 @@
 - Status: proposed
 - Deciders: ArcBox maintainers
 - Commits / PRs: [#791](https://github.com/arcboxlabs/arcbox/pull/791)
-- Evidence: [Disk reclaim](../disk-reclaim.md), [ADR 0005](0005-storage-recovery-repairs-listed-findings-on-a-copy.md), `storage_recovery` e2e
+- Evidence: [2027-01-01 APFS `st_dev` drift and HV HVC block stall](../logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md), [Disk reclaim](../disk-reclaim.md), [ADR 0005](0005-storage-recovery-repairs-listed-findings-on-a-copy.md), `storage_recovery` e2e
 
 ## Context
 
@@ -23,6 +23,17 @@ preserved via APFS `clonefile()` during storage recovery (ADR 0005), the first
 4 KiB write after mount triggers kernel-side APFS Copy-on-Write extent B-tree
 stream unsharing that can block `pwrite` for minutes — wedging the vCPU thread,
 cascading into multi-core guest RCU stalls, and preventing clean VM shutdown.
+
+## What was measured
+
+- On a 218.5 GB fragmented Btrfs `docker.img` preserved via APFS `clonefile()`
+  on macOS 27.3.1 (Apple Silicon), the first 4 KiB write after mount blocked
+  host `pwrite` for **188.2 s** during APFS CoW extent B-tree stream unsharing
+  ([incident log](../logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md)).
+- Under `hvc_blk.rs`, that 188.2 s `pwrite` ran synchronously on an `hv-vcpu-N`
+  thread, starving guest virtual timers and triggering RCU stalls; routing
+  `/dev/vdb` through `blk_worker.rs` confines the stall to in-guest block I/O
+  while vCPUs, vsock RPCs, and `hv_vcpus_exit` remain responsive.
 
 ## Decision
 
@@ -50,8 +61,8 @@ cascading into multi-core guest RCU stalls, and preventing clean VM shutdown.
 - Space reclamation on HV (`discard=async` and `abctl disk compact` / `FITRIM`)
   continues to punch holes on `docker.img` through
   `blk_worker.rs::process_discard`, which already implements 4 KiB-aligned
-  `F_PUNCHHOLE`. The HV HVC rows in `docs/disk-reclaim.md` describe the retired
-  hypercall path and are now historical.
+  `F_PUNCHHOLE`. `docs/disk-reclaim.md` carries an ADR 0012 amendment note
+  marking its 2026-09-27 HV HVC rows as historical.
 - Any future proposal to re-enable `ARCBOX_HVC_PROBE` must execute all host
   `pread`/`pwrite`/`fsync`/`F_PUNCHHOLE` work off vCPU threads (signaling
   completion via GIC SPI per ADR 0001) and preserve `FlushBarrier` ordering.
