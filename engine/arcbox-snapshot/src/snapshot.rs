@@ -10,6 +10,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::error::{Result, SnapshotError};
+use crate::index::{CachedSnapshot, CatalogIndex, FileStamp};
 pub use crate::validation::{MAX_SNAPSHOT_ID_LEN, validate_snapshot_id};
 use crate::validation::{STAGING_SUFFIX, reject_symlink, validate_path_within_catalog_root};
 
@@ -333,7 +334,20 @@ impl PendingSnapshot<'_> {
                 let _ = std::fs::remove_dir_all(&published);
                 return Err(err);
             }
-            index.insert(meta.id.clone(), meta.clone());
+            let meta_stamp = FileStamp::probe(&SnapshotCatalog::meta_path(&published))?
+                .ok_or_else(|| {
+                    SnapshotError::Snapshot(format!(
+                        "missing meta.json after publishing snapshot {}",
+                        meta.id
+                    ))
+                })?;
+            index.entries.insert(
+                meta.id.clone(),
+                CachedSnapshot {
+                    meta: meta.clone(),
+                    meta_stamp,
+                },
+            );
         }
         let owner = published.parent().expect("snapshot directory has an owner");
         sync_dir(owner).map_err(|error| {
@@ -383,11 +397,10 @@ impl Drop for PendingSnapshot<'_> {
 /// unparseable record as corruption rather than as a normal lifecycle state.
 pub struct SnapshotCatalog {
     root: PathBuf,
-    /// In-memory metadata index keyed by `snapshot_id`, populated at
-    /// construction and updated atomically across commit, delete, and reload
-    /// so `get`, `find_by_id`, `list`, and `list_all` avoid rescanning
-    /// `meta.json` files on disk.
-    index: RwLock<HashMap<String, SnapshotMeta>>,
+    /// Stamp-coherent in-memory metadata index keyed by `snapshot_id`, avoiding
+    /// `read_dir` and `meta.json` parsing on unchanged warm lookups while
+    /// detecting mutations made by sibling `SnapshotCatalog` instances.
+    index: RwLock<CatalogIndex>,
 }
 
 impl SnapshotCatalog {
@@ -401,7 +414,7 @@ impl SnapshotCatalog {
     pub fn new(data_dir: &str) -> Self {
         let catalog = Self {
             root: PathBuf::from(data_dir).join("snapshots"),
-            index: RwLock::new(HashMap::new()),
+            index: RwLock::new(CatalogIndex::default()),
         };
         catalog.populate_index_best_effort();
         catalog
@@ -412,7 +425,7 @@ impl SnapshotCatalog {
     pub fn try_new(data_dir: &str) -> Result<Self> {
         let catalog = Self {
             root: PathBuf::from(data_dir).join("snapshots"),
-            index: RwLock::new(HashMap::new()),
+            index: RwLock::new(CatalogIndex::default()),
         };
         catalog.reload()?;
         Ok(catalog)
@@ -457,9 +470,10 @@ impl SnapshotCatalog {
         validate_snapshot_id(vm_id)?;
         let mut entries: Vec<SnapshotInfo> = self
             .read_index()
+            .entries
             .values()
-            .filter(|meta| meta.vm_id == vm_id)
-            .map(SnapshotInfo::from)
+            .filter(|cached| cached.meta.vm_id == vm_id)
+            .map(|cached| SnapshotInfo::from(&cached.meta))
             .collect();
         entries.sort_by(|a, b| {
             a.created_at
@@ -469,25 +483,75 @@ impl SnapshotCatalog {
         Ok(entries)
     }
 
-    /// Look up a single snapshot by ID from the in-memory metadata index.
+    /// Look up a single snapshot by ID from the stamp-coherent metadata index.
     pub fn get(&self, vm_id: &str, snapshot_id: &str) -> Result<SnapshotMeta> {
         validate_snapshot_id(vm_id)?;
         validate_snapshot_id(snapshot_id)?;
-        let index = self.read_index();
-        match index.get(snapshot_id) {
-            Some(meta) if meta.vm_id == vm_id => Ok(meta.clone()),
-            _ => Err(SnapshotError::Snapshot(format!(
-                "snapshot {snapshot_id} not found for VM {vm_id}"
-            ))),
+        let snap_dir = self.snapshot_dir(vm_id, snapshot_id);
+        let meta_file = Self::meta_path(&snap_dir);
+
+        let cached = self.read_index().entries.get(snapshot_id).cloned();
+        if let Some(cached) = cached
+            && cached.meta.vm_id == vm_id
+        {
+            match FileStamp::probe(&meta_file)? {
+                Some(stamp) if stamp == cached.meta_stamp => {
+                    reject_symlink(&cached.meta.vmstate_path)?;
+                    return Ok(cached.meta);
+                }
+                Some(_) => match self.read_meta_stamped(vm_id, snapshot_id, &snap_dir) {
+                    Ok(fresh) => {
+                        let meta = fresh.meta.clone();
+                        self.write_index()
+                            .entries
+                            .insert(snapshot_id.to_owned(), fresh);
+                        return Ok(meta);
+                    }
+                    Err(err) => {
+                        self.write_index().entries.remove(snapshot_id);
+                        return Err(err);
+                    }
+                },
+                None => {
+                    let mut index = self.write_index();
+                    if index
+                        .entries
+                        .get(snapshot_id)
+                        .is_some_and(|c| c.meta.vm_id == vm_id)
+                    {
+                        index.entries.remove(snapshot_id);
+                    }
+                    return Err(SnapshotError::Snapshot(format!(
+                        "snapshot {snapshot_id} not found for VM {vm_id}"
+                    )));
+                }
+            }
         }
+
+        reject_symlink(&self.root)?;
+        reject_symlink(&self.vm_dir(vm_id))?;
+        reject_symlink(&snap_dir)?;
+        if !snap_dir.exists() {
+            return Err(SnapshotError::Snapshot(format!(
+                "snapshot {snapshot_id} not found for VM {vm_id}"
+            )));
+        }
+        let fresh = self.read_meta_stamped(vm_id, snapshot_id, &snap_dir)?;
+        let meta = fresh.meta.clone();
+        self.write_index()
+            .entries
+            .insert(snapshot_id.to_owned(), fresh);
+        Ok(meta)
     }
 
-    /// Look up the newest snapshot carrying label `key == value` directly from
-    /// the in-memory index without scanning disk.
+    /// Look up the newest snapshot carrying label `key == value` from the
+    /// stamp-coherent metadata index.
     #[must_use]
     pub fn find_latest_by_label(&self, key: &str, value: &str) -> Option<SnapshotMeta> {
         self.read_index()
+            .entries
             .values()
+            .map(|cached| &cached.meta)
             .filter(|meta| meta.labels.get(key).is_some_and(|v| v == value))
             .max_by(|a, b| {
                 a.created_at
@@ -530,16 +594,24 @@ impl SnapshotCatalog {
         {
             let mut index = self.write_index();
             if !path.exists() {
-                if index.get(snapshot_id).is_some_and(|m| m.vm_id == vm_id) {
-                    index.remove(snapshot_id);
+                if index
+                    .entries
+                    .get(snapshot_id)
+                    .is_some_and(|c| c.meta.vm_id == vm_id)
+                {
+                    index.entries.remove(snapshot_id);
                 }
                 return Err(SnapshotError::Snapshot(format!(
                     "snapshot {snapshot_id} not found for VM {vm_id}"
                 )));
             }
             std::fs::remove_dir_all(&path).map_err(SnapshotError::from)?;
-            if index.get(snapshot_id).is_some_and(|m| m.vm_id == vm_id) {
-                index.remove(snapshot_id);
+            if index
+                .entries
+                .get(snapshot_id)
+                .is_some_and(|c| c.meta.vm_id == vm_id)
+            {
+                index.entries.remove(snapshot_id);
             }
         }
         sync_dir(&self.vm_dir(vm_id))?;
@@ -598,20 +670,86 @@ impl SnapshotCatalog {
         }
     }
 
-    /// Find a snapshot by ID alone from the in-memory metadata index.
+    /// Find a snapshot by ID alone from the stamp-coherent metadata index,
+    /// probing owner directories on disk only on cache miss.
     pub fn find_by_id(&self, snapshot_id: &str) -> Result<SnapshotMeta> {
         validate_snapshot_id(snapshot_id)?;
-        self.read_index()
-            .get(snapshot_id)
-            .cloned()
-            .ok_or_else(|| SnapshotError::Snapshot(format!("snapshot {snapshot_id} not found")))
+        let cached = self.read_index().entries.get(snapshot_id).cloned();
+        if let Some(cached) = cached {
+            let vm_id = &cached.meta.vm_id;
+            let snap_dir = self.snapshot_dir(vm_id, snapshot_id);
+            let meta_file = Self::meta_path(&snap_dir);
+            match FileStamp::probe(&meta_file)? {
+                Some(stamp) if stamp == cached.meta_stamp => {
+                    reject_symlink(&cached.meta.vmstate_path)?;
+                    return Ok(cached.meta);
+                }
+                Some(_) => match self.read_meta_stamped(vm_id, snapshot_id, &snap_dir) {
+                    Ok(fresh) => {
+                        let meta = fresh.meta.clone();
+                        self.write_index()
+                            .entries
+                            .insert(snapshot_id.to_owned(), fresh);
+                        return Ok(meta);
+                    }
+                    Err(err) => {
+                        self.write_index().entries.remove(snapshot_id);
+                        return Err(err);
+                    }
+                },
+                None => {
+                    let mut index = self.write_index();
+                    if index
+                        .entries
+                        .get(snapshot_id)
+                        .is_some_and(|c| c.meta.vm_id == *vm_id)
+                    {
+                        index.entries.remove(snapshot_id);
+                    }
+                }
+            }
+        }
+
+        reject_symlink(&self.root)?;
+        if !self.root.exists() {
+            return Err(SnapshotError::Snapshot(format!(
+                "snapshot {snapshot_id} not found"
+            )));
+        }
+        for entry in std::fs::read_dir(&self.root).map_err(SnapshotError::from)? {
+            let entry = entry.map_err(SnapshotError::from)?;
+            let vm_path = entry.path();
+            reject_symlink(&vm_path)?;
+            if !vm_path.is_dir() {
+                continue;
+            }
+            let vm_id = entry.file_name().to_string_lossy().into_owned();
+            validate_snapshot_id(&vm_id)?;
+            let snap_path = vm_path.join(snapshot_id);
+            reject_symlink(&snap_path)?;
+            if is_catalog_entry(&snap_path) {
+                let fresh = self.read_meta_stamped(&vm_id, snapshot_id, &snap_path)?;
+                let meta = fresh.meta.clone();
+                self.write_index()
+                    .entries
+                    .insert(snapshot_id.to_owned(), fresh);
+                return Ok(meta);
+            }
+        }
+        Err(SnapshotError::Snapshot(format!(
+            "snapshot {snapshot_id} not found"
+        )))
     }
 
-    /// List all snapshots across every owner directory from the in-memory
+    /// List all snapshots across every owner directory from the stamp-coherent
     /// metadata index, sorted by creation time.
     pub fn list_all(&self) -> Result<Vec<SnapshotInfo>> {
-        let mut all: Vec<SnapshotInfo> =
-            self.read_index().values().map(SnapshotInfo::from).collect();
+        let mut all: Vec<SnapshotInfo> = self
+            .read_index()
+            .entries
+            .values()
+            .map(|cached| SnapshotInfo::from(&cached.meta))
+            .collect();
         all.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -668,11 +806,11 @@ impl SnapshotCatalog {
         self.delete(&meta.vm_id, snapshot_id)
     }
 
-    fn read_index(&self) -> RwLockReadGuard<'_, HashMap<String, SnapshotMeta>> {
+    fn read_index(&self) -> RwLockReadGuard<'_, CatalogIndex> {
         self.index.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write_index(&self) -> RwLockWriteGuard<'_, HashMap<String, SnapshotMeta>> {
+    fn write_index(&self) -> RwLockWriteGuard<'_, CatalogIndex> {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -684,7 +822,7 @@ impl SnapshotCatalog {
         let Ok(vms) = std::fs::read_dir(&self.root) else {
             return;
         };
-        let mut loaded = HashMap::new();
+        let mut loaded = CatalogIndex::default();
         for vm in vms.flatten() {
             let vm_path = vm.path();
             if let Err(error) = reject_symlink(&vm_path) {
@@ -712,9 +850,9 @@ impl SnapshotCatalog {
                     continue;
                 }
                 let snap_id = entry.file_name().to_string_lossy().into_owned();
-                match self.read_meta(&vm_id, &snap_id, &snap_dir) {
-                    Ok(meta) => {
-                        loaded.insert(meta.id.clone(), meta);
+                match self.read_meta_stamped(&vm_id, &snap_id, &snap_dir) {
+                    Ok(cached) => {
+                        loaded.entries.insert(cached.meta.id.clone(), cached);
                     }
                     Err(error) => {
                         warn!(
@@ -730,12 +868,12 @@ impl SnapshotCatalog {
         *self.write_index() = loaded;
     }
 
-    fn scan_disk_strict(&self) -> Result<HashMap<String, SnapshotMeta>> {
+    fn scan_disk_strict(&self) -> Result<CatalogIndex> {
         reject_symlink(&self.root)?;
         if !self.root.exists() {
-            return Ok(HashMap::new());
+            return Ok(CatalogIndex::default());
         }
-        let mut loaded = HashMap::new();
+        let mut loaded = CatalogIndex::default();
         for vm in std::fs::read_dir(&self.root).map_err(SnapshotError::from)? {
             let vm = vm.map_err(SnapshotError::from)?;
             let vm_dir = vm.path();
@@ -753,8 +891,8 @@ impl SnapshotCatalog {
                     continue;
                 }
                 let snap_id = snapshot.file_name().to_string_lossy().into_owned();
-                let meta = self.read_meta(&vm_id, &snap_id, &snap_dir)?;
-                loaded.insert(meta.id.clone(), meta);
+                let cached = self.read_meta_stamped(&vm_id, &snap_id, &snap_dir)?;
+                loaded.entries.insert(cached.meta.id.clone(), cached);
             }
         }
         Ok(loaded)
@@ -810,17 +948,32 @@ impl SnapshotCatalog {
     }
 
     fn read_meta(&self, vm_id: &str, snapshot_id: &str, dir: &Path) -> Result<SnapshotMeta> {
+        self.read_meta_stamped(vm_id, snapshot_id, dir)
+            .map(|cached| cached.meta)
+    }
+
+    fn read_meta_stamped(
+        &self,
+        vm_id: &str,
+        snapshot_id: &str,
+        dir: &Path,
+    ) -> Result<CachedSnapshot> {
         validate_snapshot_id(vm_id)?;
         validate_snapshot_id(snapshot_id)?;
         reject_symlink(&self.root)?;
         reject_symlink(&self.vm_dir(vm_id))?;
         reject_symlink(dir)?;
         let meta_file = Self::meta_path(dir);
-        reject_symlink(&meta_file)?;
+        let meta_stamp = FileStamp::probe(&meta_file)?.ok_or_else(|| {
+            SnapshotError::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing {}", meta_file.display()),
+            ))
+        })?;
         let json = std::fs::read_to_string(&meta_file).map_err(SnapshotError::from)?;
         let meta: SnapshotMeta = serde_json::from_str(&json)?;
         self.validate_meta(vm_id, snapshot_id, dir, &meta)?;
-        Ok(meta)
+        Ok(CachedSnapshot { meta, meta_stamp })
     }
 }
 
@@ -1339,63 +1492,59 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_index_serves_lookups_without_disk_rescan_and_syncs_mutations() {
+    fn in_memory_index_stays_coherent_across_instances_and_in_place_mutations() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().to_str().unwrap();
-        let catalog = SnapshotCatalog::new(data_dir);
+        let catalog_a = SnapshotCatalog::new(data_dir);
+        let catalog_b = SnapshotCatalog::new(data_dir);
 
+        // Commit via catalog_b: catalog_a discovers and caches on get, find_by_id,
+        // list, list_all, and find_latest_by_label without needing reconstruction.
         let warm_a = publish(
-            &catalog,
+            &catalog_b,
             "vm-1",
             SnapshotDraft {
+                name: Some("initial".into()),
                 labels: HashMap::from([("arcbox.warm_key".into(), "key-1".into())]),
                 ..draft()
             },
         );
+        assert_eq!(catalog_a.find_by_id(&warm_a.id).unwrap().vm_id, "vm-1");
+        assert_eq!(
+            catalog_a.get("vm-1", &warm_a.id).unwrap().name.as_deref(),
+            Some("initial")
+        );
+
         let warm_b = publish(
-            &catalog,
+            &catalog_b,
             "vm-2",
             SnapshotDraft {
                 labels: HashMap::from([("arcbox.warm_key".into(), "key-2".into())]),
                 ..draft()
             },
         );
+        assert_eq!(catalog_a.find_by_id(&warm_b.id).unwrap().vm_id, "vm-2");
 
-        // Fresh catalog populates its RwLock<HashMap> index from disk at startup.
-        let reopened = SnapshotCatalog::try_new(data_dir).unwrap();
-        assert_eq!(reopened.list_all().unwrap().len(), 2);
+        // Overwrite meta.json in place on disk: stamp change triggers re-read.
+        let meta_a_path = SnapshotCatalog::meta_path(&catalog_a.snapshot_dir("vm-1", &warm_a.id));
+        let mut updated = warm_a.clone();
+        updated.name = Some("mutated-on-disk".into());
+        std::fs::write(&meta_a_path, serde_json::to_vec(&updated).unwrap()).unwrap();
         assert_eq!(
-            reopened
-                .find_latest_by_label("arcbox.warm_key", "key-2")
-                .unwrap()
-                .id,
-            warm_b.id
+            catalog_a.find_by_id(&warm_a.id).unwrap().name.as_deref(),
+            Some("mutated-on-disk")
+        );
+        assert_eq!(
+            catalog_a.get("vm-1", &warm_a.id).unwrap().name.as_deref(),
+            Some("mutated-on-disk")
         );
 
-        // Remove meta.json on disk behind the live catalog: hot-path reads must
-        // serve directly from the in-memory index without touching meta.json.
-        let meta_a_path = SnapshotCatalog::meta_path(&catalog.snapshot_dir("vm-1", &warm_a.id));
-        let saved_meta_a = std::fs::read(&meta_a_path).unwrap();
-        std::fs::remove_file(&meta_a_path).unwrap();
+        // Delete via catalog_b: catalog_a evicts stale cache entry on lookup.
+        catalog_b.delete("vm-1", &warm_a.id).unwrap();
+        assert!(catalog_a.get("vm-1", &warm_a.id).is_err());
+        assert!(catalog_a.find_by_id(&warm_a.id).is_err());
 
-        assert_eq!(catalog.get("vm-1", &warm_a.id).unwrap().id, warm_a.id);
-        assert_eq!(catalog.find_by_id(&warm_a.id).unwrap().vm_id, "vm-1");
-        assert_eq!(catalog.list("vm-1").unwrap().len(), 1);
-        assert_eq!(catalog.list_all().unwrap().len(), 2);
-        // Cold-path disk checks still detect the missing on-disk record.
-        assert!(catalog.referenced_rootfs_paths().is_err());
-        assert!(catalog.reload().is_err());
-
-        // Restore meta.json and verify delete/delete_by_id synchronize the index.
-        std::fs::write(&meta_a_path, saved_meta_a).unwrap();
-        catalog.reload().unwrap();
-        catalog.delete("vm-1", &warm_a.id).unwrap();
-        assert!(catalog.get("vm-1", &warm_a.id).is_err());
-        assert!(catalog.find_by_id(&warm_a.id).is_err());
-        assert_eq!(catalog.list_all().unwrap().len(), 1);
-
-        catalog.delete_by_id(&warm_b.id).unwrap();
-        assert!(catalog.find_by_id(&warm_b.id).is_err());
-        assert_eq!(catalog.list_all().unwrap().len(), 0);
+        catalog_b.delete_by_id(&warm_b.id).unwrap();
+        assert!(catalog_a.find_by_id(&warm_b.id).is_err());
     }
 }

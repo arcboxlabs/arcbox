@@ -20,6 +20,7 @@
 //! the layer above can too.
 
 pub mod error;
+mod index;
 pub mod snapshot;
 pub mod snapshot_cow;
 pub mod template_catalog;
