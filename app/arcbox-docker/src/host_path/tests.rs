@@ -118,3 +118,23 @@ fn rewrite_create_body_invalid_json_is_noop() {
     let output = rewrite_create_body(body.clone());
     assert_eq!(output, body);
 }
+
+#[test]
+fn mount_policy_blocks_guest_and_host_arcbox_roots() {
+    use guard::MountPolicy;
+    use std::path::PathBuf;
+
+    let policy = MountPolicy::new(
+        PathBuf::from("/Users/me/.arcbox"),
+        Some(PathBuf::from("/Users/me")),
+    );
+    assert!(policy.validate_source("/arcbox").is_err());
+    assert!(policy.validate_source("/arcbox/bin").is_err());
+    assert!(policy.validate_source("/Users/me/.arcbox").is_err());
+    assert!(policy.validate_source("/Users/me/.config/arcbox").is_err());
+    assert!(policy.validate_source("/Users/me/project").is_ok());
+    assert_eq!(
+        guard::lexical_normalize(std::path::Path::new("/Users/me/../me/project")),
+        PathBuf::from("/Users/me/project")
+    );
+}

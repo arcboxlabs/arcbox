@@ -12,6 +12,9 @@ use bytes::Bytes;
 use std::borrow::Cow;
 use std::path::{Component, Path};
 
+#[cfg(test)]
+mod guard;
+
 /// Resolves the top-level symlink in a host path.
 ///
 /// Checks whether the first path component (e.g. `/tmp`, `/var`) is a symlink
