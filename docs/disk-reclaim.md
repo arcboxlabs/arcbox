@@ -6,7 +6,7 @@
 > threads. On HV today, the System VM mounts its Btrfs data disk via `/dev/vdb`
 > (multi-queue async `VirtioBlock`), and both `discard=async` and host-scheduled
 > or manual `FITRIM` (`abctl disk compact`) punch 4 KiB-aligned holes through
-> `virt/arcbox-vmm/src/vmm/darwin_hv/blk_worker.rs::process_discard`. Item 2
+> `virt/arcbox-vmm/src/blk_worker.rs::process_discard`. Item 2
 > (`FITRIM` in the agent) and item 3 (`app/arcbox-daemon/src/disk_reclaim.rs`
 > scheduling) below remain the active contract; the HV HVC hypercall rows record
 > the 2026-09-27 rollout before ADR 0012 retired the synchronous HVC fast path.
