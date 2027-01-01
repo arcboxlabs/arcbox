@@ -19,6 +19,8 @@ mod metadata;
 mod node_ops;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hardening;
 mod types;
 
 use crate::cache::{NegativeCache, NegativeCacheConfig};
