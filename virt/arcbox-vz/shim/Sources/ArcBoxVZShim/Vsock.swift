@@ -16,15 +16,7 @@ public typealias ABXVsockCallback =
 
 /// Pairs a socket device with the owning VM's serial queue (mirroring what
 /// the Rust `VirtioSocketDevice` struct holds).
-final class ABXSocketDeviceBox {
-    let device: VZVirtioSocketDevice
-    let queue: DispatchQueue
-
-    init(device: VZVirtioSocketDevice, queue: DispatchQueue) {
-        self.device = device
-        self.queue = queue
-    }
-}
+typealias ABXSocketDeviceBox = ABXQueueBox<VZVirtioSocketDevice>
 
 func vsockConnect(
     _ box: UnsafeMutableRawPointer,
@@ -34,18 +26,20 @@ func vsockConnect(
 ) {
     let deviceBox = abxBorrow(box, as: ABXSocketDeviceBox.self)
     deviceBox.queue.async {
-        deviceBox.device.connect(toPort: port) { result in
-            switch result {
-            case .success(let connection):
-                let fd = dup(connection.fileDescriptor)
-                if fd < 0 {
-                    let message = String(cString: strerror(errno))
-                    callback(ctx, -1, 0, 0, abxStrdup("failed to dup vsock fd: \(message)"))
-                    return
+        deviceBox.sync { device in
+            device.connect(toPort: port) { result in
+                switch result {
+                case .success(let connection):
+                    let fd = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, Int32(0))
+                    if fd < 0 {
+                        let message = String(cString: strerror(errno))
+                        callback(ctx, -1, 0, 0, abxStrdup("failed to dup vsock fd: \(message)"))
+                        return
+                    }
+                    callback(ctx, fd, connection.sourcePort, connection.destinationPort, nil)
+                case .failure(let error):
+                    callback(ctx, -1, 0, 0, abxErrorString(error))
                 }
-                callback(ctx, fd, connection.sourcePort, connection.destinationPort, nil)
-            case .failure(let error):
-                callback(ctx, -1, 0, 0, abxErrorString(error))
             }
         }
     }

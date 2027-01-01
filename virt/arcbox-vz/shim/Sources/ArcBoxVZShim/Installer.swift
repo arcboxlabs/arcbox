@@ -14,15 +14,7 @@ public typealias ABXObjectCallback =
     ) -> Void
 
 /// Pairs the installer with the VM's serial queue for install-kickoff.
-final class ABXInstallerBox {
-    let installer: VZMacOSInstaller
-    let queue: DispatchQueue
-
-    init(installer: VZMacOSInstaller, queue: DispatchQueue) {
-        self.installer = installer
-        self.queue = queue
-    }
-}
+typealias ABXInstallerBox = ABXQueueBox<VZMacOSInstaller>
 
 private func deliverImage(
     _ result: Result<VZMacOSRestoreImage, Error>,
@@ -89,15 +81,18 @@ func installerNew(
     let box = abxBorrow(vmBox, as: ABXVMBox.self)
     let url = URL(fileURLWithPath: String(cString: ipswPath))
     // VZMacOSInstaller's initializer dispatch_asserts the VM's queue.
-    let installer = box.queue.sync {
-        VZMacOSInstaller(virtualMachine: box.vm, restoringFromImageAt: url)
+    return box.sync { vm in
+        abxRetainedHandle(
+            ABXInstallerBox(queue: box.queue, queueToken: box.queueToken) {
+                VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: url)
+            }
+        )
     }
-    return abxRetainedHandle(ABXInstallerBox(installer: installer, queue: box.queue))
 }
 
-/// Install progress as a fraction in 0.0...1.0 (NSProgress read; queue-free).
+/// Install progress as a fraction in 0.0...1.0.
 func installerFraction(_ box: UnsafeMutableRawPointer) -> Double {
-    abxBorrow(box, as: ABXInstallerBox.self).installer.progress.fractionCompleted
+    abxBorrow(box, as: ABXInstallerBox.self).sync { $0.progress.fractionCompleted }
 }
 
 func installerInstall(
@@ -106,8 +101,8 @@ func installerInstall(
     _ callback: @escaping ABXStateCallback
 ) {
     let installerBox = abxBorrow(box, as: ABXInstallerBox.self)
-    installerBox.queue.sync {
-        installerBox.installer.install { result in
+    installerBox.sync { installer in
+        installer.install { result in
             switch result {
             case .success:
                 callback(ctx, nil)
