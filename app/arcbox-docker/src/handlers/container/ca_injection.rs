@@ -39,6 +39,7 @@ const BUNDLES: &[&str] = &[
 ];
 const UNAVAILABLE: &str =
     "ArcBox CA injection is pending: the current, valid public CA is not published.";
+const MAX_CONTAINER_START_BODY_BYTES: usize = 1024 * 1024;
 
 pub(super) async fn after_create(state: &AppState, response: Response) -> Result<Response> {
     if response.status() != StatusCode::CREATED || !state.runtime.config().tls.enabled {
@@ -104,9 +105,7 @@ pub(super) async fn proxy_start(
     request: axum::http::Request<Body>,
 ) -> Result<Response> {
     let (parts, body) = request.into_parts();
-    let body = to_bytes(body, 1024 * 1024)
-        .await
-        .map_err(|e| DockerError::Server(format!("failed to read container start request: {e}")))?;
+    let body = crate::error::read_bounded_body(body, MAX_CONTAINER_START_BODY_BYTES).await?;
     let mut delay = archive::BUSY_RETRY_DELAY;
     for attempt in 0..=archive::BUSY_RETRIES {
         // `Parts` is not `Clone` (its extensions are not); a start carries none.

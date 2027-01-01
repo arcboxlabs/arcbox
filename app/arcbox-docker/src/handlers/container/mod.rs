@@ -4,7 +4,7 @@ pub(super) mod lifecycle;
 
 use super::{proxy_to_system_vm, require_amd64_runtime};
 use crate::api::AppState;
-use crate::error::{DockerError, Result};
+use crate::error::Result;
 use crate::routing::{query_param, route_container_create};
 use arcbox_dns::container::ContainerMetadata;
 use axum::body::Body;
@@ -13,6 +13,9 @@ use axum::http::{Request, Uri};
 use axum::response::Response;
 use lifecycle::Lifecycle;
 use std::net::IpAddr;
+
+/// Maximum JSON request body size accepted by `POST /containers/create` (16 MiB).
+const MAX_CONTAINER_CREATE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Create a container, resolving macOS symlinks in bind-mount source paths.
 ///
@@ -47,10 +50,7 @@ pub async fn create_container(
     req: Request<Body>,
 ) -> Result<Response> {
     let (parts, body) = req.into_parts();
-    let body_bytes = http_body_util::BodyExt::collect(body)
-        .await
-        .map_err(|e| DockerError::Server(format!("failed to read body: {e}")))?
-        .to_bytes();
+    let body_bytes = crate::error::read_bounded_body(body, MAX_CONTAINER_CREATE_BODY_BYTES).await?;
 
     let body_bytes = crate::host_path::rewrite_create_body(body_bytes);
     let route = route_container_create(&uri, &body_bytes);
