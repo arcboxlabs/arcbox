@@ -55,15 +55,16 @@ pub struct VsockConnectionManager {
     /// Consumed by `poll_vsock_rx` → `recv_pkt`.
     pub backend_rxq: VecDeque<VsockConnectionId>,
     /// Bounded FIFO of stateless host→guest control packets (such as `OP_RST`
-    /// replies rejecting unhandled guest `OP_REQUEST`s).
+    /// replies rejecting unhandled guest `OP_REQUEST`s or confirming a guest
+    /// `OP_SHUTDOWN(F_BOTH)` teardown).
     pending_control: VecDeque<VsockHeader>,
     /// Monotonically increasing counter for ephemeral host port allocation.
     next_host_port: AtomicU32,
     /// Rung when RX work appears from producer paths (allocate, handshake
     /// completion, credit grants). NOT rung from the injection driver's own
-    /// enqueues (`enqueue_rw`/`enqueue_reset` and in-loop re-pushes) — the
-    /// driver is already awake there, and ringing on its re-pushes would
-    /// spin it while the guest catches up.
+    /// enqueues (`enqueue_rw`/`enqueue_shutdown_send`/`enqueue_reset` and
+    /// in-loop re-pushes) — the driver is already awake there, and ringing
+    /// on its re-pushes would spin it while the guest catches up.
     doorbell: Option<VsockDoorbell>,
     /// Set by [`Self::close`] once no device will serve the manager again.
     closed: bool,
@@ -152,14 +153,16 @@ impl VsockConnectionManager {
         (id, rx)
     }
 
-    /// Returns a snapshot of all connected (id, raw_fd) pairs for polling.
+    /// Returns a snapshot of all connected `(id, raw_fd)` pairs whose host
+    /// send side is still open for polling.
     ///
-    /// The caller uses these to `libc::read` from each fd and, if data is
-    /// available, enqueue `RxOps::RW` and push to `backend_rxq`.
+    /// Once the host end reports EOF (`host_no_send`), the connection is
+    /// omitted so neither Phase 1 nor the kqueue worker re-polls an fd that
+    /// stays readable at EOF while guest→host data drains.
     pub fn connected_fds(&self) -> Vec<(VsockConnectionId, RawFd)> {
         self.connections
             .values()
-            .filter(|c| c.connect)
+            .filter(|c| c.connect && !c.host_no_send())
             .map(|c| (c.id, c.internal_fd.as_raw_fd()))
             .collect()
     }
@@ -178,6 +181,26 @@ impl VsockConnectionManager {
     pub fn enqueue_rw(&mut self, id: VsockConnectionId) {
         if let Some(conn) = self.connections.get_mut(&id) {
             conn.rx_queue.enqueue(RxOps::RW);
+            self.backend_rxq.push_back(id);
+        }
+    }
+
+    /// Records host-side EOF (`SHUT_WR` or close) and enqueues
+    /// `OP_SHUTDOWN(F_SEND)` so the guest observes EOF while reverse-direction
+    /// guest→host data and FIN can still drain over `internal_fd`.
+    ///
+    /// If the guest already half-closed its send side (`peer_no_send`), also
+    /// schedules `RxOps::RESET` (which runs after `SHUTDOWN_SEND` in `RxOps`
+    /// priority order) to reap the connection cleanly.
+    pub fn enqueue_shutdown_send(&mut self, id: VsockConnectionId) {
+        if let Some(conn) = self.connections.get_mut(&id)
+            && !conn.host_no_send()
+        {
+            conn.mark_host_no_send();
+            conn.rx_queue.enqueue(RxOps::SHUTDOWN_SEND);
+            if conn.peer_no_send() {
+                conn.rx_queue.enqueue(RxOps::RESET);
+            }
             self.backend_rxq.push_back(id);
         }
     }

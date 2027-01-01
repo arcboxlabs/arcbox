@@ -22,8 +22,9 @@ impl VirtioVsock {
     // Requires `bind_ctx` and `bind_connections` to have been called.
 
     /// Drives one round of vsock RX/TX maintenance:
-    /// 1. Peek every connected host fd; on data → enqueue RW; on EOF →
-    ///    enqueue RST.
+    /// 1. Peek every connected host fd whose host send side is still open;
+    ///    on data → enqueue RW; on EOF → enqueue `OP_SHUTDOWN(F_SEND)` so
+    ///    guest→host data and FIN can still drain cleanly.
     /// 2. Pop entries from the backend RX queue, build vsock packets
     ///    (REQUEST/RESPONSE/RW/SHUTDOWN/CREDIT_*), and write them into
     ///    available guest RX descriptors via `write_to_rx_descriptor`.
@@ -69,7 +70,7 @@ impl VirtioVsock {
         let mut injected = false;
 
         // ------------------------------------------------------------------
-        // Phase 1: peek every connected fd → enqueue RW or RST
+        // Phase 1: peek every connected fd → enqueue RW or SHUTDOWN(F_SEND)
         // ------------------------------------------------------------------
         {
             let connected_fds = conns
@@ -109,12 +110,12 @@ impl VirtioVsock {
                     }
                 } else if n == 0 {
                     tracing::debug!(
-                        "vsock Phase 1: EOF on fd {} for {:?} — enqueue RST",
+                        "vsock Phase 1: EOF on fd {} for {:?} — enqueue SHUTDOWN(F_SEND)",
                         fd,
                         conn_id,
                     );
                     if let Ok(mut mgr) = conns.lock() {
-                        mgr.enqueue_reset(*conn_id);
+                        mgr.enqueue_shutdown_send(*conn_id);
                     }
                 }
                 // n < 0 with EAGAIN/EWOULDBLOCK = no data, skip.
@@ -188,7 +189,7 @@ impl VirtioVsock {
             }
 
             // Drain stateless control replies (e.g. OP_RST for unhandled guest
-            // OP_REQUEST) ahead of stream data.
+            // OP_REQUEST or guest OP_SHUTDOWN(F_BOTH)) ahead of stream data.
             if let Some(ctrl_hdr) = conns
                 .lock()
                 .ok()
@@ -340,18 +341,17 @@ impl VirtioVsock {
                                     };
                                     if n <= 0 {
                                         if n == 0 {
-                                            let mut hdr = VsockHeader::new(
-                                                VsockAddr::host(conn_id.host_port),
-                                                VsockAddr::new(conn.guest_cid, conn_id.guest_port),
-                                                VsockOp::Shutdown,
-                                            );
-                                            hdr.flags = 3; // RCV | SEND
-                                            hdr.buf_alloc = TX_BUFFER_SIZE;
-                                            hdr.fwd_cnt = conn.fwd_cnt.0;
-                                            hdr.to_bytes().to_vec()
-                                        } else {
-                                            continue; // EAGAIN
+                                            if !conn.host_no_send() {
+                                                conn.mark_host_no_send();
+                                                conn.rx_queue.enqueue(RxOps::SHUTDOWN_SEND);
+                                                if conn.peer_no_send() {
+                                                    conn.rx_queue.enqueue(RxOps::RESET);
+                                                }
+                                                mgr.backend_rxq.push_back(conn_id);
+                                            }
+                                            continue;
                                         }
+                                        continue; // EAGAIN
                                     } else {
                                         let data = &buf[..n as usize];
                                         let mut hdr = VsockHeader::new(
@@ -428,6 +428,32 @@ impl VirtioVsock {
                                 conn_id.host_port,
                             );
                             hdr.to_bytes().to_vec()
+                        }
+                        RxOps::SHUTDOWN_SEND => {
+                            if !conn.connect {
+                                let hdr = VsockHeader::new(
+                                    VsockAddr::host(conn_id.host_port),
+                                    VsockAddr::new(conn.guest_cid, conn_id.guest_port),
+                                    VsockOp::Rst,
+                                );
+                                mgr.remove(&conn_id);
+                                hdr.to_bytes().to_vec()
+                            } else {
+                                let mut hdr = VsockHeader::new(
+                                    VsockAddr::host(conn_id.host_port),
+                                    VsockAddr::new(conn.guest_cid, conn_id.guest_port),
+                                    VsockOp::Shutdown,
+                                );
+                                hdr.flags = crate::manager::VSOCK_SHUTDOWN_F_SEND;
+                                hdr.buf_alloc = TX_BUFFER_SIZE;
+                                hdr.fwd_cnt = conn.fwd_cnt.0;
+                                tracing::debug!(
+                                    "Vsock RX: OP_SHUTDOWN(F_SEND) guest_port={} host_port={}",
+                                    conn_id.guest_port,
+                                    conn_id.host_port,
+                                );
+                                hdr.to_bytes().to_vec()
+                            }
                         }
                         _ => continue,
                     }

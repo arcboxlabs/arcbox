@@ -104,6 +104,16 @@ pub struct VsockConnection {
     /// but keep the fd open so pending peer→host data can still drain.
     peer_no_recv: bool,
 
+    /// Set when the peer sent `OP_SHUTDOWN` with `F_SEND` — it won't send any
+    /// more data. Combined with `host_no_send`, both directions are finished.
+    peer_no_send: bool,
+
+    /// Set when reading the host end of the socketpair reached EOF (host
+    /// half-closed with `SHUT_WR` or closed). We emit `OP_SHUTDOWN(F_SEND)`
+    /// and stop polling `internal_fd` for host→guest data while keeping
+    /// `internal_fd` open so guest→host data and FIN still drain.
+    host_no_send: bool,
+
     /// Host→guest data is waiting for the peer to open its window: the RW
     /// is held here, off `rx_queue`, so the injection loop stops retrying
     /// it until a peer packet refreshes the credit view.
@@ -132,6 +142,8 @@ impl VsockConnection {
             rx_cnt: Wrapping(0),
             credit_request_pending: false,
             peer_no_recv: false,
+            peer_no_send: false,
+            host_no_send: false,
             rw_parked: false,
         };
         // Enqueue OP_REQUEST to be sent to guest on the next RX fill.
@@ -211,6 +223,28 @@ impl VsockConnection {
     #[must_use]
     pub const fn peer_no_recv(&self) -> bool {
         self.peer_no_recv
+    }
+
+    /// Peer sent `OP_SHUTDOWN` with `F_SEND` — it will not send more data.
+    pub fn mark_peer_no_send(&mut self) {
+        self.peer_no_send = true;
+    }
+
+    /// True iff the peer has half-closed its send side.
+    #[must_use]
+    pub const fn peer_no_send(&self) -> bool {
+        self.peer_no_send
+    }
+
+    /// Host end of the socketpair reported EOF — stop reading host→guest data.
+    pub fn mark_host_no_send(&mut self) {
+        self.host_no_send = true;
+    }
+
+    /// True iff the host send side has reached EOF.
+    #[must_use]
+    pub const fn host_no_send(&self) -> bool {
+        self.host_no_send
     }
 
     /// Whether we may send more data to the peer. False once the handshake

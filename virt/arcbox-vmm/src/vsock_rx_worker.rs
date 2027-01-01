@@ -19,6 +19,7 @@
 //! injects into a running one on its own (measured 2026-09-30 — a
 //! `hv_vcpus_exit` kick on top only added ~0.5 ms to every RPC).
 
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,9 +75,14 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
     let conns = ctx.device_manager.vsock_connections();
 
     // Pre-allocate registration and output buffers outside the loop so idle/active
-    // wakeups never reallocate `Vec<kevent>` on every iteration.
+    // wakeups never reallocate `Vec<kevent>` on every iteration. Track watched
+    // fds so half-closed connections (which stay open for guest→host drain after
+    // leaving `connected_fds()`) are removed via `EV_DELETE` rather than spinning
+    // on level-triggered `EV_EOF`.
     let mut changes: Vec<libc::kevent> = Vec::with_capacity(16);
     let mut events: Vec<libc::kevent> = Vec::with_capacity(24);
+    let mut watched_fds: HashSet<RawFd> = HashSet::new();
+    let mut next_fds: HashSet<RawFd> = HashSet::new();
 
     // Perform one initial drain in case RX work was enqueued before the worker
     // entered its infinite `kevent` wait.
@@ -101,15 +107,23 @@ pub fn vsock_rx_worker_loop(ctx: VsockRxWorkerContext) {
         // timeout (`null`) yields 0 Hz wakeups when idle.
         changes.clear();
         changes.push(read_event(doorbell_fd));
+        next_fds.clear();
         {
             let snapshot = conns
                 .lock()
                 .map(|mgr| mgr.connected_fds())
                 .unwrap_or_default();
             for (_, fd) in snapshot {
+                next_fds.insert(fd);
                 changes.push(read_event(fd));
             }
         }
+        for &old_fd in &watched_fds {
+            if !next_fds.contains(&old_fd) {
+                changes.push(delete_read_event(old_fd));
+            }
+        }
+        std::mem::swap(&mut watched_fds, &mut next_fds);
 
         events.clear();
         let min_events = changes.len() + 8;
@@ -203,6 +217,18 @@ fn read_event(fd: RawFd) -> libc::kevent {
         ident: fd as usize,
         filter: libc::EVFILT_READ,
         flags: libc::EV_ADD | libc::EV_ENABLE,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    }
+}
+
+/// Builds an `EV_DELETE` read-filter removal for `fd`.
+fn delete_read_event(fd: RawFd) -> libc::kevent {
+    libc::kevent {
+        ident: fd as usize,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_DELETE,
         fflags: 0,
         data: 0,
         udata: std::ptr::null_mut(),

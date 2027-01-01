@@ -13,17 +13,19 @@ fn make_socketpair() -> (OwnedFd, OwnedFd) {
 fn rx_ops_priority_order() {
     let mut ops = RxOps::default();
     ops.enqueue(RxOps::RESET);
+    ops.enqueue(RxOps::SHUTDOWN_SEND);
     ops.enqueue(RxOps::REQUEST);
     ops.enqueue(RxOps::RW);
     ops.enqueue(RxOps::CREDIT_UPDATE);
     ops.enqueue(RxOps::CREDIT_REQUEST);
 
     // Dequeue in priority order:
-    // Request → CreditRequest → Rw → CreditUpdate → Reset
+    // Request → CreditRequest → Rw → CreditUpdate → ShutdownSend → Reset
     assert_eq!(ops.dequeue(), RxOps::REQUEST);
     assert_eq!(ops.dequeue(), RxOps::CREDIT_REQUEST);
     assert_eq!(ops.dequeue(), RxOps::RW);
     assert_eq!(ops.dequeue(), RxOps::CREDIT_UPDATE);
+    assert_eq!(ops.dequeue(), RxOps::SHUTDOWN_SEND);
     assert_eq!(ops.dequeue(), RxOps::RESET);
     assert_eq!(ops.dequeue(), 0);
 }
@@ -373,6 +375,7 @@ fn doorbell_silent_on_injection_driver_paths() {
     // Phase-1 enqueues come from the injection driver itself — it is
     // already awake, so these must not self-wake it.
     mgr.enqueue_rw(id);
+    mgr.enqueue_shutdown_send(id);
     mgr.enqueue_reset(id);
     assert_eq!(rings.load(Ordering::SeqCst), 0);
 }

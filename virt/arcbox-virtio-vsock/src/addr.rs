@@ -91,6 +91,12 @@ pub trait VsockHostConnections: Send + Sync {
         _socket_type: u16,
     ) {
     }
+
+    /// Requests an `OP_RST` teardown for an existing connection (for example,
+    /// when the host socket returns `EPIPE` on a guest `OP_RW` write).
+    fn reset_connection(&mut self, guest_port: u32, host_port: u32) {
+        self.remove_connection(guest_port, host_port);
+    }
 }
 
 #[cfg(test)]

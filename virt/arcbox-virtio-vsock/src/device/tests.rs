@@ -1681,3 +1681,131 @@ fn unhandled_guest_op_request_replies_with_op_rst() {
     assert_eq!({ rst.dst_cid }, 3);
     assert_eq!({ rst.dst_port }, 41_234);
 }
+
+/// Host half-close (`shutdown(SHUT_WR)`) must emit `OP_SHUTDOWN(F_SEND)`
+/// instead of `OP_RST`, stop polling `internal_fd` for host→guest data, and
+/// keep `internal_fd` open so guest→host `OP_RW` data and FIN drain cleanly
+/// before the connection is reaped.
+#[test]
+fn host_half_close_emits_shutdown_f_send_and_drains_guest_reply() {
+    let mut memory = vec![0u8; 0x40000];
+    let mut rx_ring = RxRing::layout(&mut memory);
+    rx_ring.post(&mut memory, 8);
+
+    let tx_q_size = 16usize;
+    let (tx_desc, tx_avail, tx_used) = setup_virtqueue_layout(&mut memory, 0x6000, tx_q_size);
+    let tx_cfg = QueueConfig {
+        desc_addr: tx_desc as u64,
+        avail_addr: tx_avail as u64,
+        used_addr: tx_used as u64,
+        size: tx_q_size as u16,
+        ready: true,
+        gpa_base: 0,
+    };
+
+    let (mut vsock, mgr, hosts) = bind_injection_device(&mut memory, 1, 1 << 20);
+    let (id, host_fd) = &hosts[0];
+
+    // Host sends request bytes and half-closes its write side.
+    write_all(host_fd, b'q', 4);
+    // SAFETY: `host_fd` is a live connected socketpair fd owned by `hosts`.
+    assert_eq!(
+        unsafe { libc::shutdown(host_fd.as_raw_fd(), libc::SHUT_WR) },
+        0
+    );
+
+    // Round 1 flushes "qqqq"; Round 2 observes EOF and emits OP_SHUTDOWN(F_SEND).
+    assert!(
+        vsock
+            .poll_rx_injection(&rx_ring.config(), None, false)
+            .wrote
+    );
+    assert!(
+        vsock
+            .poll_rx_injection(&rx_ring.config(), None, false)
+            .wrote
+    );
+
+    let pkts = rx_ring.completed(&memory);
+    assert_eq!(pkts.len(), 2);
+    assert_eq!(pkts[0].0.operation(), Some(VsockOp::Rw));
+    assert_eq!(pkts[0].1, b"qqqq");
+    assert_eq!(pkts[1].0.operation(), Some(VsockOp::Shutdown));
+    assert_eq!({ pkts[1].0.flags }, manager::VSOCK_SHUTDOWN_F_SEND);
+
+    // Connection stays alive for guest→host traffic, but is omitted from
+    // `connected_fds()` so kqueue/Phase 1 do not spin on permanent EOF.
+    {
+        let m = mgr.lock().unwrap();
+        assert!(m.get(id).is_some());
+        assert_eq!(m.connected_fds(), []);
+    }
+
+    // Guest sends OP_RW reply + OP_SHUTDOWN(F_SEND) on TX queue.
+    let reply = b"pong-after-fin";
+    let mut rw = VsockHeader::new(
+        VsockAddr::new(3, id.guest_port),
+        VsockAddr::host(id.host_port),
+        VsockOp::Rw,
+    );
+    rw.len = reply.len() as u32;
+    let tx_buf_0 = 0x20000usize;
+    memory[tx_buf_0..tx_buf_0 + VsockHeader::SIZE].copy_from_slice(&rw.to_bytes());
+    memory[tx_buf_0 + VsockHeader::SIZE..tx_buf_0 + VsockHeader::SIZE + reply.len()]
+        .copy_from_slice(reply);
+    write_descriptor(
+        &mut memory,
+        tx_desc,
+        0,
+        tx_buf_0 as u64,
+        (VsockHeader::SIZE + reply.len()) as u32,
+        0,
+        0,
+    );
+    avail_ring_push(&mut memory, tx_avail, tx_q_size, 0);
+
+    let mut fin = VsockHeader::new(
+        VsockAddr::new(3, id.guest_port),
+        VsockAddr::host(id.host_port),
+        VsockOp::Shutdown,
+    );
+    fin.flags = manager::VSOCK_SHUTDOWN_F_SEND;
+    let tx_buf_1 = 0x21000usize;
+    memory[tx_buf_1..tx_buf_1 + VsockHeader::SIZE].copy_from_slice(&fin.to_bytes());
+    write_descriptor(
+        &mut memory,
+        tx_desc,
+        1,
+        tx_buf_1 as u64,
+        VsockHeader::SIZE as u32,
+        0,
+        0,
+    );
+    avail_ring_push(&mut memory, tx_avail, tx_q_size, 1);
+
+    // Phase 3 processes guest reply + FIN; next round injects final OP_RST and reaps.
+    let _ = vsock.poll_rx_injection(&rx_ring.config(), Some(&tx_cfg), false);
+    assert!(
+        vsock
+            .poll_rx_injection(&rx_ring.config(), None, false)
+            .wrote
+    );
+    assert!(
+        mgr.lock().unwrap().is_empty(),
+        "connection must reap once both sides send FIN"
+    );
+
+    let pkts = rx_ring.completed(&memory);
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(pkts[2].0.operation(), Some(VsockOp::Rst));
+
+    // Host reads the complete reply followed by clean EOF.
+    let mut got = [0u8; 32];
+    // SAFETY: `host_fd` is live and `got` is a valid mutable buffer.
+    let n = unsafe { libc::read(host_fd.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
+    assert_eq!(n as usize, reply.len());
+    assert_eq!(&got[..reply.len()], reply);
+    // SAFETY: `host_fd` is live and `got` is a valid mutable buffer.
+    let eof = unsafe { libc::read(host_fd.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
+    assert_eq!(eof, 0);
+}
