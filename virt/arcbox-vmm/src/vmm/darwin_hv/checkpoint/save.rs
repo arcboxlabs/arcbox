@@ -88,6 +88,7 @@ impl HvMachine {
             .chain(self.hv_fs_worker_threads.drain(..))
             .chain(self.hv_balloon_worker.take())
             .chain(dm.take_net_rx_worker_handle())
+            .chain(dm.take_bridge_rx_worker_handle())
             .chain(self.hv_vsock_worker.take())
             .chain(self.hv_console_worker.take());
         for t in workers {

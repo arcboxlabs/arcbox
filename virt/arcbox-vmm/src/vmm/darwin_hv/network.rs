@@ -346,12 +346,19 @@ impl HvMachine {
             }
         }
 
-        // Register the bridge VirtioNet device with the vmnet MAC.
+        // Register the bridge VirtioNet device with the vmnet MAC, MTU, and TSO.
+        // `vmnet.framework` transmits standard L2 frames without virtio-net GSO
+        // headers, so `set_tx_gso_segment_mtu` software-segments guest TSO packets
+        // into MTU-sized Ethernet frames before batch-submitting via `sendmsg_x`.
+        let bridge_mtu = if info.mtu == 0 { 1500 } else { info.mtu };
         let net_config = arcbox_virtio::net::NetConfig {
             mac: vmnet_mac,
+            mtu: bridge_mtu,
             ..Default::default()
         };
-        let bridge_dev = arcbox_virtio::net::VirtioNet::new(net_config);
+        let mut bridge_dev = arcbox_virtio::net::VirtioNet::new(net_config);
+        bridge_dev.enable_tso_features();
+        bridge_dev.set_tx_gso_segment_mtu(Some(bridge_mtu));
         let (bridge_device_id, bridge_arc) = device_manager.register_virtio_device(
             crate::device::DeviceType::VirtioNet,
             "virtio-net-bridge",
@@ -363,17 +370,31 @@ impl HvMachine {
         // the concrete VirtioNet without a HashMap lookup + dyn dispatch.
         device_manager.set_bridge_net(bridge_device_id, bridge_arc);
 
-        // Wire the bridge fd to the DeviceManager.
+        // Wire the bridge fd to the DeviceManager for TX, and feed RX through an
+        // event-driven AsyncFd task into `RxInjectThread` (`rx-inject-bridge`).
         device_manager.set_bridge_host_fd(hv_fd.as_raw_fd(), bridge_device_id);
+        let bridge_rx_fd = dup_nonblock_cloexec(hv_fd.as_raw_fd())?;
+        let (bridge_waker, bridge_waiter) = arcbox_net_inject::wake::pair()
+            .map_err(|e| VmmError::Device(format!("bridge rx-inject wake pipe failed: {e}")))?;
+        let (bridge_frame_tx, bridge_frame_rx) =
+            arcbox_net_inject::wake::WakeSender::bounded(4096, bridge_waker.clone());
+        device_manager.set_bridge_rx_inject_channel(bridge_frame_rx);
+        device_manager.set_bridge_rx_inject_wake(bridge_waker, bridge_waiter);
 
-        // Spawn vmnet relay task.
+        // Spawn vmnet relay and event-driven bridge RX pump tasks.
         let cancel = tokio_util::sync::CancellationToken::new();
+        let rx_cancel = cancel.clone();
         let relay = VmnetRelay::new(std::sync::Arc::clone(&vmnet), cancel.clone());
 
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
             VmmError::Device(format!("tokio runtime not available for vmnet relay: {e}"))
         })?;
 
+        runtime.spawn(pump_bridge_rx_to_inject(
+            bridge_rx_fd,
+            bridge_frame_tx,
+            rx_cancel,
+        ));
         runtime.spawn(async move {
             if let Err(e) = relay.run(relay_fd).await {
                 tracing::error!("HV vmnet relay exited with error: {e}");
@@ -385,7 +406,103 @@ impl HvMachine {
         self.vmnet_relay_cancel = Some(cancel);
         self.hv_bridge_net_fd = Some(hv_fd);
 
-        tracing::info!("HV bridge NIC (NIC2) ready: vmnet relay running");
+        tracing::info!("HV bridge NIC (NIC2) ready: vmnet relay + rx-inject-bridge configured");
         Ok(())
+    }
+}
+
+/// Duplicates `fd` with `FD_CLOEXEC` and `O_NONBLOCK` so async RX polling owns
+/// an independent file descriptor alongside synchronous TX writes.
+#[cfg(feature = "vmnet")]
+fn dup_nonblock_cloexec(fd: libc::c_int) -> Result<OwnedFd> {
+    // SAFETY: `fd` is a live file descriptor owned by the caller;
+    // `F_DUPFD_CLOEXEC` returns a new descriptor >= 0 on success.
+    let dup_raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_raw < 0 {
+        return Err(VmmError::Device(format!(
+            "bridge dup(F_DUPFD_CLOEXEC) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `dup_raw` is a fresh valid descriptor owned solely here.
+    let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+    // SAFETY: `dup_fd` is valid; `F_GETFL` / `F_SETFL` only toggle status flags.
+    unsafe {
+        let flags = libc::fcntl(dup_fd.as_raw_fd(), libc::F_GETFL, 0);
+        if flags == -1
+            || libc::fcntl(dup_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1
+        {
+            return Err(VmmError::Device(format!(
+                "bridge dup fcntl(O_NONBLOCK) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(dup_fd)
+}
+
+/// Event-driven bridge RX forwarder: parks on `AsyncFd::readable()` (0 Hz idle)
+/// and drains incoming L2 Ethernet frames into `RxInjectThread` (`rx-inject-bridge`).
+#[cfg(feature = "vmnet")]
+async fn pump_bridge_rx_to_inject(
+    bridge_rx_fd: OwnedFd,
+    frame_tx: arcbox_net_inject::wake::WakeSender<Vec<u8>>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    // SAFETY: `bridge_rx_fd` is an `OwnedFd` owned exclusively by `async_fd`,
+    // guaranteeing the descriptor remains open until `async_fd` is dropped.
+    let async_fd = match unsafe { tokio::io::unix::AsyncFd::register(bridge_rx_fd) } {
+        Ok(fd) => fd,
+        Err(e) => {
+            tracing::error!("HV bridge RX AsyncFd registration failed: {e}");
+            return;
+        }
+    };
+    let mut buf = vec![0u8; 9216];
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            ready = async_fd.readable() => {
+                let Ok(mut guard) = ready else {
+                    break;
+                };
+                let raw_fd = async_fd.get_ref().as_raw_fd();
+                loop {
+                    // SAFETY: `raw_fd` is live inside `async_fd`, and `buf` is a
+                    // uniquely owned `9216`-byte buffer valid for writes.
+                    let n = unsafe {
+                        libc::recv(
+                            raw_fd,
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    match n.cmp(&0) {
+                        std::cmp::Ordering::Greater => {
+                            let len = n as usize;
+                            if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                                frame_tx.try_send(buf[..len].to_vec())
+                            {
+                                return;
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {}
+                        std::cmp::Ordering::Less => {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::WouldBlock {
+                                guard.clear_ready();
+                                break;
+                            }
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            tracing::debug!("HV bridge RX recv stopped: {err}");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

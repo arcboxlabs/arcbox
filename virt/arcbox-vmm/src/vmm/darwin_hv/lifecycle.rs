@@ -615,6 +615,11 @@ impl HvMachine {
                     tracing::warn!("net rx worker thread join failed: {e:?}");
                 }
             }
+            if let Some(t) = dm.take_bridge_rx_worker_handle() {
+                if let Err(e) = t.join() {
+                    tracing::warn!("bridge rx worker thread join failed: {e:?}");
+                }
+            }
         }
 
         // Join the vsock-io worker for the same reason: it injects into

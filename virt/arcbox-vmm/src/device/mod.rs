@@ -181,8 +181,10 @@ pub struct DeviceManager {
     fs_workers: Mutex<HashMap<DeviceId, fs_worker::FsWorkerHandle>>,
     /// Async balloon worker doorbells so Stage-2 page unmap/remap runs off vCPU threads.
     balloon_workers: Mutex<HashMap<DeviceId, Arc<fs_worker::QueueDoorbell>>>,
-    /// Network RX worker lifecycle (resource collection + spawn + join).
+    /// Primary NIC (NIC1) network RX worker lifecycle (resource collection + spawn + join).
     net_rx_worker: net_worker::NetRxWorkerSlot,
+    /// Bridge NIC (NIC2) network RX worker lifecycle (`RxInjectThread`).
+    bridge_rx_worker: net_worker::NetRxWorkerSlot,
 }
 
 // SAFETY: `DeviceManager` contains several types that are not `Send`/`Sync`
@@ -238,6 +240,7 @@ impl DeviceManager {
             fs_workers: Mutex::new(HashMap::new()),
             balloon_workers: Mutex::new(HashMap::new()),
             net_rx_worker: net_worker::NetRxWorkerSlot::new(),
+            bridge_rx_worker: net_worker::NetRxWorkerSlot::new(),
         }
     }
 
@@ -501,11 +504,11 @@ impl DeviceManager {
         Some(arcbox_virtio::DeviceCtx { mem, raise_irq })
     }
 
-    /// Sets the bridge NIC host fd (NIC2 — vmnet bridge). The fd is stored
-    /// on the bridge `VirtioNet` itself via `NetPort`; DeviceManager no
-    /// longer owns it.
-    pub fn set_bridge_host_fd(&mut self, fd: std::os::unix::io::RawFd, _device_id: DeviceId) {
+    /// Sets the bridge NIC host fd (NIC2 — vmnet bridge).
+    pub fn set_bridge_host_fd(&mut self, fd: std::os::unix::io::RawFd, device_id: DeviceId) {
         use arcbox_virtio::net::NetPort;
+        self.bridge_net_device_id = Some(device_id);
+        self.bridge_rx_worker.set_host_fd(fd);
         let Some(bridge) = self.bridge_net.as_ref() else {
             tracing::error!("set_bridge_host_fd called before set_bridge_net");
             return;
@@ -616,13 +619,15 @@ impl DeviceManager {
         &mut self,
         irq_callback: Arc<dyn Fn(crate::irq::Irq, bool) -> crate::error::Result<()> + Send + Sync>,
     ) {
-        self.net_rx_worker.set_hooks(irq_callback);
+        self.net_rx_worker.set_hooks(Arc::clone(&irq_callback));
+        self.bridge_rx_worker.set_hooks(irq_callback);
     }
 
     /// Stores the VM-wide `running` flag so the DRIVER_OK handler can
-    /// pass it to the net-io worker context.
+    /// pass it to the net-io worker contexts.
     pub fn set_running(&mut self, running: Arc<std::sync::atomic::AtomicBool>) {
-        self.net_rx_worker.set_running(running);
+        self.net_rx_worker.set_running(Arc::clone(&running));
+        self.bridge_rx_worker.set_running(running);
     }
 
     /// Stores the RX inject channel so the DRIVER_OK handler can take it
@@ -652,6 +657,25 @@ impl DeviceManager {
     /// Takes the net-io worker thread handle for join on shutdown.
     pub fn take_net_rx_worker_handle(&self) -> Option<std::thread::JoinHandle<()>> {
         self.net_rx_worker.take_handle()
+    }
+
+    /// Stores the bridge NIC (NIC2) RX inject channel for `RxInjectThread`.
+    pub fn set_bridge_rx_inject_channel(&mut self, rx: crossbeam_channel::Receiver<Vec<u8>>) {
+        self.bridge_rx_worker.set_rx_inject_channel(rx);
+    }
+
+    /// Stores the event-driven idle waker/waiter pair for the bridge `RxInjectThread`.
+    pub fn set_bridge_rx_inject_wake(
+        &mut self,
+        waker: arcbox_net_inject::wake::InjectWaker,
+        waiter: arcbox_net_inject::wake::InjectWaiter,
+    ) {
+        self.bridge_rx_worker.set_rx_inject_wake(waker, waiter);
+    }
+
+    /// Takes the bridge NIC RX worker thread handle for join on shutdown.
+    pub fn take_bridge_rx_worker_handle(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.bridge_rx_worker.take_handle()
     }
 
     /// Spawns the net-io worker thread if `device_id` is the primary VirtioNet
@@ -685,6 +709,40 @@ impl DeviceManager {
             guest_base,
             self.guest_ram_size(),
             self.guest_ram_gpa(),
+            "rx-inject",
+        );
+    }
+
+    /// Spawns the bridge NIC (NIC2) `RxInjectThread` once the guest drives
+    /// `bridge_net` to `DRIVER_OK`.
+    pub(super) fn maybe_spawn_bridge_rx_worker(
+        &self,
+        device_id: DeviceId,
+        mmio_arc: &Arc<RwLock<VirtioMmioState>>,
+    ) {
+        if self.bridge_net_device_id != Some(device_id) {
+            return;
+        }
+        let device = match self.devices.get(&device_id) {
+            Some(d) if d.info.device_type == DeviceType::VirtioNet => d,
+            _ => return,
+        };
+        let Some(irq) = device.info.irq else {
+            tracing::warn!("bridge-rx: device has no IRQ");
+            return;
+        };
+        let Some(guest_base) = self.guest_ram_base_ptr() else {
+            tracing::warn!("bridge-rx: guest_ram_base not set");
+            return;
+        };
+
+        self.bridge_rx_worker.try_spawn(
+            mmio_arc,
+            irq,
+            guest_base,
+            self.guest_ram_size(),
+            self.guest_ram_gpa(),
+            "rx-inject-bridge",
         );
     }
 

@@ -152,6 +152,7 @@ impl NetRxWorkerSlot {
         guest_ram_base: *mut u8,
         guest_ram_size: usize,
         guest_ram_gpa: u64,
+        thread_name: &str,
     ) {
         // Guard: only spawn once.
         {
@@ -266,7 +267,7 @@ impl NetRxWorkerSlot {
             };
 
             match std::thread::Builder::new()
-                .name("rx-inject".to_string())
+                .name(thread_name.to_string())
                 .spawn(move || inject_thread.run())
             {
                 Ok(handle) => {
@@ -275,11 +276,15 @@ impl NetRxWorkerSlot {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
                     tracing::info!(
-                        "Spawned rx-inject thread for primary VirtioNet (channel-based)"
+                        worker = thread_name,
+                        "Spawned rx-inject thread for VirtioNet (channel-based)"
                     );
                 }
                 Err(e) => {
-                    tracing::error!("Failed to spawn rx-inject thread: {e}");
+                    tracing::error!(
+                        worker = thread_name,
+                        "Failed to spawn rx-inject thread: {e}"
+                    );
                 }
             }
             return;
@@ -304,8 +309,13 @@ impl NetRxWorkerSlot {
                 running,
             };
 
+            let legacy_name = if thread_name == "rx-inject" {
+                "net-io".to_string()
+            } else {
+                format!("{thread_name}-io")
+            };
             match std::thread::Builder::new()
-                .name("net-io".to_string())
+                .name(legacy_name.clone())
                 .spawn(move || crate::net_rx_worker::net_rx_worker_loop(ctx))
             {
                 Ok(handle) => {
@@ -313,10 +323,16 @@ impl NetRxWorkerSlot {
                         .handle
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
-                    tracing::info!("Spawned net-io worker thread for primary VirtioNet (legacy)");
+                    tracing::info!(
+                        worker = %legacy_name,
+                        "Spawned net-io worker thread for VirtioNet (legacy)"
+                    );
                 }
                 Err(e) => {
-                    tracing::error!("Failed to spawn net-io worker thread: {e}");
+                    tracing::error!(
+                        worker = %legacy_name,
+                        "Failed to spawn net-io worker thread: {e}"
+                    );
                 }
             }
         }

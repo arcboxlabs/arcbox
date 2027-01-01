@@ -179,8 +179,9 @@ impl DeviceManager {
                             tracing::info!("Device {} activated", device_id.0);
                         }
 
-                        // Spawn the net-io worker for the primary VirtioNet device.
+                        // Spawn the RX injection workers for primary and bridge VirtioNet devices.
                         self.maybe_spawn_net_rx_worker(device_id, state);
+                        self.maybe_spawn_bridge_rx_worker(device_id, state);
                     }
 
                     // Handle device reset
