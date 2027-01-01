@@ -700,7 +700,10 @@ fn proto_to_spec(req: sandbox_v1::CreateSandboxRequest) -> ComputerSpec {
                 readonly: m.readonly,
             })
             .collect(),
-        network: ComputerNetworkSpec { mode: mode.into() },
+        network: ComputerNetworkSpec {
+            mode: mode.into(),
+            ..Default::default()
+        },
         ttl_seconds: req.ttl_seconds,
         ssh_public_key: req.ssh_public_key,
         idle_timeout_seconds: req.idle_timeout_seconds,

@@ -45,7 +45,13 @@ impl ComputerFlows {
         } = *launch;
         let services = &self.services;
         let ip_address = lease.as_ref().map_or_default(|lease| lease.ip.to_string());
-        let vm_dir = self.computer.lock().unwrap().vm_dir.clone();
+        let (vm_dir, egress_policy) = {
+            let computer = self.computer.lock().unwrap();
+            (
+                computer.vm_dir.clone(),
+                computer.spec.network.egress_policy(),
+            )
+        };
         if !sandbox::relocatable_checkpoints(&services.config, &*services.driver) {
             return Err(TaskFailure::recoverable(ComputerError::Config(
                 "checkpoint restore requires jailer isolation; direct mode embeds shared origin \
@@ -56,7 +62,16 @@ impl ComputerFlows {
         let isolation =
             sandbox::isolation_spec(&services.config).map_err(TaskFailure::recoverable)?;
 
-        let claimed = pool::claim_restore_slot(&services.pool, &services.cow_manager, &snapshot_id);
+        let bypass_host_pool = !egress_policy.is_default_restricted()
+            && matches!(
+                services.placement.location,
+                crate::environment::RunLocation::Host
+            );
+        let claimed = if bypass_host_pool {
+            None
+        } else {
+            pool::claim_restore_slot(&services.pool, &services.cow_manager, &snapshot_id)
+        };
         let restored = restore_vm(RestoreVm {
             new_id: &self.id,
             snap_meta: &snap_meta,
@@ -174,12 +189,13 @@ impl ComputerFlows {
 
     /// Bring a paused computer back in place, onto a fresh network.
     pub(super) async fn resume_vm(&self) -> TaskResult<Arc<dyn GuestAgent>> {
-        let (snapshot_id, vm_dir, networked) = {
+        let (snapshot_id, vm_dir, networked, egress_policy) = {
             let computer = self.computer.lock().unwrap();
             (
                 computer.pause_snapshot_id.clone(),
                 computer.vm_dir.clone(),
                 computer.spec.network.mode != "none",
+                computer.spec.network.egress_policy(),
             )
         };
         let recoverable = TaskFailure::recoverable;
@@ -213,6 +229,8 @@ impl ComputerFlows {
             &snap_meta,
             &vm_dir,
             networked,
+            &egress_policy,
+            services.egress_hook.as_deref(),
             &services.config,
             &services.cow_manager,
             &services.driver,

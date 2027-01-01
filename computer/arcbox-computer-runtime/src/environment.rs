@@ -16,10 +16,11 @@
 
 use std::sync::Arc;
 
-use arcbox_vm_driver::VmDriver;
-use arcbox_vm_driver::net::GuestNetwork;
+use arcbox_vm_driver::net::{GuestNetwork, NetworkLease};
+use arcbox_vm_driver::{NicSpec, VmDriver};
 
 use crate::agent::GuestAgentFactory;
+use crate::sandbox::SandboxEgressPolicy;
 use crate::snapshot_cow::CowManager;
 
 /// What differs between hosts of the sandbox stack.
@@ -66,6 +67,80 @@ impl std::fmt::Debug for NodeEnvironment {
     }
 }
 
+impl NodeEnvironment {
+    /// Pair this environment with a per-sandbox outbound egress policy hook (`V-05`).
+    #[must_use]
+    pub fn with_egress_hook(
+        self,
+        hook: Arc<dyn SandboxNetworkPolicyHook>,
+    ) -> ConfiguredNodeEnvironment {
+        ConfiguredNodeEnvironment {
+            environment: self,
+            egress_hook: Some(hook),
+        }
+    }
+}
+
+/// Shared handle to a [`SandboxNetworkPolicyHook`].
+pub type EgressHook = Arc<dyn SandboxNetworkPolicyHook>;
+
+/// A [`NodeEnvironment`] paired with optional runtime policy hooks.
+#[derive(Clone)]
+pub struct ConfiguredNodeEnvironment {
+    pub environment: NodeEnvironment,
+    pub egress_hook: Option<EgressHook>,
+}
+
+impl From<NodeEnvironment> for ConfiguredNodeEnvironment {
+    fn from(environment: NodeEnvironment) -> Self {
+        Self {
+            environment,
+            egress_hook: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ConfiguredNodeEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfiguredNodeEnvironment")
+            .field("environment", &self.environment)
+            .field("egress_hook", &self.egress_hook.is_some())
+            .finish()
+    }
+}
+
+/// Context passed to [`SandboxNetworkPolicyHook::apply_egress_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxEgressContext {
+    pub sandbox_id: String,
+    pub lease: Option<NetworkLease>,
+    pub nic: Option<NicSpec>,
+    pub policy: SandboxEgressPolicy,
+}
+
+/// Transport-free hook invoked across sandbox lifecycle edges (`V-05`).
+#[async_trait::async_trait]
+pub trait SandboxNetworkPolicyHook: Send + Sync {
+    /// Optional pre-activation hook invoked after `network.reserve` and before `network.activate`.
+    async fn prepare_egress_policy(
+        &self,
+        _sandbox_id: &str,
+        _lease: Option<&NetworkLease>,
+        _policy: &SandboxEgressPolicy,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Invoked after `network.activate` and before the guest VM boots, restores, or resumes.
+    async fn apply_egress_policy(&self, ctx: &SandboxEgressContext) -> crate::Result<()> {
+        let _ = ctx;
+        Ok(())
+    }
+
+    /// Invoked on stop, pause, failed setup rollback, or removal. Must be idempotent.
+    async fn remove_egress_policy(&self, sandbox_id: &str) -> crate::Result<()>;
+}
+
 /// Where this manager's Computers run, and what that location adds to the
 /// rules a checkpoint follows (host sandboxes design, "Run locations").
 ///
@@ -94,6 +169,8 @@ pub struct Placement {
     /// one publishes ports; the nested location publishes through guest
     /// DNAT regardless.
     pub network_port_forward: bool,
+    /// Optional per-sandbox outbound egress policy hook (`V-05`).
+    pub egress_hook: Option<EgressHook>,
 }
 
 impl Placement {
@@ -105,6 +182,7 @@ impl Placement {
             os_build: None,
             checkpoint_gate: None,
             network_port_forward: false,
+            egress_hook: None,
         }
     }
 
@@ -116,6 +194,7 @@ impl Placement {
             os_build: Some(os_build.into()),
             checkpoint_gate: None,
             network_port_forward: false,
+            egress_hook: None,
         }
     }
 
@@ -131,6 +210,13 @@ impl Placement {
     #[must_use]
     pub const fn with_network_port_forward(mut self) -> Self {
         self.network_port_forward = true;
+        self
+    }
+
+    /// Enforce per-sandbox outbound egress rules via `hook` (`V-05`).
+    #[must_use]
+    pub fn with_egress_hook(mut self, hook: Arc<dyn SandboxNetworkPolicyHook>) -> Self {
+        self.egress_hook = Some(hook);
         self
     }
 
@@ -168,6 +254,7 @@ impl std::fmt::Debug for Placement {
             .field("os_build", &self.os_build)
             .field("checkpoint_gate", &self.checkpoint_gate.is_some())
             .field("network_port_forward", &self.network_port_forward)
+            .field("egress_hook", &self.egress_hook.is_some())
             .finish()
     }
 }

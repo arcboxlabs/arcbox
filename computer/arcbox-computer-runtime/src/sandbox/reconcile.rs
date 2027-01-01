@@ -1225,6 +1225,30 @@ const fn phase_of(state: ComputerState) -> PersistPhase {
     }
 }
 
+/// Best-effort re-application of per-sandbox egress policies for adopted live VMs (`V-05`).
+pub(super) async fn reapply_adopted_egress(
+    recovered: &[RecoveredComputer],
+    services: &crate::lifecycle::flows::ComputerServices,
+) {
+    for entry in recovered.iter().filter(|e| e.runtime.handle.is_some()) {
+        let policy = entry.runtime.spec.network.egress_policy();
+        let lease = entry.runtime.network.as_ref();
+        if let Err(error) = services
+            .prepare_egress(&entry.runtime.id, lease, &policy)
+            .await
+        {
+            warn!(sandbox_id = %entry.runtime.id, %error, "failed to prepare adopted egress policy");
+            continue;
+        }
+        if let Err(error) = services
+            .apply_egress(&entry.runtime.id, lease, None, &policy)
+            .await
+        {
+            warn!(sandbox_id = %entry.runtime.id, %error, "failed to apply adopted egress policy");
+        }
+    }
+}
+
 /// Stand up an actor for every computer the sweep reconstructed.
 ///
 /// Published as one batch, before anything else in the sweep can fail: an

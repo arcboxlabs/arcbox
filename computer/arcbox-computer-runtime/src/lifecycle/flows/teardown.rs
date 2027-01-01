@@ -203,6 +203,10 @@ impl ComputerFlows {
                 .await
             }
         };
-        outcome.map_err(TaskFailure::recoverable)
+        outcome.map_err(TaskFailure::recoverable)?;
+        services
+            .remove_egress(&self.id)
+            .await
+            .map_err(TaskFailure::recoverable)
     }
 }

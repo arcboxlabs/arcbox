@@ -114,9 +114,92 @@ pub struct LifecycleUpdate {
 
 /// Network configuration supplied at sandbox creation time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ComputerNetworkSpec {
-    /// `"tap"` (default) or `"none"`.
+    /// `"tap"` (default; `""` and `"enabled"` normalize to `"tap"`) or `"none"`.
     pub mode: String,
+    /// Host loopback TCP/UDP ports (`1..=65535`) reachable via the sandbox gateway.
+    pub allow_host_ports: std::collections::BTreeSet<u16>,
+    /// Allow unrestricted egress to host loopback via the sandbox gateway.
+    pub allow_host: bool,
+    /// Allow egress to private, link-local, and local-network address ranges.
+    pub allow_local_network: bool,
+}
+
+impl ComputerNetworkSpec {
+    /// Validate network mode and port bounds (`1..=65535`).
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.mode.as_str(), "" | "tap" | "enabled" | "none") {
+            return Err(ComputerError::Config(format!(
+                "invalid network mode {:?}",
+                self.mode
+            )));
+        }
+        if self.allow_host_ports.contains(&0) {
+            return Err(ComputerError::Config(
+                "allow_host_ports entry 0 is out of range (1-65535)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Derive the transport-free outbound egress policy (`V-05`).
+    #[must_use]
+    pub fn egress_policy(&self) -> SandboxEgressPolicy {
+        if self.mode == "none" {
+            SandboxEgressPolicy::Disabled
+        } else {
+            SandboxEgressPolicy::Restricted {
+                allow_host: self.allow_host,
+                allow_host_ports: self.allow_host_ports.clone(),
+                allow_local_network: self.allow_local_network,
+            }
+        }
+    }
+}
+
+/// Transport-free outbound egress policy for a sandbox (`V-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SandboxEgressPolicy {
+    /// Networking is disabled (`mode == "none"`).
+    Disabled,
+    /// Public-internet + virtual-gateway DHCP/DNS allowed; host/LAN blocked unless permitted.
+    Restricted {
+        allow_host: bool,
+        allow_host_ports: std::collections::BTreeSet<u16>,
+        allow_local_network: bool,
+    },
+}
+
+impl Default for SandboxEgressPolicy {
+    fn default() -> Self {
+        Self::restricted_default()
+    }
+}
+
+impl SandboxEgressPolicy {
+    /// Default locked-down sandbox egress policy.
+    #[must_use]
+    pub const fn restricted_default() -> Self {
+        Self::Restricted {
+            allow_host: false,
+            allow_host_ports: std::collections::BTreeSet::new(),
+            allow_local_network: false,
+        }
+    }
+
+    /// True when this is the default restricted policy with no opt-in relaxations.
+    #[must_use]
+    pub fn is_default_restricted(&self) -> bool {
+        matches!(
+            self,
+            Self::Restricted {
+                allow_host: false,
+                allow_host_ports,
+                allow_local_network: false,
+            } if allow_host_ports.is_empty()
+        )
+    }
 }
 
 /// A single bind-mount into the sandbox.

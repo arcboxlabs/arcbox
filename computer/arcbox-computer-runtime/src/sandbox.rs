@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::agent::{ExecInputMsg, ExitStatus, OutputChunk, PortWait, StartCommand};
 use crate::agent::{GuestAgent, Readiness};
 use crate::config::RuntimeConfig;
-use crate::environment::{NodeEnvironment, Placement};
+use crate::environment::{ConfiguredNodeEnvironment, NodeEnvironment, Placement};
 use crate::error::{ComputerError, Result};
 use crate::lifecycle::actor::{
     Command, ComputerActor, ComputerSeed, ComputerSnapshot, Deadlines, Mailbox, Seeded,
@@ -74,7 +74,7 @@ pub(crate) use types::NetworkAttachment;
 pub use types::{
     CheckpointInfo, CheckpointSummary, ComputerEvent, ComputerId, ComputerInfo, ComputerMountSpec,
     ComputerNetworkInfo, ComputerNetworkSpec, ComputerSpec, ComputerState, ComputerSummary,
-    IdleAction, LifecycleUpdate, RestoreComputerSpec, TemplateWarmRef,
+    IdleAction, LifecycleUpdate, RestoreComputerSpec, SandboxEgressPolicy, TemplateWarmRef,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -145,7 +145,10 @@ impl ComputerManager {
     /// how a host releases the addresses a previous process held), so an
     /// environment missing one is refused here instead of at the first boot
     /// or the first cleanup ticket.
-    pub fn new(config: RuntimeConfig, environment: NodeEnvironment) -> Result<Self> {
+    pub fn new(
+        config: RuntimeConfig,
+        environment: impl Into<ConfiguredNodeEnvironment>,
+    ) -> Result<Self> {
         Self::new_at(config, environment, Placement::nested())
     }
 
@@ -154,9 +157,14 @@ impl ComputerManager {
     /// each one (see [`Placement`]).
     pub fn new_at(
         config: RuntimeConfig,
-        environment: NodeEnvironment,
-        placement: Placement,
+        environment: impl Into<ConfiguredNodeEnvironment>,
+        mut placement: Placement,
     ) -> Result<Self> {
+        let ConfiguredNodeEnvironment {
+            environment,
+            egress_hook: env_egress_hook,
+        } = environment.into();
+        let egress_hook = env_egress_hook.or_else(|| placement.egress_hook.take());
         let NodeEnvironment {
             driver,
             network,
@@ -235,6 +243,7 @@ impl ComputerManager {
             events: Arc::clone(&events),
             pool: Arc::clone(&pool),
             placement,
+            egress_hook,
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             let config = Arc::clone(&config);
@@ -279,6 +288,7 @@ impl ComputerManager {
                     // later error — a runtime directory that will not delete,
                     // say — would otherwise un-reclaim every guest by
                     // dropping them, over something none of them caused.
+                    reconcile::reapply_adopted_egress(&inactive, &services).await;
                     reconcile::seed_computers(inactive, &computers, &services, &timers_gate);
                     reconcile::finalize_sweep(swept).await?;
                     reconcile_capability(&*network).replay_complete();

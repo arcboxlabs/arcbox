@@ -69,7 +69,6 @@ impl ComputerRecordStore {
     }
 
     /// Loads the current record for `id`.
-    #[cfg(test)]
     pub(in crate::sandbox) fn load(&self, id: &str) -> Result<Option<ComputerRecord>> {
         let _guard = self.lock()?;
         self.load_unlocked(id)

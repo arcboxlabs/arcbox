@@ -122,9 +122,10 @@ impl ComputerManager {
         if spec.memory_mib == 0 {
             spec.memory_mib = defaults.memory_mib;
         }
-        if spec.network.mode.is_empty() {
+        if spec.network.mode.is_empty() || spec.network.mode == "enabled" {
             spec.network.mode = "tap".into();
         }
+        spec.network.validate()?;
 
         let id = spec
             .id
@@ -375,6 +376,10 @@ impl ComputerManager {
                 None,
             )?;
             super::reconcile::write_state_record(&vm_dir, &cleanup_record)?;
+            let egress_policy = spec.network.egress_policy();
+            self.services
+                .prepare_egress(&id, lease.as_ref(), &egress_policy)
+                .await?;
             if let Some(lease) = &lease {
                 nic = Some(
                     self.services
@@ -383,6 +388,9 @@ impl ComputerManager {
                         .await?,
                 );
             }
+            self.services
+                .apply_egress(&id, lease.as_ref(), nic.as_ref(), &egress_policy)
+                .await?;
 
             Ok::<_, ComputerError>(ip_address)
         }
@@ -397,6 +405,9 @@ impl ComputerManager {
                 // from the guest log alone (CORE-82).
                 warn!(sandbox_id = %id, error = %error, "sandbox create setup failed; rolling back");
                 let mut rollback_errors = Vec::new();
+                if let Err(egress_error) = self.services.remove_egress(&id).await {
+                    rollback_errors.push(format!("egress: {egress_error}"));
+                }
                 let mut network_cleanup_failed = false;
                 if let Some(reserved) = lease.clone()
                     && let Err(release_error) = self.services.network.release(reserved).await

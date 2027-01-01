@@ -223,6 +223,28 @@ impl ComputerManager {
         }
         restore_spec.vcpus = geometry.vcpus;
         restore_spec.memory_mib = geometry.memory_mib;
+        if matches!(request.origin, RestoreOrigin::Restore) {
+            if request.network_override {
+                if restore_spec.network == ComputerNetworkSpec::default()
+                    && let Ok(Some(origin_record)) = self.records.load(&snap_meta.vm_id)
+                {
+                    restore_spec.network = origin_record.effective_spec.network;
+                }
+                restore_spec.network.mode = "tap".into();
+            } else {
+                restore_spec.network = ComputerNetworkSpec {
+                    mode: "none".into(),
+                    ..Default::default()
+                };
+            }
+        } else if restore_spec.network.mode.is_empty() || restore_spec.network.mode == "enabled" {
+            restore_spec.network.mode = if request.network_override {
+                "tap".into()
+            } else {
+                "none".into()
+            };
+        }
+        restore_spec.network.validate()?;
 
         // Claim the id atomically so a concurrent restore/create of the same
         // id fails fast with AlreadyExists instead of both proceeding to set up
@@ -260,6 +282,7 @@ impl ComputerManager {
             idle_timeout_seconds: record.effective_spec.idle_timeout_seconds,
             on_idle: record.effective_spec.on_idle,
         };
+        let egress_policy = record.effective_spec.network.egress_policy();
         {
             let mut computer = reservation.runtime().lock().unwrap();
             computer.record_generation = Some(generation);
@@ -320,6 +343,9 @@ impl ComputerManager {
                 None,
             )?;
             super::reconcile::write_state_record(&vm_dir, &cleanup_record)?;
+            self.services
+                .prepare_egress(&new_id, lease.as_ref(), &egress_policy)
+                .await?;
             if let Some(lease) = &lease {
                 // The restored guest keeps the addressing its snapshot baked:
                 // invariant snapshots pair with an invariant TAP (host-side
@@ -332,6 +358,9 @@ impl ComputerManager {
                         .await?,
                 );
             }
+            self.services
+                .apply_egress(&new_id, lease.as_ref(), nic.as_ref(), &egress_policy)
+                .await?;
             Ok::<_, ComputerError>(())
         }
         .await;
@@ -341,6 +370,9 @@ impl ComputerManager {
             // same shape a create's pre-actor setup failure takes.
             let abort = self.records.abort_provision(&new_id, generation);
             let mut unwound = Vec::new();
+            if let Err(egress_error) = self.services.remove_egress(&new_id).await {
+                unwound.push(format!("egress: {egress_error}"));
+            }
             if let Some(reserved) = lease
                 && let Err(release_error) = self.services.network.release(reserved).await
             {

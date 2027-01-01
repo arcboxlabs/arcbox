@@ -33,7 +33,7 @@ use crate::sandbox::pool::SlotPool;
 use crate::sandbox::record::ComputerProvisionOutcome;
 use crate::sandbox::record::ComputerRecordStore;
 use crate::sandbox::warm::WarmPublishTicket;
-use crate::sandbox::{CheckpointInfo, ComputerId, NetworkAttachment};
+use crate::sandbox::{CheckpointInfo, ComputerId, NetworkAttachment, SandboxEgressPolicy};
 use crate::snapshot::{SnapshotCatalog, SnapshotMeta};
 use crate::snapshot_cow::CowManager;
 
@@ -57,6 +57,48 @@ pub struct ComputerServices {
     pub events: Arc<crate::sandbox::events::EventBus>,
     pub pool: Arc<SlotPool>,
     pub placement: crate::environment::Placement,
+    pub egress_hook: Option<crate::environment::EgressHook>,
+}
+
+impl ComputerServices {
+    pub(crate) async fn prepare_egress(
+        &self,
+        sandbox_id: &str,
+        lease: Option<&NetworkLease>,
+        policy: &SandboxEgressPolicy,
+    ) -> Result<()> {
+        if let Some(hook) = &self.egress_hook {
+            hook.prepare_egress_policy(sandbox_id, lease, policy)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_egress(
+        &self,
+        sandbox_id: &str,
+        lease: Option<&NetworkLease>,
+        nic: Option<&NicSpec>,
+        policy: &SandboxEgressPolicy,
+    ) -> Result<()> {
+        if let Some(hook) = &self.egress_hook {
+            let ctx = crate::environment::SandboxEgressContext {
+                sandbox_id: sandbox_id.to_owned(),
+                lease: lease.cloned(),
+                nic: nic.cloned(),
+                policy: policy.clone(),
+            };
+            hook.apply_egress_policy(&ctx).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn remove_egress(&self, sandbox_id: &str) -> Result<()> {
+        if let Some(hook) = &self.egress_hook {
+            hook.remove_egress_policy(sandbox_id).await?;
+        }
+        Ok(())
+    }
 }
 
 /// How this computer comes up, and the inputs only its first flow consumes.
