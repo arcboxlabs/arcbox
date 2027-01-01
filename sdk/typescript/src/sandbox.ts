@@ -21,7 +21,6 @@ import { Ports } from "./ports";
 import type { WatchEventsResponse } from "./gen/arcbox/sandbox/v1/sandbox_pb";
 import {
   IdleAction,
-  NetworkMode,
   SandboxEventKind,
   SandboxService,
   SandboxState as SandboxStateProto,
@@ -32,8 +31,9 @@ import type { ClientContext } from "./transport";
 import { createClientContext, unaryOptions } from "./transport";
 import type {
   Capabilities,
-  RunLocation,
   IdlePolicy,
+  NetworkSpec,
+  RunLocation,
   SandboxEvent,
   SandboxInfo,
   SandboxState,
@@ -42,6 +42,7 @@ import type {
 } from "./types";
 import {
   capabilitiesFromProto,
+  networkSpecToProto,
   runLocationToProto,
   sandboxEventFromProto,
   sandboxInfoFromProto,
@@ -84,8 +85,20 @@ export interface CreateSandboxOptions {
   noDefaultEnv?: boolean;
   /** Labels for filtering in list/events. */
   labels?: Record<string, string>;
-  /** `false` disables networking entirely (no network device). */
-  network?: boolean;
+  /**
+   * Outbound network configuration. Pass `false` to disable networking
+   * entirely (no network device), or a {@link NetworkSpec} object.
+   */
+  network?: boolean | NetworkSpec;
+  /**
+   * Host loopback TCP/UDP ports (`1..=65535`) explicitly reachable via the
+   * sandbox virtual gateway when `allowHost` is `false`.
+   */
+  allowHostPorts?: number[];
+  /** Allow unrestricted egress to the host loopback via the virtual gateway. */
+  allowHost?: boolean;
+  /** Allow egress to private, link-local, and local-network address ranges. */
+  allowLocalNetwork?: boolean;
   /**
    * Where the sandbox runs. Unset = the daemon's default: the host when it
    * runs host sandboxes, else nested. A location the daemon cannot run is
@@ -275,6 +288,7 @@ export class ArcBox {
   ): Promise<Sandbox> {
     const templateRef =
       typeof template === "string" ? template : template.reference;
+    const wireNetwork = networkSpecToProto(opts, "sandbox.create");
     const id = crypto.randomUUID();
     const abort = new AbortController();
     try {
@@ -305,11 +319,7 @@ export class ArcBox {
               memoryMib: BigInt(opts.memoryMib ?? 0),
             },
           }),
-          ...(!(opts.network === undefined) && {
-            network: {
-              mode: opts.network ? NetworkMode.ENABLED : NetworkMode.NONE,
-            },
-          }),
+          ...(wireNetwork !== undefined && { network: wireNetwork }),
           runLocation: runLocationToProto(opts.runLocation),
           ttlSeconds: secondsFromMs(opts.ttlMs),
           idleTimeoutSeconds: secondsFromMs(opts.idleTimeoutMs),

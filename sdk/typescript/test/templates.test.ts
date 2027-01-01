@@ -8,18 +8,20 @@
 // published versions and the bare name for drafts, and errors carry the
 // templates.* operation names.
 
-import { create } from "@bufbuild/protobuf";
+import { create, toJson } from "@bufbuild/protobuf";
 import { timestampFromDate } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
 import { describe, expect, it } from "vitest";
 
-import { TemplateNotFoundError } from "../src/errors";
+import { InvalidArgumentError, TemplateNotFoundError } from "../src/errors";
 import {
   ErrorCode,
   ErrorInfoSchema,
 } from "../src/gen/arcbox/sandbox/v1/errors_pb";
+import { NetworkMode } from "../src/gen/arcbox/sandbox/v1/sandbox_pb";
 import type { BuildTemplateRequest } from "../src/gen/arcbox/sandbox/v1/template_pb";
 import {
+  BuildTemplateRequestSchema,
   ListTemplatesResponseSchema,
   TemplateSchema,
   TemplateService,
@@ -93,6 +95,57 @@ describe("Template.build", () => {
       { connection: { transport: mock } },
     );
     expect(seen).toEqual(["dockerfile", "snapshotId"]);
+  });
+
+  it("serializes TemplateDefaults egress options and rejects conflicts", async () => {
+    const seen: BuildTemplateRequest[] = [];
+    const mock = createRouterTransport(({ service }) => {
+      service(TemplateService, {
+        build(req: BuildTemplateRequest) {
+          seen.push(req);
+          return create(TemplateSchema, { name: req.name });
+        },
+      });
+    });
+
+    await Template.build(
+      "egress-tmpl",
+      { docker: "alpine:3.20" },
+      {
+        defaults: {
+          allowHostPorts: [8080, 9090],
+          allowHost: false,
+          allowLocalNetwork: true,
+        },
+        connection: { transport: mock },
+      },
+    );
+
+    expect(seen[0]?.defaults?.network).toMatchObject({
+      mode: NetworkMode.ENABLED,
+      allowHostPorts: [8080, 9090],
+      allowHost: false,
+      allowLocalNetwork: true,
+    });
+    const json = toJson(BuildTemplateRequestSchema, seen[0]!, {
+      useProtoFieldName: true,
+    }) as { defaults?: Record<string, unknown> };
+    expect(json.defaults?.network).toEqual({
+      mode: "NETWORK_MODE_ENABLED",
+      allow_host_ports: [8080, 9090],
+      allow_local_network: true,
+    });
+
+    await expect(
+      Template.build(
+        "bad-tmpl",
+        { docker: "alpine:3.20" },
+        {
+          defaults: { network: false, allowHost: true },
+          connection: { transport: mock },
+        },
+      ),
+    ).rejects.toBeInstanceOf(InvalidArgumentError);
   });
 });
 

@@ -7,22 +7,28 @@
 // Getting presence wrong silently rewrites deadlines the caller never
 // touched.
 
-import { create } from "@bufbuild/protobuf";
+import { create, toJson } from "@bufbuild/protobuf";
 import { EmptySchema } from "@bufbuild/protobuf/wkt";
 import type { Transport } from "@connectrpc/connect";
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
 import { describe, expect, it } from "vitest";
 
-import { ConnectionLostError, NotFoundError } from "../src/errors";
+import {
+  ConnectionLostError,
+  InvalidArgumentError,
+  NotFoundError,
+} from "../src/errors";
 import type {
   CreateSandboxRequest,
   SetLifecycleRequest,
 } from "../src/gen/arcbox/sandbox/v1/sandbox_pb";
 import {
+  CreateSandboxRequestSchema,
   CreateSandboxResponseSchema,
   GetCapabilitiesResponseSchema,
   IdleAction,
   KeepAliveSchema,
+  NetworkMode,
   RunLocation,
   SandboxEventKind,
   SandboxEventSchema,
@@ -299,5 +305,79 @@ describe("arcbox.create runLocation", () => {
       RunLocation.NESTED,
       RunLocation.HOST,
     ]);
+  });
+});
+
+describe("arcbox.create network and egress policy", () => {
+  it("leaves network absent when no network or egress option is set", async () => {
+    const { box, requests } = createProbe();
+    await box.create("", { waitUntilReady: false });
+    expect(requests[0]?.network).toBeUndefined();
+  });
+
+  it("serializes flat and NetworkSpec egress options to wire and proto JSON", async () => {
+    const { box, requests } = createProbe();
+    await box.create("", {
+      waitUntilReady: false,
+      allowHostPorts: [8080, 5432],
+      allowHost: true,
+      allowLocalNetwork: true,
+    });
+    await box.create("", {
+      waitUntilReady: false,
+      network: {
+        enabled: true,
+        allowHostPorts: [3000],
+        allowLocalNetwork: true,
+      },
+    });
+    await box.create("", { waitUntilReady: false, network: false });
+
+    expect(requests[0]?.network).toMatchObject({
+      mode: NetworkMode.ENABLED,
+      allowHostPorts: [8080, 5432],
+      allowHost: true,
+      allowLocalNetwork: true,
+    });
+    const json = toJson(CreateSandboxRequestSchema, requests[0]!, {
+      useProtoFieldName: true,
+    }) as Record<string, unknown>;
+    expect(json.network).toEqual({
+      mode: "NETWORK_MODE_ENABLED",
+      allow_host_ports: [8080, 5432],
+      allow_host: true,
+      allow_local_network: true,
+    });
+
+    expect(requests[1]?.network).toMatchObject({
+      mode: NetworkMode.ENABLED,
+      allowHostPorts: [3000],
+      allowHost: false,
+      allowLocalNetwork: true,
+    });
+    expect(requests[2]?.network?.mode).toBe(NetworkMode.NONE);
+  });
+
+  it("rejects conflicting disabled network and out-of-range ports", async () => {
+    const { box } = createProbe();
+    await expect(
+      box.create("", {
+        waitUntilReady: false,
+        network: false,
+        allowHost: true,
+      }),
+    ).rejects.toBeInstanceOf(InvalidArgumentError);
+    await expect(
+      box.create("", {
+        waitUntilReady: false,
+        allowHostPorts: [0],
+      }),
+    ).rejects.toBeInstanceOf(InvalidArgumentError);
+    await expect(
+      box.create("", {
+        waitUntilReady: false,
+        allowHostPorts: [70000],
+      }),
+    ).rejects.toBeInstanceOf(InvalidArgumentError);
   });
 });

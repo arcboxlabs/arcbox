@@ -1,5 +1,6 @@
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 
+import { InvalidArgumentError } from "./errors";
 import type {
   ExposedPort as ExposedPortProto,
   GetCapabilitiesResponse,
@@ -10,6 +11,7 @@ import type {
 } from "./gen/arcbox/sandbox/v1/sandbox_pb";
 import {
   IdleAction,
+  NetworkMode as NetworkModeProto,
   PortProtocol as PortProtocolProto,
   RunLocation as RunLocationProto,
   SandboxEventKind as SandboxEventKindProto,
@@ -127,6 +129,93 @@ export interface NestedVirtCapability {
  * (VZ or HV), `"nested"` a Firecracker microVM inside the System VM.
  */
 export type RunLocation = "host" | "nested";
+
+/** Outbound network and egress configuration for a sandbox or template default. */
+export interface NetworkSpec {
+  /** `false` disables networking entirely (no network device). */
+  enabled?: boolean;
+  /**
+   * Host loopback TCP/UDP ports (`1..=65535`) explicitly reachable via the
+   * sandbox virtual gateway when `allowHost` is `false`.
+   */
+  allowHostPorts?: number[];
+  /** Allow unrestricted egress to the host loopback via the virtual gateway. */
+  allowHost?: boolean;
+  /** Allow egress to private, link-local, and local-network address ranges. */
+  allowLocalNetwork?: boolean;
+}
+
+/** Input accepted by sandbox create and template defaults network options. */
+export interface NetworkOptionsInput {
+  network?: boolean | NetworkSpec;
+  allowHostPorts?: number[];
+  allowHost?: boolean;
+  allowLocalNetwork?: boolean;
+}
+
+/**
+ * Validate and translate network/egress options onto the wire `NetworkSpec`
+ * initializer. Returns `undefined` when all options were omitted so
+ * template/daemon defaults remain intact.
+ */
+export function networkSpecToProto(
+  input: NetworkOptionsInput | undefined,
+  operation: string,
+):
+  | {
+      mode: NetworkModeProto;
+      allowHostPorts: number[];
+      allowHost: boolean;
+      allowLocalNetwork: boolean;
+    }
+  | undefined {
+  if (input === undefined) {
+    return undefined;
+  }
+  const spec = typeof input.network === "object" ? input.network : undefined;
+  const enabled =
+    typeof input.network === "boolean" ? input.network : spec?.enabled;
+  const allowHostPorts = input.allowHostPorts ?? spec?.allowHostPorts;
+  const allowHost = input.allowHost ?? spec?.allowHost;
+  const allowLocalNetwork = input.allowLocalNetwork ?? spec?.allowLocalNetwork;
+
+  if (
+    allowHostPorts === undefined &&
+    allowHost === undefined &&
+    allowLocalNetwork === undefined &&
+    input.network === undefined
+  ) {
+    return undefined;
+  }
+
+  const hasPorts = allowHostPorts !== undefined && allowHostPorts.length > 0;
+  const hasAllowRules =
+    hasPorts || allowHost === true || allowLocalNetwork === true;
+  if (hasAllowRules && enabled === false) {
+    throw new InvalidArgumentError(
+      "network disabled cannot be combined with allowHost, allowHostPorts, or allowLocalNetwork",
+      { operation },
+    );
+  }
+
+  const ports = allowHostPorts ?? [];
+  for (let i = 0, len = ports.length; i < len; i += 1) {
+    const port = ports[i]!;
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      throw new InvalidArgumentError(
+        `allowHostPorts entry ${String(port)} must be an integer between 1 and 65535`,
+        { operation },
+      );
+    }
+  }
+
+  return {
+    mode: enabled === false ? NetworkModeProto.NONE : NetworkModeProto.ENABLED,
+    allowHostPorts: [...ports],
+    allowHost: allowHost ?? false,
+    allowLocalNetwork: allowLocalNetwork ?? false,
+  };
+}
 
 /** What one run location can do, and whether it can right now. */
 export interface LocationCapability {
