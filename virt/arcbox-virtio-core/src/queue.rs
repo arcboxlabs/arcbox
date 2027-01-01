@@ -352,9 +352,7 @@ impl<'a> Iterator for DescriptorChain<'a> {
 mod tests {
     use super::*;
 
-    // ==========================================================================
     // Descriptor Tests
-    // ==========================================================================
 
     #[test]
     fn test_descriptor_default() {
@@ -422,9 +420,7 @@ mod tests {
         assert_eq!(copied.addr, 0xDEADBEEF);
     }
 
-    // ==========================================================================
     // Flag Constants Tests
-    // ==========================================================================
 
     #[test]
     fn test_flag_constants() {
@@ -433,9 +429,7 @@ mod tests {
         assert_eq!(flags::INDIRECT, 4);
     }
 
-    // ==========================================================================
     // AvailRing Tests
-    // ==========================================================================
 
     #[test]
     fn test_avail_ring_new() {
@@ -452,9 +446,7 @@ mod tests {
         assert_eq!(ring.ring.len(), 1);
     }
 
-    // ==========================================================================
     // UsedElement Tests
-    // ==========================================================================
 
     #[test]
     fn test_used_element_default() {
@@ -473,9 +465,7 @@ mod tests {
         assert_eq!(copied.len, 1024);
     }
 
-    // ==========================================================================
     // UsedRing Tests
-    // ==========================================================================
 
     #[test]
     fn test_used_ring_new() {
@@ -486,9 +476,7 @@ mod tests {
         assert_eq!(ring.avail_event, 0);
     }
 
-    // ==========================================================================
     // VirtQueue Tests
-    // ==========================================================================
 
     #[test]
     fn test_virtqueue_new() {
@@ -626,8 +614,8 @@ mod tests {
         queue.set_ready(true);
 
         // Add multiple descriptors to available ring
-        for i in 0..5 {
-            queue.avail.ring[i] = i as u16;
+        for (i, slot) in queue.avail.ring.iter_mut().enumerate().take(5) {
+            *slot = i as u16;
         }
         queue.avail.idx = 5;
 
@@ -641,9 +629,7 @@ mod tests {
         assert!(!queue.has_available());
     }
 
-    // ==========================================================================
     // DescriptorChain Tests
-    // ==========================================================================
 
     #[test]
     fn test_descriptor_chain_single() {
@@ -788,9 +774,7 @@ mod tests {
         assert!(descs.len() <= 8);
     }
 
-    // ==========================================================================
     // Edge Case Tests
-    // ==========================================================================
 
     #[test]
     fn test_avail_idx_wrap() {
@@ -867,9 +851,7 @@ mod tests {
         assert_eq!(descs.len(), 1);
     }
 
-    // ==========================================================================
     // EVENT_IDX and Interrupt Suppression Tests
-    // ==========================================================================
 
     #[test]
     fn test_needs_notification_basic() {
