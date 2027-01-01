@@ -11,6 +11,7 @@
 )]
 
 mod directories;
+mod fd_ops;
 mod file_handles;
 mod inode_ops;
 mod inode_table;
@@ -22,12 +23,14 @@ mod types;
 
 use crate::cache::{NegativeCache, NegativeCacheConfig};
 use crate::error::{FsError, Result};
+use fd_ops::{fstat_fd, stat_file_type, stat_key};
 pub(crate) use inode_table::InodeKey;
 use inode_table::InodeTable;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -45,6 +48,8 @@ use types::{DirHandleData, HandleData};
 pub struct PassthroughFs {
     /// Root directory path on host.
     root: PathBuf,
+    /// Anchored host file descriptor for the share root directory.
+    root_dir: File,
     /// Synchronized inode table and `O(1)` reverse indexes.
     inodes: RwLock<InodeTable>,
     /// Next inode number.
@@ -84,12 +89,37 @@ impl PassthroughFs {
     /// Returns [`FsError::InvalidPath`] if the root path is not a directory.
     pub fn with_config(root: impl Into<PathBuf>, config: PassthroughConfig) -> Result<Self> {
         let root = root.into();
-        if !root.is_dir() {
+        let root_cstr = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            FsError::InvalidPath(format!("root path contains NUL: {}", root.display()))
+        })?;
+        // SAFETY: `root_cstr` is NUL-terminated; `O_DIRECTORY | O_CLOEXEC` guarantees we only open a directory.
+        let raw_root_fd = unsafe {
+            libc::open(
+                root_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw_root_fd < 0 {
             return Err(FsError::InvalidPath(format!(
                 "root path is not a directory: {}",
                 root.display()
             )));
         }
+        // SAFETY: `raw_root_fd` is a valid, freshly opened descriptor owned solely by `root_dir`.
+        let root_dir = unsafe { File::from_raw_fd(raw_root_fd) };
+        let root_stat = fstat_fd(root_dir.as_raw_fd()).map_err(|e| {
+            FsError::io(std::io::Error::new(
+                e.kind(),
+                format!("failed to stat root path '{}': {e}", root.display()),
+            ))
+        })?;
+        if stat_file_type(&root_stat) != FileType::Directory {
+            return Err(FsError::InvalidPath(format!(
+                "root path is not a directory: {}",
+                root.display()
+            )));
+        }
+        let root_key = stat_key(&root_stat);
         let negative_cache = if config.negative_cache_enabled {
             Some(NegativeCache::new(NegativeCacheConfig {
                 max_entries: config.negative_cache_max_entries,
@@ -100,26 +130,9 @@ impl PassthroughFs {
             None
         };
 
-        // Initialize root inode — stat the root directory to capture its
-        // kernel st_ino at registration time for TOCTOU detection.
-        // Propagating the error here rather than silently falling back to 0:
-        // a kernel_ino of 0 would cause every subsequent DAX TOCTOU check on
-        // the root inode to silently pass (any real st_ino is non-zero), turning
-        // the guard into a no-op and masking rename-based attacks on the root.
-        let root_key = std::fs::symlink_metadata(&root)
-            .map(|m| InodeKey {
-                dev: m.dev(),
-                ino: m.ino(),
-            })
-            .map_err(|e| {
-                FsError::io(std::io::Error::new(
-                    e.kind(),
-                    format!("failed to stat root path '{}': {e}", root.display()),
-                ))
-            })?;
-
         Ok(Self {
             root,
+            root_dir,
             inodes: RwLock::new(InodeTable::with_root(Self::ROOT_INODE, root_key)),
             next_inode: AtomicU64::new(Self::ROOT_INODE + 1),
             handles: RwLock::new(HashMap::new()),
