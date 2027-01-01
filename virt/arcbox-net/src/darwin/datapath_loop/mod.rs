@@ -299,11 +299,37 @@ impl NetworkDatapath {
         let mut fastpath_tick = tokio::time::interval(Duration::from_millis(20));
         fastpath_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut prev_retry = false;
+        let mut prev_fast_poll = false;
+        let mut prev_timer_tick = false;
+        let mut prev_maintenance = false;
+
         tracing::info!("Network datapath started (TCP shim + socket proxy mode)");
 
         loop {
             let awaits_writable = guest_tx.awaits_writable();
             let awaits_retry = guest_tx.awaits_retry();
+            let needs_fast_poll = tcp_bridge.needs_fast_poll();
+            let needs_timer_tick = !timer_wheel.is_empty() || tcp_bridge.has_pending_timers();
+            let needs_maintenance =
+                egress.has_active_flows() || !tcp_bridge.is_idle() || guest_tx.has_backlog();
+
+            if awaits_retry && !prev_retry {
+                nobufs_retry.reset();
+            }
+            if needs_fast_poll && !prev_fast_poll {
+                fastpath_tick.reset();
+            }
+            if needs_timer_tick && !prev_timer_tick {
+                timer_wheel_tick.reset();
+            }
+            if needs_maintenance && !prev_maintenance {
+                maintenance.reset();
+            }
+            prev_retry = awaits_retry;
+            prev_fast_poll = needs_fast_poll;
+            prev_timer_tick = needs_timer_tick;
+            prev_maintenance = needs_maintenance;
 
             tokio::select! {
                 biased;
@@ -435,8 +461,8 @@ impl NetworkDatapath {
                     );
                 }
 
-                // Periodic maintenance.
-                _ = timer_wheel_tick.tick() => {
+                // Periodic maintenance — gated to 0 Hz when no timers or flows are active.
+                _ = timer_wheel_tick.tick(), if needs_timer_tick => {
                     // Advance the timer wheel and handle expired flow timers.
                     // TODO: Migrate tcp_bridge SYN gate and egress UDP/ICMP
                     // per-flow timeouts to use timer_wheel.register() instead of
@@ -462,7 +488,7 @@ impl NetworkDatapath {
                     }
                 }
 
-                _ = maintenance.tick() => {
+                _ = maintenance.tick(), if needs_maintenance => {
                     egress.maintenance();
                     guest_tx.log_stats(rx_frames);
                 }
@@ -473,8 +499,8 @@ impl NetworkDatapath {
                 () = handshake_waker.notified() => {}
 
                 // Bounded first-byte latency for polled fast-path sockets;
-                // the common tail's poll_fast_path() does the actual work.
-                _ = fastpath_tick.tick(), if tcp_bridge.fast_path_count() > 0 => {}
+                // gated on active pollable work so quiescent/inline flows run at 0 Hz.
+                _ = fastpath_tick.tick(), if needs_fast_poll => {}
             }
 
             // ── Common tail: run on every iteration regardless of which

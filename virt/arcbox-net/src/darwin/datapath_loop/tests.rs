@@ -697,3 +697,92 @@ async fn dns_intercept_slices_payload_by_udp_len_stripping_ethernet_padding() {
         "upstream reply must be NOERROR, not FORMERR"
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn idle_datapath_loop_sleeps_at_zero_hz_and_resumes_on_packet() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    struct PollCounter<F> {
+        inner: Pin<Box<F>>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<F: Future> Future for PollCounter<F> {
+        type Output = F::Output;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let (datapath, guest) = fixture(&cancel);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let running = tokio::spawn(PollCounter {
+        inner: Box::pin(datapath.run()),
+        polls: Arc::clone(&polls),
+    });
+
+    // Let the datapath initialize and park in `tokio::select!`.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    let idle_polls = polls.load(Ordering::SeqCst);
+    assert!(idle_polls >= 1);
+
+    // Advance virtual time by 120s in 1s steps: neither fastpath_tick (20ms),
+    // timer_wheel_tick (1s), nor maintenance (30s) may wake an idle datapath.
+    for _ in 0..120 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        idle_polls,
+        "idle datapath_loop must run at 0 Hz (zero timer wakeups over 120s)"
+    );
+
+    // Injecting an ARP request wakes the datapath immediately and produces a reply.
+    let mut arp = vec![0u8; 42];
+    arp[0..6].copy_from_slice(&[0xFF; 6]);
+    arp[6..12].copy_from_slice(&GUEST_MAC);
+    arp[12..14].copy_from_slice(&[0x08, 0x06]);
+    arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+    arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    arp[18] = 6;
+    arp[19] = 4;
+    arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+    arp[22..28].copy_from_slice(&GUEST_MAC);
+    arp[28..32].copy_from_slice(&GUEST_IP.octets());
+    arp[38..42].copy_from_slice(&GATEWAY_IP.octets());
+    assert_eq!(fd_write(guest.as_raw_fd(), &arp).unwrap(), arp.len());
+
+    let mut reply = [0u8; 128];
+    let n = guest.recv(&mut reply).await.unwrap();
+    assert!(n >= 42);
+    assert_eq!(&reply[12..14], &[0x08, 0x06]);
+    assert_eq!(&reply[20..22], &[0x00, 0x02], "expected ARP reply");
+    assert!(polls.load(Ordering::SeqCst) > idle_polls);
+
+    // Let the common tail yield and park again, then verify it returns to 0 Hz.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let settled_polls = polls.load(Ordering::SeqCst);
+    for _ in 0..120 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        settled_polls,
+        "datapath_loop must return to 0 Hz after traffic quiesces"
+    );
+
+    cancel.cancel();
+    running.await.unwrap().unwrap();
+}
