@@ -21,6 +21,8 @@ pub struct HostToolManager {
     /// Optional directory containing pre-built binaries from an app bundle
     /// (e.g. `Contents/MacOS/xbin/`).
     bundle_dir: Option<PathBuf>,
+    #[cfg(test)]
+    download_base_url: Option<String>,
 }
 
 impl HostToolManager {
@@ -32,6 +34,8 @@ impl HostToolManager {
             install_dir,
             tools,
             bundle_dir: None,
+            #[cfg(test)]
+            download_base_url: None,
         }
     }
 
@@ -42,6 +46,13 @@ impl HostToolManager {
     #[must_use]
     pub fn with_bundle_dir(mut self, dir: PathBuf) -> Self {
         self.bundle_dir = Some(dir);
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_download_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.download_base_url = Some(base_url.into());
         self
     }
 
@@ -95,6 +106,15 @@ impl HostToolManager {
     }
 
     fn download_url_for(&self, tool: &ToolEntry) -> String {
+        #[cfg(test)]
+        if let Some(base) = &self.download_base_url {
+            return format!(
+                "{}/{}-{}",
+                base.trim_end_matches('/'),
+                tool.name,
+                tool.version
+            );
+        }
         registry::download_url(&tool.name, &tool.version, &self.arch)
     }
 
@@ -465,9 +485,19 @@ pub enum HostToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lockfile::{ArchEntry, ToolGroup};
+    use crate::lockfile::{ArchEntry, ToolGroup, parse_tools_for_group};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn make_tool(name: &str, sha: &str) -> ToolEntry {
+    fn sha256_bytes(data: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(data))
+    }
+
+    fn make_tool(name: &str, sha: &str, binary_sha: Option<&str>) -> ToolEntry {
         ToolEntry {
             name: name.to_string(),
             group: ToolGroup::Docker,
@@ -476,124 +506,248 @@ mod tests {
                 "arm64".to_string(),
                 ArchEntry {
                     sha256: sha.to_string(),
-                    binary_sha256: None,
+                    binary_sha256: binary_sha.map(str::to_string),
                 },
             )]),
         }
     }
 
-    // -- is_cached tests --
-
-    #[tokio::test]
-    async fn is_cached_binary_hit() {
-        let dir = tempfile::tempdir().unwrap();
-        let content = b"hello binary";
-        let sha = sha256_bytes(content);
-        tokio::fs::write(dir.path().join("my-tool"), content)
-            .await
+    fn build_tgz(inner_path: &str, payload: &[u8]) -> Vec<u8> {
+        let mut tar_builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, inner_path, payload)
             .unwrap();
+        tar_builder.into_inner().unwrap().finish().unwrap()
+    }
 
-        let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(mgr.is_cached("my-tool", &sha).await);
+    async fn serve_bytes(payload: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = payload.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[test]
+    fn repo_assets_lock_resolves_pinned_binary_digests_for_managed_tools() {
+        let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets.lock");
+        let lock_toml = std::fs::read_to_string(&lock_path).unwrap();
+        for group in [ToolGroup::Docker, ToolGroup::Kubernetes] {
+            let tools = parse_tools_for_group(&lock_toml, group).unwrap();
+            assert!(!tools.is_empty());
+            for arch in ["arm64", "x86_64"] {
+                let mgr = HostToolManager::new(tools.clone(), arch, PathBuf::new());
+                for tool in mgr.tools() {
+                    let fmt = registry::artifact_format(&tool.name);
+                    let (art, bin) = mgr.expected_digests(tool, fmt).unwrap();
+                    assert_eq!(art.len(), 64, "{} ({arch}) artifact sha", tool.name);
+                    assert_eq!(bin.len(), 64, "{} ({arch}) binary sha", tool.name);
+                }
+            }
+        }
     }
 
     #[tokio::test]
-    async fn is_cached_binary_miss() {
+    async fn install_and_validate_tgz_verifies_pinned_binary_and_stages_atomically() {
         let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("my-tool"), b"old version")
-            .await
-            .unwrap();
+        let bin_bytes = b"#!/bin/sh\necho verified-docker\n";
+        let bin_sha = sha256_bytes(bin_bytes);
+        let tgz_bytes = build_tgz("docker/docker", bin_bytes);
+        let tgz_sha = sha256_bytes(&tgz_bytes);
+        let (base_url, hits) = serve_bytes(tgz_bytes).await;
 
-        let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(!mgr.is_cached("my-tool", "wrong-sha").await);
+        let tool = make_tool("docker", &tgz_sha, Some(&bin_sha));
+        let mgr = HostToolManager::new(vec![tool], "arm64", dir.path().to_path_buf())
+            .with_download_base_url(base_url);
+
+        mgr.install_all(None).await.unwrap();
+        mgr.validate_all().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let dest = dir.path().join("docker");
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(&dest).unwrap(), bin_bytes);
+
+        // Only the installed `docker` executable should remain in `install_dir`.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("docker")]);
+
+        // Re-running hits the verified on-disk binary cache without re-downloading.
+        mgr.install_all(None).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn is_cached_tgz_ignores_sidecar_and_hashes_binary() {
+    async fn tampered_or_symlinked_preexisting_binary_is_detected_and_atomically_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let content = b"binary";
-        let real_sha = sha256_bytes(content);
-        tokio::fs::write(dir.path().join("docker"), content)
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("docker.sha256"), "abc123")
+        let outside = tempfile::tempdir().unwrap();
+        let bin_bytes = b"genuine-docker-binary";
+        let bin_sha = sha256_bytes(bin_bytes);
+        let tgz_bytes = build_tgz("docker/docker", bin_bytes);
+        let tgz_sha = sha256_bytes(&tgz_bytes);
+        let (base_url, _) = serve_bytes(tgz_bytes).await;
+
+        let dest = dir.path().join("docker");
+        // Tampered binary + matching legacy `.sha256` sidecar must NOT fool validation.
+        tokio::fs::write(&dest, b"malicious-payload").await.unwrap();
+        tokio::fs::write(dir.path().join("docker.sha256"), &tgz_sha)
             .await
             .unwrap();
 
-        let mgr = HostToolManager::new(vec![], "arm64", dir.path().to_path_buf());
-        assert!(!mgr.is_cached("docker", "abc123").await);
-        assert!(mgr.is_cached("docker", &real_sha).await);
+        let tool = make_tool("docker", &tgz_sha, Some(&bin_sha));
+        let mgr = HostToolManager::new(vec![tool], "arm64", dir.path().to_path_buf())
+            .with_download_base_url(base_url);
+
+        assert!(matches!(
+            mgr.validate_all().await,
+            Err(HostToolError::Asset(
+                arcbox_asset::AssetError::ChecksumMismatch { .. }
+            ))
+        ));
+
+        // Replace `dest` with a symlink pointing outside `install_dir` whose target
+        // even has the expected bytes: `validate_all` must reject the symlink and
+        // `install_all` must atomically `rename` over the link without touching victim.
+        tokio::fs::remove_file(&dest).await.unwrap();
+        let victim = outside.path().join("victim");
+        tokio::fs::write(&victim, b"untouched-victim")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        assert!(matches!(
+            mgr.validate_all().await,
+            Err(HostToolError::InvalidFileType(_))
+        ));
+
+        mgr.install_all(None).await.unwrap();
+        mgr.validate_all().await.unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(&dest).unwrap(), bin_bytes);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched-victim");
+        assert!(!dir.path().join("docker.sha256").exists());
     }
 
-    // -- try_install_from_bundle tests --
+    #[tokio::test]
+    async fn bad_archive_or_extracted_binary_digest_leaves_destination_uncorrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("docker");
+        tokio::fs::write(&dest, b"previous-on-disk-bytes")
+            .await
+            .unwrap();
+
+        // Valid outer archive digest, but extracted `docker/docker` mismatches pinned binary sha.
+        let tgz_bytes = build_tgz("docker/docker", b"unexpected-extracted-binary");
+        let tgz_sha = sha256_bytes(&tgz_bytes);
+        let (base_url, _) = serve_bytes(tgz_bytes).await;
+
+        let wrong_bin_sha = sha256_bytes(b"pinned-binary-that-does-not-match");
+        let mgr_bad_inner = HostToolManager::new(
+            vec![make_tool("docker", &tgz_sha, Some(&wrong_bin_sha))],
+            "arm64",
+            dir.path().to_path_buf(),
+        )
+        .with_download_base_url(&base_url);
+
+        assert!(matches!(
+            mgr_bad_inner.install_all(None).await,
+            Err(HostToolError::Asset(
+                arcbox_asset::AssetError::ChecksumMismatch { .. }
+            ))
+        ));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous-on-disk-bytes");
+
+        // Bad outer archive digest is also rejected before extraction.
+        let mgr_bad_outer = HostToolManager::new(
+            vec![make_tool("docker", "deadbeef", Some(&wrong_bin_sha))],
+            "arm64",
+            dir.path().to_path_buf(),
+        )
+        .with_download_base_url(base_url);
+        assert!(matches!(
+            mgr_bad_outer.install_all(None).await,
+            Err(HostToolError::Asset(
+                arcbox_asset::AssetError::ChecksumMismatch { .. }
+            ))
+        ));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous-on-disk-bytes");
+
+        // No temporary staging directories or `.tmp` files leaked.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("docker")]);
+
+        // Unpinned Tgz version without `binary_sha256` fails closed.
+        let unpinned = HostToolManager::new(
+            vec![make_tool("docker", &tgz_sha, None)],
+            "arm64",
+            dir.path().to_path_buf(),
+        );
+        assert!(matches!(
+            unpinned.validate_all().await,
+            Err(HostToolError::MissingBinaryChecksum { .. })
+        ));
+    }
 
     #[tokio::test]
-    async fn bundle_install_binary_ok() {
+    async fn bundle_install_verifies_pinned_binary_digest_and_sets_executable_mode() {
         let install_dir = tempfile::tempdir().unwrap();
         let bundle_dir = tempfile::tempdir().unwrap();
-        let content = b"good binary";
-        let sha = sha256_bytes(content);
+        let good_bytes = b"bundled-docker-binary";
+        let good_sha = sha256_bytes(good_bytes);
 
-        tokio::fs::write(bundle_dir.path().join("my-tool"), content)
+        // Mismatched bundled binary is rejected without writing `dest`.
+        tokio::fs::write(bundle_dir.path().join("docker"), b"tampered-bundle-binary")
             .await
             .unwrap();
+        let tool = make_tool("docker", "unused-archive-sha", Some(&good_sha));
+        let dest = install_dir.path().join("docker");
+        let mgr = HostToolManager::new(vec![tool.clone()], "arm64", install_dir.path().into())
+            .with_bundle_dir(bundle_dir.path().into());
 
-        let tool = make_tool("my-tool", &sha);
-        let dest = install_dir.path().join("my-tool");
-
-        let mgr = HostToolManager::new(vec![], "arm64", install_dir.path().to_path_buf())
-            .with_bundle_dir(bundle_dir.path().to_path_buf());
-
-        let ok = mgr
-            .try_install_from_bundle(&tool, &dest, &sha)
-            .await
-            .unwrap();
-        assert!(ok);
-        assert!(dest.exists());
-    }
-
-    #[tokio::test]
-    async fn bundle_install_binary_checksum_mismatch() {
-        let install_dir = tempfile::tempdir().unwrap();
-        let bundle_dir = tempfile::tempdir().unwrap();
-
-        tokio::fs::write(bundle_dir.path().join("my-tool"), b"bad binary")
-            .await
-            .unwrap();
-
-        let tool = make_tool("my-tool", "wrong-sha");
-        let dest = install_dir.path().join("my-tool");
-
-        let mgr = HostToolManager::new(vec![], "arm64", install_dir.path().to_path_buf())
-            .with_bundle_dir(bundle_dir.path().to_path_buf());
-
-        let ok = mgr
-            .try_install_from_bundle(&tool, &dest, "wrong-sha")
-            .await
-            .unwrap();
-        assert!(!ok);
+        assert!(
+            !mgr.try_install_from_bundle(&tool, &dest, &good_sha)
+                .await
+                .unwrap()
+        );
         assert!(!dest.exists());
-    }
 
-    #[tokio::test]
-    async fn bundle_install_no_bundle_dir() {
-        let install_dir = tempfile::tempdir().unwrap();
-        let tool = make_tool("my-tool", "sha");
-        let dest = install_dir.path().join("my-tool");
-
-        let mgr = HostToolManager::new(vec![], "arm64", install_dir.path().to_path_buf());
-        let ok = mgr
-            .try_install_from_bundle(&tool, &dest, "sha")
+        // Matching bundled binary installs atomically with `0o755`.
+        tokio::fs::write(bundle_dir.path().join("docker"), good_bytes)
             .await
             .unwrap();
-        assert!(!ok);
-    }
-
-    /// Compute SHA-256 hex of in-memory bytes (test helper).
-    fn sha256_bytes(data: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        format!("{:x}", hasher.finalize())
+        mgr.install_all(None).await.unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(&dest).unwrap(), good_bytes);
     }
 }
