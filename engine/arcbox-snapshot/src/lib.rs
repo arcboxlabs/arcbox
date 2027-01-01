@@ -23,9 +23,11 @@ pub mod error;
 pub mod snapshot;
 pub mod snapshot_cow;
 pub mod template_catalog;
+pub mod validation;
 
 #[cfg(test)]
 mod test_support;
 
 pub use error::{Result, SnapshotError};
 pub use snapshot::{SnapshotCatalog, SnapshotInfo, SnapshotType};
+pub use validation::{MAX_SNAPSHOT_ID_LEN, validate_snapshot_id};

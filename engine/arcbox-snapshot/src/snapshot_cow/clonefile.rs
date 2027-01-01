@@ -432,7 +432,7 @@ mod tests {
         assert_eq!(first.cow_file, disk);
         assert_eq!(first.dm_device, disk.to_str().unwrap());
         assert_eq!(first.dm_name, "arcbox-snap-one");
-        assert!(first.cow_loop.is_empty());
+        assert_eq!(first.cow_loop, "");
         assert_eq!(first.template_path, template);
         assert_eq!(std::fs::read(&first.cow_file).unwrap(), ROOTFS);
         let mode = std::fs::metadata(&first.cow_file)
@@ -486,7 +486,7 @@ mod tests {
             .unwrap_err();
 
         assert!(!matches!(error, SnapshotError::Unavailable(_)), "{error}");
-        assert!(entries(&cow_dir(&root)).is_empty());
+        assert_eq!(entries(&cow_dir(&root)), Vec::<String>::new());
     }
 
     #[cfg(target_os = "macos")]
