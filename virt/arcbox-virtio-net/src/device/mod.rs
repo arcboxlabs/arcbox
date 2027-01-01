@@ -147,6 +147,11 @@ impl VirtioNet {
         self.ctx = Some(ctx);
     }
 
+    /// Releases the bound `DeviceCtx` before the underlying guest RAM mapping is unmapped.
+    pub fn unbind_ctx(&mut self) {
+        self.ctx = None;
+    }
+
     /// Binds the `NetPort` (host fd + TX cursor) for this device.
     ///
     /// May be called once. Returns the rejected `NetPort` if a port was

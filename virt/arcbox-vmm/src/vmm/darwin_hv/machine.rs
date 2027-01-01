@@ -256,12 +256,21 @@ impl HvMachine {
     }
 
     /// Starts the vCPU threads and io workers, then the event loop.
+    ///
+    /// On partial-startup failure, immediately tears down any already-spawned
+    /// workers and vCPUs before returning the error.
     pub(in crate::vmm) fn start(&mut self) -> Result<()> {
-        self.start_darwin_hv()?;
-        if let Some(ref mut event_loop) = self.event_loop {
-            event_loop.start()?;
+        let result = (|| {
+            self.start_darwin_hv()?;
+            if let Some(ref mut event_loop) = self.event_loop {
+                event_loop.start()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.stop();
         }
-        Ok(())
+        result
     }
 
     /// Parks every vCPU thread.
@@ -427,5 +436,14 @@ impl HvMachine {
         &mut self,
     ) -> Option<arcbox_net::darwin::inbound_relay::InboundListenerManager> {
         self.inbound_listener_manager.take()
+    }
+}
+
+impl Drop for HvMachine {
+    fn drop(&mut self) {
+        // Ensure all vCPU and background worker threads are stopped and joined,
+        // and guest memory pointers are cleared on `DeviceManager`, BEFORE
+        // `hv_vm` and `hv_guest_mem` drop. `stop()` is idempotent.
+        let _ = self.stop();
     }
 }

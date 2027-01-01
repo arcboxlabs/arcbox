@@ -555,6 +555,17 @@ impl HvMachine {
             }
         }
 
+        // Atomically clear guest RAM pointers/GuestMemWriter on DeviceManager
+        // now that all vCPU and I/O worker threads have exited and BEFORE guest
+        // RAM is unmapped below, so post-stop calls (e.g. `virtio_debug()`)
+        // safely observe `None` instead of dereferencing unmapped memory.
+        if let Some(ref dm) = self.hv_device_manager {
+            dm.clear_guest_memory();
+        }
+        if let Some(ref dm) = self.device_manager {
+            dm.clear_guest_memory();
+        }
+
         // Cleanup in correct order: DAX → GIC → VM → guest memory.
         //
         // DAX mappers must be drained first because `hv_vm_unmap` must be

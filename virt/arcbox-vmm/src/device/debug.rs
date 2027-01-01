@@ -149,25 +149,26 @@ impl DeviceManager {
         reason = "pointer alignment is checked at runtime just above the cast"
     )]
     fn read_guest_u16(&self, base_gpa: u64, field_offset: u64) -> Option<u16> {
-        let base = self.guest_ram_base?;
         if base_gpa == 0 {
             return None;
         }
-        let gpa = base_gpa.checked_add(field_offset)?;
-        let offset = gpa.checked_sub(self.guest_ram_gpa)?;
-        let end = offset.checked_add(2)?;
-        if end > self.guest_ram_size as u64 {
-            return None;
-        }
-        // SAFETY: `base` is the host mapping of guest RAM, valid for
-        // `guest_ram_size` bytes for the VM's lifetime; `offset + 2` was
-        // bounds-checked without overflow above.
-        let ptr = unsafe { base.add(offset as usize) };
+        // Hold the read guard across the volatile read so `clear_guest_memory`
+        // (which takes a write lock before guest RAM is unmapped) cannot race
+        // a concurrent `virtio_debug()` call.
+        let guard = self
+            .guest_mem
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mem = guard.as_ref()?;
+        let gpa = usize::try_from(base_gpa.checked_add(field_offset)?).ok()?;
+        let slice = mem.slice(gpa, 2)?;
+        let ptr = slice.as_ptr();
         if ptr as usize % 2 != 0 {
             return None;
         }
-        // SAFETY: in-bounds and 2-aligned per the checks above. Volatile
-        // because the guest writes these words concurrently.
+        // SAFETY: `slice` is bounds-checked within the live guest RAM mapping
+        // and `ptr` is 2-byte aligned. Volatile because the guest writes ring
+        // words concurrently while running.
         Some(unsafe { ptr.cast::<u16>().read_volatile() })
     }
 }

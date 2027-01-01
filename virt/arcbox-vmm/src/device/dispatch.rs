@@ -222,7 +222,7 @@ impl DeviceManager {
                                     used_addr: mmio_state.queue_device[qi],
                                     size: mmio_state.queue_num[qi],
                                     ready: mmio_state.queue_ready[qi],
-                                    gpa_base: self.guest_ram_gpa,
+                                    gpa_base: self.guest_ram_gpa(),
                                 }
                             } else {
                                 QueueConfig::default()

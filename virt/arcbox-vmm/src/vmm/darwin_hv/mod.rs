@@ -435,4 +435,40 @@ mod tests {
             );
         };
     }
+
+    #[test]
+    fn hv_machine_drop_stops_and_joins_workers_before_unmapping_ram() {
+        let running = Arc::new(AtomicBool::new(true));
+        let mut hv = HvMachine::new(VmmConfig::default(), Arc::clone(&running));
+        hv.io_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut dm = DeviceManager::new();
+        let mut ram = vec![0u8; 4096];
+        // SAFETY: `ram` outlives `hv`; `HvMachine::drop` calls `clear_guest_memory()`.
+        unsafe { dm.set_guest_memory(ram.as_mut_ptr(), ram.len(), RAM_BASE_IPA) };
+        let dm = Arc::new(dm);
+        hv.hv_device_manager = Some(Arc::clone(&dm));
+
+        let io_running = Arc::clone(&hv.io_running);
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let worker_exited_clone = Arc::clone(&worker_exited);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        dm.set_blk_worker(
+            crate::device::DeviceId::new(0),
+            crate::blk_worker::BlkWorkerHandle {
+                queues: vec![crate::blk_worker::BlkQueueWorker { doorbell: tx }],
+            },
+        );
+        hv.hv_blk_worker_threads.push(std::thread::spawn(move || {
+            let _ = rx.recv();
+            assert!(!io_running.load(std::sync::atomic::Ordering::SeqCst));
+            worker_exited_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        drop(hv);
+        assert!(worker_exited.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!running.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(dm.guest_ram_base_ptr().is_none());
+    }
 }

@@ -37,7 +37,7 @@ impl DeviceManager {
                 used_addr: mmio.queue_device[qi],
                 size: mmio.queue_num[qi],
                 ready: true,
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             }
         };
 
@@ -83,7 +83,7 @@ impl DeviceManager {
                 used_addr: mmio.queue_device[rxi],
                 size: mmio.queue_num[rxi],
                 ready: true,
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             };
             let txi = 1usize;
             let tx = if mmio.queue_ready[txi] && mmio.queue_num[txi] > 0 {
@@ -93,7 +93,7 @@ impl DeviceManager {
                     used_addr: mmio.queue_device[txi],
                     size: mmio.queue_num[txi],
                     ready: true,
-                    gpa_base: self.guest_ram_gpa,
+                    gpa_base: self.guest_ram_gpa(),
                 })
             } else {
                 None
@@ -154,7 +154,7 @@ impl DeviceManager {
                 used_addr: mmio.queue_device[rxi],
                 size: mmio.queue_num[rxi],
                 ready: true,
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             }
         };
 

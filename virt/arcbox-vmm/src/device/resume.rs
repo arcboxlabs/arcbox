@@ -56,7 +56,7 @@ impl DeviceManager {
                 used_addr: s.queue_device[q],
                 size: s.queue_num[q],
                 ready: s.queue_ready[q],
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             }
         };
         let posted = vsock

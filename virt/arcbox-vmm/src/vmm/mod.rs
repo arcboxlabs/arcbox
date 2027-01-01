@@ -341,26 +341,33 @@ impl Vmm {
 
         tracing::info!("Starting VMM");
 
-        // Darwin: dispatch to the resolved backend.
-        // Linux: start vCPU threads for manual execution.
-        #[cfg(target_os = "macos")]
-        {
-            match self.machine {
-                Machine::Vz => self.start_darwin_vm()?,
-                Machine::Hv(ref mut hv) => hv.start()?,
-                Machine::Qemu(ref mut qemu) => qemu.start()?,
+        let start_result: Result<()> = (|| {
+            // Darwin: dispatch to the resolved backend.
+            // Linux: start vCPU threads for manual execution.
+            #[cfg(target_os = "macos")]
+            {
+                match self.machine {
+                    Machine::Vz => self.start_darwin_vm()?,
+                    Machine::Hv(ref mut hv) => hv.start()?,
+                    Machine::Qemu(ref mut qemu) => qemu.start()?,
+                }
             }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(ref mut vcpu_manager) = self.vcpu_manager {
-                vcpu_manager.start()?;
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ref mut vcpu_manager) = self.vcpu_manager {
+                    vcpu_manager.start()?;
+                }
             }
-        }
 
-        // Start event loop
-        if let Some(ref mut event_loop) = self.event_loop {
-            event_loop.start()?;
+            // Start event loop
+            if let Some(ref mut event_loop) = self.event_loop {
+                event_loop.start()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = start_result {
+            let _ = self.stop();
+            return Err(err);
         }
 
         // QEMU raises the flag before it spawns the child, whose exit and

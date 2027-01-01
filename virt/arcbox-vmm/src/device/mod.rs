@@ -9,6 +9,7 @@
 //! `bridge_net`, `vsock`) for VMM-driven setup and bookkeeping.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arcbox_virtio::{DeviceStatus, QueueConfig, VirtioDevice};
@@ -111,13 +112,13 @@ pub struct DeviceManager {
     next_id: u32,
     /// MMIO address to device mapping.
     mmio_map: HashMap<u64, DeviceId>,
-    /// Base pointer to guest physical memory (set by custom HV path).
-    guest_ram_base: Option<*mut u8>,
+    /// Base pointer to guest physical memory (set by custom HV path, cleared before unmap).
+    guest_ram_base: AtomicPtr<u8>,
     /// Size of guest physical memory in bytes.
-    guest_ram_size: usize,
+    guest_ram_size: AtomicUsize,
     /// GPA where the guest RAM region starts (e.g. 0x40000000).
     /// Used to translate descriptor GPAs to memory slice offsets.
-    guest_ram_gpa: u64,
+    guest_ram_gpa: AtomicU64,
     /// Shared GPA-keyed guest memory accessor (avoids constructing whole-RAM
     /// `&mut [u8]` slices while vCPUs and workers access guest RAM).
     guest_mem: RwLock<Option<Arc<arcbox_virtio::GuestMemWriter>>>,
@@ -210,9 +211,9 @@ impl DeviceManager {
             devices: HashMap::new(),
             next_id: 0,
             mmio_map: HashMap::new(),
-            guest_ram_base: None,
-            guest_ram_size: 0,
-            guest_ram_gpa: 0,
+            guest_ram_base: AtomicPtr::new(std::ptr::null_mut()),
+            guest_ram_size: AtomicUsize::new(0),
+            guest_ram_gpa: AtomicU64::new(0),
             guest_mem: RwLock::new(None),
             irq_callback: None,
             primary_net_device_id: None,
@@ -247,9 +248,9 @@ impl DeviceManager {
     /// * `gpa_base` is the guest physical address where `base` is mapped;
     ///   descriptor GPAs are translated by subtracting `gpa_base`.
     pub unsafe fn set_guest_memory(&mut self, base: *mut u8, size: usize, gpa_base: u64) {
-        self.guest_ram_base = Some(base);
-        self.guest_ram_size = size;
-        self.guest_ram_gpa = gpa_base;
+        self.guest_ram_base.store(base, Ordering::Release);
+        self.guest_ram_size.store(size, Ordering::Release);
+        self.guest_ram_gpa.store(gpa_base, Ordering::Release);
         let writer = if !base.is_null() && size > 0 {
             // SAFETY: upheld by caller contract on `set_guest_memory`.
             Some(Arc::new(unsafe {
@@ -262,6 +263,36 @@ impl DeviceManager {
             .guest_mem
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
+    }
+
+    /// Atomically clears all guest memory pointers and device contexts.
+    ///
+    /// Must be called after vCPU and I/O worker threads have joined and
+    /// BEFORE unmapping guest RAM so post-stop observers (such as
+    /// `virtio_debug()`) never dereference dangling memory.
+    pub fn clear_guest_memory(&self) {
+        *self
+            .guest_mem
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.guest_ram_base
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
+        self.guest_ram_size.store(0, Ordering::SeqCst);
+        if let Some(ref net) = self.primary_net
+            && let Ok(mut dev) = net.lock()
+        {
+            dev.unbind_ctx();
+        }
+        if let Some(ref net) = self.bridge_net
+            && let Ok(mut dev) = net.lock()
+        {
+            dev.unbind_ctx();
+        }
+        if let Some(ref vsock) = self.vsock
+            && let Ok(mut dev) = vsock.lock()
+        {
+            dev.unbind_ctx();
+        }
     }
 
     /// Returns a cloned handle to the GPA-keyed guest memory accessor, if active.
@@ -456,17 +487,18 @@ impl DeviceManager {
 
     /// Returns the guest RAM base pointer (for worker thread context).
     pub fn guest_ram_base_ptr(&self) -> Option<*mut u8> {
-        self.guest_ram_base
+        let ptr = self.guest_ram_base.load(Ordering::Acquire);
+        (!ptr.is_null()).then_some(ptr)
     }
 
     /// Returns the guest RAM size.
     pub fn guest_ram_size(&self) -> usize {
-        self.guest_ram_size
+        self.guest_ram_size.load(Ordering::Acquire)
     }
 
     /// Returns the guest RAM GPA base.
     pub fn guest_ram_gpa(&self) -> u64 {
-        self.guest_ram_gpa
+        self.guest_ram_gpa.load(Ordering::Acquire)
     }
 
     /// Returns a reference to a registered device by ID.
@@ -560,7 +592,7 @@ impl DeviceManager {
             tracing::warn!("net-io: device has no IRQ");
             return;
         };
-        let Some(guest_base) = self.guest_ram_base else {
+        let Some(guest_base) = self.guest_ram_base_ptr() else {
             tracing::warn!("net-io: guest_ram_base not set");
             return;
         };
@@ -569,8 +601,8 @@ impl DeviceManager {
             mmio_arc,
             irq,
             guest_base,
-            self.guest_ram_size,
-            self.guest_ram_gpa,
+            self.guest_ram_size(),
+            self.guest_ram_gpa(),
         );
     }
 
