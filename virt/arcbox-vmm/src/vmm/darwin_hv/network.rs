@@ -583,16 +583,21 @@ mod tests {
         dm.set_bridge_rx_inject_channel(frame_rx);
         dm.set_bridge_rx_inject_wake(waker.clone(), waiter);
 
-        // Program RX queue 0 with one 2048-byte device-writable descriptor at 0x4000.
+        // Program RX queue 0 with two 2048-byte device-writable descriptors at 0x4000 and 0x4800.
         let desc_off = 0x1000usize;
         let avail_off = 0x2000usize;
         let used_off = 0x3000usize;
         let buf_off = 0x4000usize;
-        ram[desc_off..desc_off + 8].copy_from_slice(&(GPA_BASE + buf_off as u64).to_le_bytes());
-        ram[desc_off + 8..desc_off + 12].copy_from_slice(&2048u32.to_le_bytes());
-        ram[desc_off + 12..desc_off + 14].copy_from_slice(&2u16.to_le_bytes()); // VIRTQ_DESC_F_WRITE
-        ram[avail_off + 2..avail_off + 4].copy_from_slice(&1u16.to_le_bytes()); // avail.idx = 1
-        ram[avail_off + 4..avail_off + 6].copy_from_slice(&0u16.to_le_bytes()); // ring[0] = 0
+        let buf2_off = 0x4800usize;
+        for (idx, off) in [(0usize, buf_off), (1usize, buf2_off)] {
+            let d = desc_off + idx * 16;
+            ram[d..d + 8].copy_from_slice(&(GPA_BASE + off as u64).to_le_bytes());
+            ram[d + 8..d + 12].copy_from_slice(&2048u32.to_le_bytes());
+            ram[d + 12..d + 14].copy_from_slice(&2u16.to_le_bytes()); // VIRTQ_DESC_F_WRITE
+            let ring = avail_off + 4 + idx * 2;
+            ram[ring..ring + 2].copy_from_slice(&(idx as u16).to_le_bytes());
+        }
+        ram[avail_off + 2..avail_off + 4].copy_from_slice(&2u16.to_le_bytes()); // avail.idx = 2
 
         let base = dm.get(bridge_id).unwrap().mmio_base.unwrap();
         dm.handle_mmio_write(base + virtio_mmio::regs::QUEUE_SEL, 4, 0)
@@ -658,6 +663,32 @@ mod tests {
         )
         .unwrap();
 
+        let mut full_mtu_tcp = vec![0xCDu8; 1514];
+        full_mtu_tcp[12] = 0x08;
+        full_mtu_tcp[13] = 0x00;
+        full_mtu_tcp[14] = 0x45; // IPv4 IHL=5
+        full_mtu_tcp[16..18].copy_from_slice(&1500u16.to_be_bytes());
+        full_mtu_tcp[23] = 6; // TCP
+
+        let buf_size: libc::c_int = 64 * 1024;
+        // SAFETY: `relay_fd` and `hv_fd` are live descriptors; `buf_size` is a valid `c_int`.
+        unsafe {
+            libc::setsockopt(
+                relay_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const buf_size).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                hv_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const buf_size).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+
         let payload = [0xABu8; 64];
         // SAFETY: `relay_fd` is valid and `payload` is a live 64-byte slice.
         let sent = unsafe {
@@ -669,9 +700,21 @@ mod tests {
             )
         };
         assert_eq!(sent, 64);
+        // SAFETY: `relay_fd` is valid and `full_mtu_tcp` is a live 1514-byte slice.
+        let sent_mtu = unsafe {
+            libc::send(
+                relay_fd.as_raw_fd(),
+                full_mtu_tcp.as_ptr().cast::<libc::c_void>(),
+                full_mtu_tcp.len(),
+                0,
+            )
+        };
+        assert_eq!(sent_mtu, 1514);
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while irqs.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        while u16::from_le_bytes([ram[used_off + 2], ram[used_off + 3]]) < 2
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(irqs.load(Ordering::SeqCst) >= 1);
@@ -686,8 +729,18 @@ mod tests {
         dm.clear_guest_memory();
 
         let used_idx = u16::from_le_bytes([ram[used_off + 2], ram[used_off + 3]]);
-        assert_eq!(used_idx, 1);
+        assert_eq!(used_idx, 2);
         let hdr_sz = arcbox_virtio::net::VirtioNetHeader::SIZE;
         assert_eq!(&ram[buf_off + hdr_sz..buf_off + hdr_sz + 64], &payload[..]);
+        // Finalized 1514-byte TCPv4 frame on `bridge_net` must keep flags=0 and gso_type=0.
+        assert_eq!(&ram[buf2_off..buf2_off + 10], &[0u8; 10]);
+        assert_eq!(
+            u16::from_le_bytes([ram[buf2_off + 10], ram[buf2_off + 11]]),
+            1
+        );
+        assert_eq!(
+            &ram[buf2_off + hdr_sz..buf2_off + hdr_sz + 1514],
+            &full_mtu_tcp[..]
+        );
     }
 }

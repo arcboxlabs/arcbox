@@ -189,6 +189,10 @@ pub struct RxInjectThread {
     /// Event-driven idle park waiter woken by channel senders, inline TCP
     /// socket readiness, or VM shutdown.
     pub waiter: InjectWaiter,
+    /// Whether channel frames > 1500 bytes carry partial pseudo-header TCP
+    /// checksums that require `NEEDS_CSUM | GSO_TCPV4` virtio-net headers
+    /// (`true` on `primary_net`, `false` on `bridge_net` for finalized `vmnet` frames).
+    pub stamp_gso: bool,
 }
 
 impl RxInjectThread {
@@ -313,7 +317,7 @@ impl RxInjectThread {
                     }
                 };
 
-                if let Some(notify) = queue::inject_one_frame(&mut queue, &frame) {
+                if let Some(notify) = queue::inject_one_frame(&mut queue, &frame, self.stamp_gso) {
                     fire |= notify;
                     batch += 1;
                     packets += 1;
@@ -341,7 +345,9 @@ impl RxInjectThread {
                     std::thread::sleep(DESCRIPTOR_BACKOFF);
 
                     // Retry this frame once.
-                    if let Some(notify) = queue::inject_one_frame(&mut queue, &frame) {
+                    if let Some(notify) =
+                        queue::inject_one_frame(&mut queue, &frame, self.stamp_gso)
+                    {
                         fire |= notify;
                         batch += 1;
                         packets += 1;
@@ -1082,6 +1088,7 @@ mod tests {
             running: Arc::new(AtomicBool::new(true)),
             event_idx_enabled: event_idx,
             waiter,
+            stamp_gso: true,
         }
     }
 
@@ -1362,6 +1369,10 @@ mod tests {
 
     impl LiveHarness {
         fn spawn(ring_size: u16, buf_len: u32) -> Self {
+            Self::spawn_with_gso(ring_size, buf_len, true)
+        }
+
+        fn spawn_with_gso(ring_size: u16, buf_len: u32, stamp_gso: bool) -> Self {
             let mut backing = vec![0u8; RAM].into_boxed_slice();
             for pos in 0..ring_size {
                 let data_gpa = (DATA_OFF + pos as usize * 0x800) as u64;
@@ -1406,6 +1417,7 @@ mod tests {
                 running: Arc::clone(&running),
                 event_idx_enabled: false,
                 waiter,
+                stamp_gso,
             };
             let handle = std::thread::spawn(move || thread.run());
             Self {
@@ -1809,5 +1821,46 @@ mod tests {
             &ram.buffer(0, inline_conn::TOTAL_HDR_LEN + 14)[inline_conn::TOTAL_HDR_LEN..],
             b"after-fd-reuse"
         );
+    }
+
+    #[test]
+    fn rx_inject_thread_gates_1514_byte_frame_gso_header_on_stamp_gso_flag() {
+        let mut frame = vec![0x42u8; 1514];
+        frame[12] = 0x08;
+        frame[13] = 0x00;
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&1500u16.to_be_bytes());
+        frame[23] = 6;
+
+        let mut bridge = LiveHarness::spawn_with_gso(8, 2048, false);
+        bridge
+            .frame_tx
+            .as_ref()
+            .unwrap()
+            .try_send(frame.clone())
+            .unwrap();
+        bridge
+            .irq_rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(bridge.used_idx(), 1);
+        let bridge_slot = bridge.slot_bytes(0, 12 + 1514);
+        assert_eq!(&bridge_slot[..10], &[0u8; 10]);
+        assert_eq!(u16::from_le_bytes([bridge_slot[10], bridge_slot[11]]), 1);
+        assert_eq!(&bridge_slot[12..], &frame[..]);
+        let _ = bridge.stop_and_join();
+
+        let mut primary = LiveHarness::spawn_with_gso(8, 2048, true);
+        primary.frame_tx.as_ref().unwrap().try_send(frame).unwrap();
+        primary
+            .irq_rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(primary.used_idx(), 1);
+        let primary_slot = primary.slot_bytes(0, 12);
+        assert_eq!(primary_slot[0], 1, "NEEDS_CSUM");
+        assert_eq!(primary_slot[1], 1, "GSO_TCPV4");
+        assert_eq!(u16::from_le_bytes([primary_slot[10], primary_slot[11]]), 1);
+        let _ = primary.stop_and_join();
     }
 }

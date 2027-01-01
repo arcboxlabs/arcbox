@@ -41,10 +41,13 @@ pub struct NetRxWorkerSlot {
     inject_waker: Mutex<Option<arcbox_net_inject::wake::InjectWaker>>,
     /// Idle event waiter handed to `RxInjectThread` at spawn time.
     inject_waiter: Mutex<Option<arcbox_net_inject::wake::InjectWaiter>>,
+    /// Whether incoming >1500-byte TCPv4 frames carry partial checksums and
+    /// require virtio-net GSO headers (`true` on `primary_net`, `false` on `bridge_net`).
+    stamp_gso: bool,
 }
 
 impl NetRxWorkerSlot {
-    pub fn new() -> Self {
+    pub fn new(stamp_gso: bool) -> Self {
         Self {
             handle: Mutex::new(None),
             irq_callback: None,
@@ -54,6 +57,7 @@ impl NetRxWorkerSlot {
             inline_conn_channel: Mutex::new(None),
             inject_waker: Mutex::new(None),
             inject_waiter: Mutex::new(None),
+            stamp_gso,
         }
     }
 
@@ -264,6 +268,7 @@ impl NetRxWorkerSlot {
                 running,
                 event_idx_enabled,
                 waiter,
+                stamp_gso: self.stamp_gso,
             };
 
             match std::thread::Builder::new()
@@ -307,6 +312,7 @@ impl NetRxWorkerSlot {
                 event_idx: event_idx_enabled,
                 completion,
                 running,
+                stamp_gso: self.stamp_gso,
             };
 
             let legacy_name = if thread_name == "rx-inject" {

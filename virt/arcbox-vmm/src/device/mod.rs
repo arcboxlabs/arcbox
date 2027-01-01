@@ -239,8 +239,8 @@ impl DeviceManager {
             blk_workers: Mutex::new(HashMap::new()),
             fs_workers: Mutex::new(HashMap::new()),
             balloon_workers: Mutex::new(HashMap::new()),
-            net_rx_worker: net_worker::NetRxWorkerSlot::new(),
-            bridge_rx_worker: net_worker::NetRxWorkerSlot::new(),
+            net_rx_worker: net_worker::NetRxWorkerSlot::new(true),
+            bridge_rx_worker: net_worker::NetRxWorkerSlot::new(false),
         }
     }
 
