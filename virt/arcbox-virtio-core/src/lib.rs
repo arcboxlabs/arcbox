@@ -204,7 +204,8 @@ pub trait VirtioDevice: Send + Sync {
 
     /// Processes pending buffers in the specified queue.
     ///
-    /// `memory` is the entire guest physical memory as a mutable byte slice.
+    /// `memory` provides GPA-translated access to guest physical memory
+    /// without creating an aliasing mutable slice over all of guest RAM.
     /// `queue_config` provides the guest physical addresses of the virtqueue
     /// rings so the device can read descriptors directly from guest memory.
     ///
@@ -216,7 +217,7 @@ pub trait VirtioDevice: Send + Sync {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
         let _ = (queue_idx, memory, queue_config);
@@ -227,9 +228,9 @@ pub trait VirtioDevice: Send + Sync {
 /// Configuration for a single virtqueue, as set by the guest driver via
 /// MMIO transport writes.
 ///
-/// All addresses are guest physical addresses (GPAs). The `memory` slice
-/// passed to [`VirtioDevice::process_queue`] starts at `gpa_base`, so
-/// devices must subtract `gpa_base` to convert a GPA to a slice index.
+/// All addresses are guest physical addresses (GPAs). The [`GuestMemWriter`]
+/// passed to [`VirtioDevice::process_queue`] translates GPAs by subtracting
+/// `gpa_base`.
 ///
 /// Device-specific state (e.g. the vsock host connection manager) is
 /// not plumbed through this struct — devices that need such state hold

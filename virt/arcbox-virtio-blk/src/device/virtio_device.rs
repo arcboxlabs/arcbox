@@ -114,7 +114,7 @@ impl VirtioDevice for VirtioBlock {
     fn process_queue(
         &mut self,
         _queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
         if !queue_config.ready || queue_config.size == 0 {
@@ -122,18 +122,6 @@ impl VirtioDevice for VirtioBlock {
         }
 
         let gpa_base = queue_config.gpa_base;
-        let Ok(gpa_base_usize) = usize::try_from(gpa_base) else {
-            return Err(VirtioError::InvalidQueue("ram base GPA overflow".into()));
-        };
-        // SAFETY: `memory` points to a valid slice of `memory.len()` bytes for this call.
-        let writer = unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                gpa_base_usize,
-            )
-        };
-        let memory = &writer;
         if queue_config.desc_addr < gpa_base {
             tracing::warn!(
                 "invalid desc GPA {:#x} below ram base {:#x}",

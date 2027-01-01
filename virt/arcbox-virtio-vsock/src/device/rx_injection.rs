@@ -493,27 +493,17 @@ impl VirtioVsock {
                 );
         }
 
-        // Drop the phase-2 slice borrow before phase 3 re-derives one
-        // (and before we hand a fresh `&mut [u8]` to `process_queue`,
-        // which takes `&mut self`). `let _ = ...` for clippy.
+        // Drop the phase-2 slice borrow before phase 3 runs `process_queue`.
         let _ = guest_mem;
 
         // ------------------------------------------------------------------
         // Phase 3: TX poll — drain TX queue for guest→host responses
         // ------------------------------------------------------------------
         if let Some(tx_qcfg) = tx_qcfg {
-            // SAFETY: same as above — short-lived slice, descriptor-scoped
-            // access discipline holds.
-            let Some(tx_mem) = (unsafe { mem_arc.slice_mut(gpa_base_usize, mem_len) }) else {
-                return RxRound {
-                    wrote: wrote_any,
-                    raise: injected,
-                };
-            };
             // Use `VirtioDevice::process_queue` directly on `&mut self`.
-            // `tx_mem` borrows `mem_arc` (a clone), not `self`, so the
-            // borrows are disjoint.
-            match <Self as VirtioDevice>::process_queue(self, 1, tx_mem, tx_qcfg) {
+            // `mem_arc` is a cloned Arc, so borrowing `&mem_arc` is disjoint
+            // from `&mut self` and avoids creating a whole-RAM `&mut [u8]`.
+            match <Self as VirtioDevice>::process_queue(self, 1, &mem_arc, tx_qcfg) {
                 Ok(completions) if !completions.is_empty() => {
                     tracing::trace!("Vsock TX poll: {} completions", completions.len());
                     injected = true;

@@ -229,19 +229,7 @@ impl DeviceManager {
                             }
                         };
 
-                        if let (Some(ram_base), ram_size) =
-                            (self.guest_ram_base, self.guest_ram_size)
-                        {
-                            // Build a guest memory slice covering the guest RAM region.
-                            // The host pointer `ram_base` maps to GPA `guest_ram_gpa`.
-                            // All GPA-based indices must subtract `gpa_base` to obtain
-                            // the correct offset within this slice.
-                            //
-                            // SAFETY: `ram_base` is the host mapping returned by
-                            // Virtualization.framework and is valid for `ram_size` bytes.
-                            let guest_mem =
-                                unsafe { std::slice::from_raw_parts_mut(ram_base, ram_size) };
-
+                        if let Some(guest_mem) = self.guest_memory() {
                             // VirtioBlock async path: dispatch to worker thread
                             // instead of blocking the vCPU with synchronous I/O.
                             if device.info.device_type == DeviceType::VirtioBlock {
@@ -281,7 +269,6 @@ impl DeviceManager {
                                 // `drain_tx_queue` now publishes the used ring
                                 // (via SplitQueue, with the StoreLoad barrier) and
                                 // avail_event itself; the VMM only raises the IRQ.
-                                let _ = guest_mem;
 
                                 if net_notify && device.info.irq.is_some() {
                                     {
@@ -301,7 +288,7 @@ impl DeviceManager {
                                 let is_vsock_tx = device.info.device_type
                                     == DeviceType::VirtioVsock
                                     && queue_idx == 1;
-                                match dev.process_queue(queue_idx, guest_mem, &qcfg) {
+                                match dev.process_queue(queue_idx, &guest_mem, &qcfg) {
                                     Ok(completions) if !completions.is_empty() => {
                                         if is_vsock_tx {
                                             tracing::trace!(

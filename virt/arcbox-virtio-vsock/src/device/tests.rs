@@ -592,8 +592,11 @@ fn test_process_queue_guest_memory_op_response() {
     };
     vsock.bind_connections(mock.clone());
 
+    // SAFETY: `memory` outlives `writer` and is not touched during `process_queue`.
+    let writer =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0) };
     let completions =
-        <VirtioVsock as VirtioDevice>::process_queue(&mut vsock, 1, &mut memory, &qcfg).unwrap();
+        <VirtioVsock as VirtioDevice>::process_queue(&mut vsock, 1, &writer, &qcfg).unwrap();
 
     assert_eq!(
         completions.len(),
@@ -668,8 +671,11 @@ fn test_process_queue_guest_memory_op_rst() {
     };
     vsock.bind_connections(mock.clone());
 
+    // SAFETY: `memory` outlives `writer` and is not touched during `process_queue`.
+    let writer =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0) };
     let completions =
-        <VirtioVsock as VirtioDevice>::process_queue(&mut vsock, 1, &mut memory, &qcfg).unwrap();
+        <VirtioVsock as VirtioDevice>::process_queue(&mut vsock, 1, &writer, &qcfg).unwrap();
     assert_eq!(completions.len(), 1);
 
     let mock_guard = mock.lock().unwrap();

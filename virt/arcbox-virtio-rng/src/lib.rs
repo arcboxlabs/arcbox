@@ -68,7 +68,7 @@ impl VirtioDevice for VirtioRng {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &arcbox_virtio_core::QueueConfig,
     ) -> arcbox_virtio_core::Result<Vec<(u16, u32)>> {
         // Queue 0 is the only queue: guest provides empty write-only
@@ -77,17 +77,8 @@ impl VirtioDevice for VirtioRng {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, false);
+        let mut queue =
+            arcbox_virtio_core::SplitQueue::from_borrowed(memory, queue_idx, queue_config, false);
         // Every chain popped below is completed before this call returns,
         // so the avail cursor equals the used index in guest memory; keeping
         // no copy on the host lets a memory checkpoint resume the queue.
@@ -194,7 +185,10 @@ mod tests {
         };
 
         let mut rng = VirtioRng::new();
-        let completions = rng.process_queue(0, &mut mem, &cfg).unwrap();
+        // SAFETY: `mem` outlives `writer` and is not touched directly during `process_queue`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) };
+        let completions = rng.process_queue(0, &writer, &cfg).unwrap();
         assert_eq!(completions, vec![(0, 64)]);
         // Used ring advanced by one.
         assert_eq!(u16::from_le_bytes([mem[USED + 2], mem[USED + 3]]), 1);

@@ -158,16 +158,9 @@ impl DeviceManager {
             }
         };
 
-        let Some(ram_base) = self.guest_ram_base else {
+        let Some(guest_mem) = self.guest_memory() else {
             return false;
         };
-        if self.guest_ram_size == 0 {
-            return false;
-        }
-        // SAFETY: `ram_base` is the platform hypervisor's guest-RAM mapping,
-        // valid for `guest_ram_size` bytes — same contract as the other
-        // guest-memory slices built in this module.
-        let guest_mem = unsafe { std::slice::from_raw_parts_mut(ram_base, self.guest_ram_size) };
 
         let Ok(mut dev) = console_arc.lock() else {
             return false;
@@ -175,6 +168,6 @@ impl DeviceManager {
         if !data.is_empty() {
             let _ = dev.queue_input(data);
         }
-        dev.process_rx_queue(guest_mem, &rx_qcfg).unwrap_or(false)
+        dev.process_rx_queue(&guest_mem, &rx_qcfg).unwrap_or(false)
     }
 }

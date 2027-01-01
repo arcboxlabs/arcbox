@@ -100,7 +100,7 @@ impl VirtioDevice for VirtioFs {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
         // Queue 0 is the hiprio/notification queue — nothing to do for now.
@@ -112,17 +112,8 @@ impl VirtioDevice for VirtioFs {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, false);
+        let mut queue =
+            arcbox_virtio_core::SplitQueue::from_borrowed(memory, queue_idx, queue_config, false);
         queue.set_last_avail_idx(self.last_avail_idx_q1);
 
         let mut completions = Vec::new();

@@ -100,7 +100,7 @@ impl VirtioDevice for VirtioVsock {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
         // Queue 0 = RX (host→guest), Queue 1 = TX (guest→host), Queue 2 = Event.
@@ -111,18 +111,12 @@ impl VirtioDevice for VirtioVsock {
         }
 
         let event_idx = (self.acked_features & arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX) != 0;
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue =
-            arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, event_idx);
+        let mut queue = arcbox_virtio_core::SplitQueue::from_borrowed(
+            memory,
+            queue_idx,
+            queue_config,
+            event_idx,
+        );
         // TX completes every chain it pops before returning, so the cursor is
         // the guest-visible used.idx; a restored device resumes from it.
         queue.set_last_avail_idx(queue.used_idx());

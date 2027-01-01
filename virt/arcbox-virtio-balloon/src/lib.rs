@@ -273,7 +273,7 @@ impl VirtioDevice for VirtioBalloon {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> arcbox_virtio_core::Result<Vec<(u16, u32)>> {
         if !queue_config.ready || queue_config.size == 0 {
@@ -288,17 +288,8 @@ impl VirtioDevice for VirtioBalloon {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, false);
+        let mut queue =
+            arcbox_virtio_core::SplitQueue::from_borrowed(memory, queue_idx, queue_config, false);
         // Every chain taken below is returned before this call ends, so the
         // avail cursor is the guest's used.idx. Deriving it keeps the device
         // free of queue state a checkpoint would have to carry.
@@ -508,6 +499,13 @@ mod tests {
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
 
+        fn writer(&self) -> arcbox_virtio_core::GuestMemWriter {
+            // SAFETY: ptr/len describe the live private mapping owned by TestRam.
+            unsafe {
+                arcbox_virtio_core::GuestMemWriter::new(self.ptr, self.len, self.gpa_base as usize)
+            }
+        }
+
         fn cfg(&self) -> QueueConfig {
             QueueConfig {
                 desc_addr: self.gpa_base + DESC_OFF,
@@ -601,7 +599,9 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, 2 * host, F_WRITE, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(completions, vec![(0, 0)]);
         assert_eq!(ram.used_idx(), 1, "chain must be returned to the guest");
         assert_eq!(
@@ -632,7 +632,8 @@ mod tests {
         let host = release::host_page_size();
         ram.write_desc(0, GPA_BASE + DATA_OFF, host as u32, F_WRITE, 0);
         ram.publish_avail(0, 0);
-        b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        b.process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(
             *recorder.0.lock().unwrap(),
             vec![(GPA_BASE + DATA_OFF, host)]
@@ -651,7 +652,7 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, host as u32, F_WRITE, 0);
         ram.publish_avail(0, 0);
         before
-            .process_queue(QUEUE_REPORTING, ram.slice(), &cfg)
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
             .unwrap();
 
         let recorder = std::sync::Arc::new(Recorder::default());
@@ -666,7 +667,7 @@ mod tests {
         );
         ram.publish_avail(1, 1);
         after
-            .process_queue(QUEUE_REPORTING, ram.slice(), &cfg)
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
             .unwrap();
         assert_eq!(
             *recorder.0.lock().unwrap(),
@@ -710,7 +711,7 @@ mod tests {
         ram.write_desc(0, GPA_BASE + list_off, bytes.len() as u32, 0, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_INFLATE, ram.slice(), &cfg).unwrap();
+        let completions = b.process_queue(QUEUE_INFLATE, &ram.writer(), &cfg).unwrap();
         assert_eq!(completions, vec![(0, 0)]);
         assert_eq!(b.inflated_total() as u64, per_host, "exactly one host page");
     }
@@ -744,7 +745,9 @@ mod tests {
             ram.publish_avail(pos, head);
         }
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(completions.len(), 4, "all chains complete");
         assert_eq!(ram.used_idx(), 4);
         assert_eq!(b.inflated_total(), 0, "no hostile range may be released");
@@ -759,7 +762,9 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, BALLOON_PAGE_SIZE as u32, 0, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(completions, vec![(0, 0)]);
         assert_eq!(b.inflated_total(), 0);
     }
@@ -775,7 +780,9 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, BALLOON_PAGE_SIZE as u32, F_WRITE, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert!(completions.is_empty(), "unnegotiated queue must be inert");
         assert_eq!(ram.used_idx(), 0);
     }
@@ -790,6 +797,9 @@ mod tests {
     fn process_queue_returns_empty_when_queue_not_ready() {
         let mut b = VirtioBalloon::new();
         let mut ram = vec![0u8; 4096];
+        // SAFETY: `ram` outlives `writer`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(ram.as_mut_ptr(), ram.len(), 0) };
         let qc = QueueConfig {
             desc_addr: 0,
             avail_addr: 0,
@@ -798,7 +808,7 @@ mod tests {
             ready: false,
             gpa_base: 0,
         };
-        let c = b.process_queue(QUEUE_INFLATE, &mut ram, &qc).unwrap();
+        let c = b.process_queue(QUEUE_INFLATE, &writer, &qc).unwrap();
         assert_eq!(c, []);
     }
 
@@ -806,6 +816,9 @@ mod tests {
     fn process_queue_ignores_unknown_queue_index() {
         let mut b = VirtioBalloon::new();
         let mut ram = vec![0u8; 4096];
+        // SAFETY: `ram` outlives `writer`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(ram.as_mut_ptr(), ram.len(), 0) };
         let qc = QueueConfig {
             desc_addr: 0,
             avail_addr: 0,
@@ -814,7 +827,7 @@ mod tests {
             ready: true,
             gpa_base: 0,
         };
-        let c = b.process_queue(42, &mut ram, &qc).unwrap();
+        let c = b.process_queue(42, &writer, &qc).unwrap();
         assert_eq!(c, []);
     }
 }

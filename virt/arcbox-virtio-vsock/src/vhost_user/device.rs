@@ -89,13 +89,7 @@ impl VsockDevice {
         };
         let used = config.used_addr as usize + 2;
         let old_used = mem.read_u16(used);
-        // SAFETY: the slice covers the guest RAM `mem` maps and is used only
-        // for this call, which accesses it under the virtio descriptor
-        // ownership rules; `mem` keeps the mapping alive meanwhile.
-        let Some(ram) = (unsafe { mem.slice_mut(mem.gpa_base(), mem.len()) }) else {
-            return false;
-        };
-        let completions = match VirtioDevice::process_queue(&mut self.vsock, TX, ram, &config) {
+        let completions = match VirtioDevice::process_queue(&mut self.vsock, TX, &mem, &config) {
             Ok(completions) => completions,
             Err(e) => {
                 tracing::warn!("vhost-user vsock TX: {e}");

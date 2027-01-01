@@ -524,7 +524,10 @@ fn hv_queue_refuses_requests_longer_than_a_full_write() {
             gpa_base: 0,
         };
 
-        let completions = VirtioDevice::process_queue(&mut fs, 1, &mut mem, &queue).unwrap();
+        // SAFETY: `mem` outlives `writer` and is not touched during `process_queue`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) };
+        let completions = VirtioDevice::process_queue(&mut fs, 1, &writer, &queue).unwrap();
         assert_eq!(completions.len(), 1);
         assert_eq!(
             mem[REPLY + 8..REPLY + 16],
