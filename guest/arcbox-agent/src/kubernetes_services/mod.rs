@@ -4,6 +4,8 @@
 //! `?watch=true` stream events (`ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`,
 //! and `ERROR` / `410 Gone` relist triggers) without spawning `k3s kubectl`.
 
+pub mod kubeconfig;
+
 use std::collections::BTreeMap;
 
 use arcbox_connect::v1::{KubernetesLoadBalancer, KubernetesServicePort};
