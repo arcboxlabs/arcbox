@@ -23,14 +23,16 @@ mod types;
 
 use crate::cache::{NegativeCache, NegativeCacheConfig};
 use crate::error::{FsError, Result};
-use fd_ops::{fstat_fd, stat_file_type, stat_key};
+use fd_ops::{
+    fstat_fd, fstatat_nofollow, stat_file_type, stat_key, stat_to_attr, validate_component,
+};
 pub(crate) use inode_table::InodeKey;
 use inode_table::InodeTable;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};

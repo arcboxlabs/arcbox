@@ -1,43 +1,98 @@
 use super::*;
 
+fn apply_fd_attrs(
+    fd: std::os::fd::RawFd,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    size: Option<u64>,
+    times: Option<&[libc::timespec; 2]>,
+) -> Result<()> {
+    if let Some(m) = mode {
+        // SAFETY: `fd` is a valid open descriptor verified against the tracked inode.
+        if unsafe { libc::fchmod(fd, (m & 0o7777) as libc::mode_t) } != 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+    }
+    if uid.is_some() || gid.is_some() {
+        let u = uid.unwrap_or(-1_i32 as libc::uid_t);
+        let g = gid.unwrap_or(-1_i32 as libc::gid_t);
+        // SAFETY: `fd` is a valid open descriptor verified against the tracked inode.
+        if unsafe { libc::fchown(fd, u, g) } != 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+    }
+    if let Some(len) = size {
+        let off = libc::off_t::try_from(len)
+            .map_err(|_| FsError::io(std::io::Error::from_raw_os_error(libc::EFBIG)))?;
+        // SAFETY: `fd` is a valid writable regular-file descriptor verified against the tracked inode.
+        if unsafe { libc::ftruncate(fd, off) } != 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+    }
+    if let Some(ts) = times {
+        // SAFETY: `fd` is a valid open descriptor and `ts` points to two initialized `timespec` structs.
+        if unsafe { libc::futimens(fd, ts.as_ptr()) } != 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+fn to_timespec(opt: Option<(i64, u32)>) -> libc::timespec {
+    opt.map_or(
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        |(sec, nsec)| {
+            if nsec == libc::UTIME_NOW as u32 {
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                }
+            } else {
+                libc::timespec {
+                    tv_sec: sec,
+                    tv_nsec: libc::c_long::from(nsec),
+                }
+            }
+        },
+    )
+}
+
 impl PassthroughFs {
-    /// Looks up a name in a directory.
-    ///
-    /// # Errors
-    ///
-    /// - [`FsError::Common`] if the file does not exist (see [`FsError::not_found`])
-    /// - [`FsError::InvalidHandle`] if the parent inode is invalid
-    /// - [`FsError::Common`] wrapping other I/O errors
+    /// Looks up a name in a directory using directory-FD anchored `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<(u64, crate::fuse::FuseAttr)> {
-        let path = self.get_path(parent, name)?;
+        let name_cstr = validate_component(name)?;
+        let (parent_fd, parent_rel) = self.open_dir_inode(parent)?;
+        let rel_path = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent_rel.join(name)
+        };
+        let cache_key = self.root.join(&rel_path);
 
         if let Some(ref cache) = self.negative_cache
-            && cache.contains(&path)
+            && cache.contains(&cache_key)
         {
-            tracing::trace!(path = %path.display(), "negative cache hit");
-            return Err(FsError::not_found(path.display().to_string()));
+            return Err(FsError::not_found(cache_key.display().to_string()));
         }
 
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
+        let st = match fstatat_nofollow(parent_fd.as_raw_fd(), &name_cstr) {
+            Ok(st) => st,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(ref cache) = self.negative_cache {
-                    tracing::trace!(path = %path.display(), "adding to negative cache");
-                    cache.insert(path.clone());
+                    cache.insert(cache_key.clone());
                 }
-                return Err(FsError::not_found(path.display().to_string()));
+                return Err(FsError::not_found(cache_key.display().to_string()));
             }
             Err(e) => return Err(FsError::io(e)),
         };
 
-        let file_type = FileType::from_mode(metadata.mode());
-        let rel_path = self.relative_path(&path);
-        let key = InodeKey {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        };
+        let key = stat_key(&st);
+        let file_type = stat_file_type(&st);
 
-        // Fast O(1) read-lock path when (dev, ino) and alias path are already tracked.
         {
             let table = self
                 .inodes
@@ -45,23 +100,18 @@ impl PassthroughFs {
                 .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
             if let Some(&ino) = table.key_index.get(&key)
                 && let Some(data) = table.entries.get(&ino)
-                && data.paths.iter().any(|p| p == &rel_path)
+                && data.paths.contains(&rel_path)
             {
                 data.inc_ref();
-                return Ok((ino, Self::metadata_to_attr(ino, &metadata)));
+                return Ok((ino, stat_to_attr(ino, &st)));
             }
         }
 
         let inode = self.register_inode_key(rel_path, file_type, key)?;
-
-        Ok((inode, Self::metadata_to_attr(inode, &metadata)))
+        Ok((inode, stat_to_attr(inode, &st)))
     }
 
     /// Decrements the reference count of an inode atomically.
-    ///
-    /// When the count reaches zero, acquires the write lock, re-verifies that
-    /// no concurrent lookup incremented the count, and removes the inode from
-    /// all tables and reverse indexes.
     pub fn forget(&self, inode: u64, nlookup: u64) {
         if inode == Self::ROOT_INODE || nlookup == 0 {
             return;
@@ -88,24 +138,42 @@ impl PassthroughFs {
         }
     }
 
-    /// Gets file attributes.
-    ///
-    /// # Errors
-    ///
-    /// - An I/O error wrapped in [`FsError::Common`] if the attributes cannot be retrieved
-    /// - [`FsError::InvalidHandle`] if the inode is invalid
+    /// Gets file attributes without following symlinks.
     pub fn getattr(&self, inode: u64) -> Result<crate::fuse::FuseAttr> {
-        let path = self.inode_path(inode)?;
-        let metadata = std::fs::symlink_metadata(&path).map_err(FsError::io)?;
-        Ok(Self::metadata_to_attr(inode, &metadata))
+        if inode == Self::ROOT_INODE {
+            let st = fstat_fd(self.root_dir.as_raw_fd()).map_err(FsError::io)?;
+            return Ok(stat_to_attr(inode, &st));
+        }
+
+        match self.resolve_parent_and_leaf(inode) {
+            Ok((parent_fd, leaf_cstr, expected_key, _)) => {
+                match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr) {
+                    Ok(st) if stat_key(&st) == expected_key => return Ok(stat_to_attr(inode, &st)),
+                    Ok(_) => {
+                        return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(FsError::io(e));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(e) => {
+                if let Some(open_file) = self.find_open_handle_file(inode) {
+                    let st = fstat_fd(open_file.as_raw_fd()).map_err(FsError::io)?;
+                    return Ok(stat_to_attr(inode, &st));
+                }
+                return Err(e);
+            }
+        }
+        if let Some(open_file) = self.find_open_handle_file(inode) {
+            let st = fstat_fd(open_file.as_raw_fd()).map_err(FsError::io)?;
+            return Ok(stat_to_attr(inode, &st));
+        }
+        Err(FsError::io(std::io::Error::from_raw_os_error(libc::ENOENT)))
     }
 
-    /// Sets file attributes.
-    ///
-    /// # Errors
-    ///
-    /// - An I/O error wrapped in [`FsError::Common`] if the attributes cannot be set
-    /// - [`FsError::InvalidHandle`] if the inode is invalid
+    /// Sets file attributes using open-FD and `AT_SYMLINK_NOFOLLOW` operations.
     #[allow(clippy::too_many_arguments)]
     pub fn setattr(
         &self,
@@ -117,78 +185,180 @@ impl PassthroughFs {
         atime: Option<(i64, u32)>,
         mtime: Option<(i64, u32)>,
     ) -> Result<crate::fuse::FuseAttr> {
-        let path = self.inode_path(inode)?;
+        let times =
+            (atime.is_some() || mtime.is_some()).then(|| [to_timespec(atime), to_timespec(mtime)]);
 
-        // Set mode
-        if let Some(mode) = mode {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
-                .map_err(FsError::io)?;
+        if inode == Self::ROOT_INODE {
+            if size.is_some() {
+                return Err(FsError::io(std::io::Error::from_raw_os_error(libc::EISDIR)));
+            }
+            apply_fd_attrs(
+                self.root_dir.as_raw_fd(),
+                mode,
+                uid,
+                gid,
+                None,
+                times.as_ref(),
+            )?;
+            return self.getattr(inode);
         }
 
-        // Set owner
-        if uid.is_some() || gid.is_some() {
-            let uid = uid.unwrap_or(-1_i32 as libc::uid_t);
-            let gid = gid.unwrap_or(-1_i32 as libc::gid_t);
-            let path_cstr = std::ffi::CString::new(path.as_os_str().as_bytes())
-                .map_err(|_| FsError::InvalidPath("invalid path".to_string()))?;
-            let ret = unsafe { libc::chown(path_cstr.as_ptr(), uid, gid) };
-            if ret != 0 {
+        let (parent_fd, leaf_cstr, expected_key, expected_type) = match self
+            .resolve_parent_and_leaf(inode)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(open_file) = self.find_open_handle_file(inode) {
+                    apply_fd_attrs(open_file.as_raw_fd(), mode, uid, gid, size, times.as_ref())?;
+                    return self.getattr(inode);
+                }
+                return Err(e);
+            }
+        };
+
+        match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr) {
+            Ok(st) if stat_key(&st) != expected_key => {
+                return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(open_file) = self.find_open_handle_file(inode) {
+                    apply_fd_attrs(open_file.as_raw_fd(), mode, uid, gid, size, times.as_ref())?;
+                    return self.getattr(inode);
+                }
+                return Err(FsError::io(e));
+            }
+            Err(e) => return Err(FsError::io(e)),
+        }
+
+        if let Some(new_len) = size {
+            if expected_type == FileType::Directory {
+                return Err(FsError::io(std::io::Error::from_raw_os_error(libc::EISDIR)));
+            }
+            if expected_type != FileType::Regular {
+                return Err(FsError::io(std::io::Error::from_raw_os_error(libc::EINVAL)));
+            }
+            // SAFETY: `parent_fd` is a live directory fd and `O_NOFOLLOW` blocks symlink traversal.
+            let raw_wfd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    leaf_cstr.as_ptr(),
+                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_wfd >= 0 {
+                // SAFETY: `raw_wfd` is a freshly opened descriptor owned solely by `OwnedFd`.
+                let wfd = unsafe { OwnedFd::from_raw_fd(raw_wfd) };
+                let wst = fstat_fd(wfd.as_raw_fd()).map_err(FsError::io)?;
+                if stat_key(&wst) != expected_key || stat_file_type(&wst) != FileType::Regular {
+                    return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+                }
+                apply_fd_attrs(wfd.as_raw_fd(), None, None, None, Some(new_len), None)?;
+            } else if let Some(open_file) = self.find_open_handle_file(inode) {
+                apply_fd_attrs(open_file.as_raw_fd(), None, None, None, Some(new_len), None)?;
+            } else {
                 return Err(FsError::io(std::io::Error::last_os_error()));
             }
         }
 
-        // Set size (truncate)
-        if let Some(size) = size {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(FsError::io)?;
-            file.set_len(size).map_err(FsError::io)?;
-        }
+        if mode.is_some() || uid.is_some() || gid.is_some() || times.is_some() {
+            #[cfg(target_os = "macos")]
+            let flags = libc::O_RDONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            #[cfg(not(target_os = "macos"))]
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
-        // Set times
-        if atime.is_some() || mtime.is_some() {
-            let atime_spec = atime.map_or(
-                libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: libc::UTIME_OMIT,
-                },
-                |(sec, nsec)| libc::timespec {
-                    tv_sec: sec,
-                    tv_nsec: i64::from(nsec),
-                },
-            );
-            let mtime_spec = mtime.map_or(
-                libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: libc::UTIME_OMIT,
-                },
-                |(sec, nsec)| libc::timespec {
-                    tv_sec: sec,
-                    tv_nsec: i64::from(nsec),
-                },
-            );
-            let times = [atime_spec, mtime_spec];
-            let path_cstr = std::ffi::CString::new(path.as_os_str().as_bytes())
-                .map_err(|_| FsError::InvalidPath("invalid path".to_string()))?;
-            let ret =
-                unsafe { libc::utimensat(libc::AT_FDCWD, path_cstr.as_ptr(), times.as_ptr(), 0) };
-            if ret != 0 {
-                return Err(FsError::io(std::io::Error::last_os_error()));
+            // SAFETY: `parent_fd` is a live directory fd; `O_SYMLINK`/`O_NOFOLLOW` prevents following leaf symlinks.
+            let raw_fd = unsafe { libc::openat(parent_fd.as_raw_fd(), leaf_cstr.as_ptr(), flags) };
+            if raw_fd >= 0 {
+                // SAFETY: `raw_fd` is a freshly opened descriptor owned solely by `OwnedFd`.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                let fst = fstat_fd(fd.as_raw_fd()).map_err(FsError::io)?;
+                if stat_key(&fst) != expected_key {
+                    return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+                }
+                apply_fd_attrs(fd.as_raw_fd(), mode, uid, gid, None, times.as_ref())?;
+            } else {
+                if let Some(m) = mode {
+                    #[cfg(target_os = "macos")]
+                    // SAFETY: `AT_SYMLINK_NOFOLLOW` modifies the node itself without following symlinks.
+                    if unsafe {
+                        libc::fchmodat(
+                            parent_fd.as_raw_fd(),
+                            leaf_cstr.as_ptr(),
+                            (m & 0o7777) as libc::mode_t,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        return Err(FsError::io(std::io::Error::last_os_error()));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = m;
+                        return Err(FsError::io(std::io::Error::from_raw_os_error(
+                            libc::EOPNOTSUPP,
+                        )));
+                    }
+                }
+                if uid.is_some() || gid.is_some() {
+                    let u = uid.unwrap_or(-1_i32 as libc::uid_t);
+                    let g = gid.unwrap_or(-1_i32 as libc::gid_t);
+                    // SAFETY: `AT_SYMLINK_NOFOLLOW` changes ownership of the link/node itself.
+                    if unsafe {
+                        libc::fchownat(
+                            parent_fd.as_raw_fd(),
+                            leaf_cstr.as_ptr(),
+                            u,
+                            g,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        return Err(FsError::io(std::io::Error::last_os_error()));
+                    }
+                }
+                if let Some(ref ts) = times {
+                    // SAFETY: `AT_SYMLINK_NOFOLLOW` updates timestamps on the link/node itself.
+                    if unsafe {
+                        libc::utimensat(
+                            parent_fd.as_raw_fd(),
+                            leaf_cstr.as_ptr(),
+                            ts.as_ptr(),
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        return Err(FsError::io(std::io::Error::last_os_error()));
+                    }
+                }
             }
         }
 
         self.getattr(inode)
     }
 
-    /// Reads a symbolic link.
-    ///
-    /// # Errors
-    ///
-    /// - An I/O error wrapped in [`FsError::Common`] if the link cannot be read
-    /// - [`FsError::InvalidHandle`] if the inode is invalid
+    /// Reads a symbolic link via `readlinkat` without following symlinks.
     pub fn readlink(&self, inode: u64) -> Result<PathBuf> {
-        let path = self.inode_path(inode)?;
-        std::fs::read_link(&path).map_err(FsError::io)
+        let (parent_fd, leaf_cstr, expected_key, _) = self.resolve_parent_and_leaf(inode)?;
+        let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr).map_err(FsError::io)?;
+        if stat_key(&st) != expected_key {
+            return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+        }
+
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: `parent_fd` is a live directory fd, `leaf_cstr` is NUL-terminated, and `buf` is writable.
+        let n = unsafe {
+            libc::readlinkat(
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+        buf.truncate(n as usize);
+        Ok(PathBuf::from(OsStr::from_bytes(&buf)))
     }
 }

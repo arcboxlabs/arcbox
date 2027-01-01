@@ -123,13 +123,17 @@ impl FuseDispatcher {
             None
         };
 
-        let atime = if setattr_in.valid & FATTR_ATIME != 0 {
+        let atime = if setattr_in.valid & crate::fuse::FATTR_ATIME_NOW != 0 {
+            Some((0, libc::UTIME_NOW as u32))
+        } else if setattr_in.valid & FATTR_ATIME != 0 {
             Some((setattr_in.atime as i64, setattr_in.atimensec))
         } else {
             None
         };
 
-        let mtime = if setattr_in.valid & FATTR_MTIME != 0 {
+        let mtime = if setattr_in.valid & crate::fuse::FATTR_MTIME_NOW != 0 {
+            Some((0, libc::UTIME_NOW as u32))
+        } else if setattr_in.valid & FATTR_MTIME != 0 {
             Some((setattr_in.mtime as i64, setattr_in.mtimensec))
         } else {
             None
