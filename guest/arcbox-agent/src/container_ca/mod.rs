@@ -4,9 +4,14 @@
 //! metadata over `/var/run/docker.sock` and updating the 5 standard PEM trust
 //! bundles directly inside the container's OverlayFS `upper_dir` in one pass.
 
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod overlay;
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "linux")]
+pub use linux::{inject, remove_marker};
 
 use std::collections::HashMap;
 use std::fs;

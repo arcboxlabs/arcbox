@@ -248,6 +248,10 @@ async fn handle_event(sync: &mut ContainerSync<'_>, json_str: &str) -> anyhow::R
         }
         "die" | "destroy" => {
             anyhow::ensure!(!id_full.is_empty(), "container {action} event omitted ID");
+            if action == "destroy" {
+                #[cfg(target_os = "linux")]
+                crate::container_ca::remove_marker(id_full);
+            }
             forget_container(sync, id_full).await?;
         }
         _ => {}

@@ -28,6 +28,8 @@ mod machine_identity;
 // The containerd config the agent writes at runtime. Gated like
 // `live_exports` so its tests run on a host build too.
 #[cfg(any(target_os = "linux", test))]
+mod container_ca;
+#[cfg(any(target_os = "linux", test))]
 mod containerd_config;
 #[cfg(any(target_os = "linux", test))]
 mod live_exports;

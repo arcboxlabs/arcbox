@@ -373,6 +373,14 @@ async fn handle_request(
             RequestResult::Single(handle_container_fs_paths(req).await)
         }
         RpcRequest::ImageFsPaths(req) => RequestResult::Single(handle_image_fs_paths(req).await),
+        RpcRequest::InjectContainerCa(req) => RequestResult::Single(if guest == Guest::SystemVm {
+            crate::container_ca::inject(req).await
+        } else {
+            RpcResponse::Error(ErrorResponse::new(
+                403,
+                "container CA injection requires the System VM",
+            ))
+        }),
         RpcRequest::EnsureNfsExport(_) => RequestResult::Single(handle_ensure_nfs_export().await),
         RpcRequest::EnsureMachineExport(req) => RequestResult::Single(
             super::machine_export::handle_ensure_machine_export(req, guest).await,
