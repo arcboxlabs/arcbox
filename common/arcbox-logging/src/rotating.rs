@@ -32,13 +32,44 @@ impl SizeRotatingWriter {
     ///
     /// # Panics
     ///
-    /// Panics if `max_size` is 0 or `max_files` is 0.
+    /// Panics if `max_size` is 0, `max_files` is 0, or the log file cannot be
+    /// opened.
     pub fn new(path: PathBuf, max_size: u64, max_files: usize) -> Self {
         assert!(max_size > 0, "max_size must be > 0");
         assert!(max_files > 0, "max_files must be > 0");
 
-        let (file, current_size) = open_log_file(&path);
-        Self {
+        let display_path = path.display().to_string();
+        Self::try_new(path, max_size, max_files)
+            .unwrap_or_else(|e| panic!("failed to open log file {display_path}: {e}"))
+    }
+
+    /// Fallibly create a new rotating writer.
+    ///
+    /// Opens (or creates) the file at `path` in append mode without panicking
+    /// when the backing filesystem is read-only (`EROFS`) or denies write
+    /// permission (`EACCES`), allowing callers to fall back to console/serial
+    /// logging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `max_size` or `max_files` is
+    /// 0, or the underlying I/O error if opening `path` fails.
+    pub fn try_new(path: PathBuf, max_size: u64, max_files: usize) -> io::Result<Self> {
+        if max_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_size must be > 0",
+            ));
+        }
+        if max_files == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_files must be > 0",
+            ));
+        }
+
+        let (file, current_size) = try_open_log_file(&path)?;
+        Ok(Self {
             inner: Mutex::new(RotatingState {
                 path,
                 max_size,
@@ -46,7 +77,7 @@ impl SizeRotatingWriter {
                 file,
                 current_size,
             }),
-        }
+        })
     }
 }
 
@@ -129,9 +160,15 @@ fn rotate(state: &mut RotatingState) {
     }
 
     // Open a fresh file.
-    let (file, size) = open_log_file(&state.path);
-    state.file = file;
-    state.current_size = size;
+    match try_open_log_file(&state.path) {
+        Ok((file, size)) => {
+            state.file = file;
+            state.current_size = size;
+        }
+        Err(e) => {
+            eprintln!("log rotate: failed to reopen {}: {e}", state.path.display());
+        }
+    }
 }
 
 fn rotated_path(base: &Path, index: usize) -> PathBuf {
@@ -140,15 +177,10 @@ fn rotated_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn open_log_file(path: &Path) -> (File, u64) {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .unwrap_or_else(|e| panic!("failed to open log file {}: {e}", path.display()));
-
+fn try_open_log_file(path: &Path) -> io::Result<(File, u64)> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
     let size = file.metadata().map_or(0, |m| m.len());
-    (file, size)
+    Ok((file, size))
 }
 
 #[cfg(test)]
@@ -197,5 +229,77 @@ mod tests {
         assert!(dir.path().join("test.log.3").exists());
         // .4 should not exist (max_files=3).
         assert!(!dir.path().join("test.log.4").exists());
+    }
+
+    #[test]
+    fn try_new_opens_writable_file_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("agent.log");
+
+        let mut writer = SizeRotatingWriter::try_new(log_path.clone(), 64, 2).unwrap();
+        writer.write_all(&[b'B'; 48]).unwrap();
+        writer.write_all(&[b'C'; 48]).unwrap();
+        writer.flush().unwrap();
+
+        assert!(log_path.exists());
+        assert!(dir.path().join("agent.log.1").exists());
+    }
+
+    #[test]
+    fn try_new_rejects_zero_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("zero.log");
+
+        let err = SizeRotatingWriter::try_new(log_path.clone(), 0, 3)
+            .err()
+            .expect("zero max_size must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = SizeRotatingWriter::try_new(log_path, 1024, 0)
+            .err()
+            .expect("zero max_files must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn try_new_propagates_io_errors_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing parent directory -> NotFound.
+        let missing = dir.path().join("nonexistent").join("agent.log");
+        let err = SizeRotatingWriter::try_new(missing, 1024, 3)
+            .err()
+            .expect("missing parent must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Existing directory path -> fails instead of panicking.
+        assert!(SizeRotatingWriter::try_new(dir.path().to_path_buf(), 1024, 3).is_err());
+
+        // Read-only parent directory (simulating EACCES / read-only share when unprivileged).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = dir.path().join("readonly");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            // Root bypasses DAC mode 0o555 in container test environments; assert
+            // PermissionDenied whenever DAC enforcement is active.
+            let probe = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(ro_dir.join(".probe"));
+            if probe.is_err() {
+                let err = SizeRotatingWriter::try_new(ro_dir.join("agent.log"), 1024, 3)
+                    .err()
+                    .expect("read-only directory must fail");
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            }
+
+            // Restore write permission so tempdir cleanup succeeds cleanly.
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }
