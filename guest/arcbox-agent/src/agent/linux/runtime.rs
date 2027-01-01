@@ -261,8 +261,58 @@ fn direct_routing_rule<'a>(bridge_iface: &'a str, network: &'a str) -> [&'a str;
     ]
 }
 
+fn sandbox_docker_user_rule() -> [&'static str; 5] {
+    [
+        "DOCKER-USER",
+        "-i",
+        "vmtap+",
+        "-j",
+        arcbox_tap_net::egress::SANDBOX_EGRESS_CHAIN,
+    ]
+}
+
+async fn ensure_iptables_rule(rule: &[&str], strict: bool) -> Result<bool> {
+    let check = Command::new("/sbin/iptables")
+        .args(["-w", "2", "-C"])
+        .args(rule)
+        .output()
+        .await
+        .context("checking DOCKER-USER rule")?;
+    if check.status.success() {
+        return Ok(false);
+    }
+    if check.status.code() != Some(1) {
+        if !strict {
+            return Ok(false);
+        }
+        bail!(
+            "iptables check failed: {}",
+            String::from_utf8_lossy(&check.stderr).trim()
+        );
+    }
+    let install = Command::new("/sbin/iptables")
+        .args(["-w", "2", "-I"])
+        .args(rule)
+        .output()
+        .await
+        .context("installing DOCKER-USER rule")?;
+    if !install.status.success() {
+        if !strict {
+            return Ok(false);
+        }
+        bail!(
+            "iptables failed: {}",
+            String::from_utf8_lossy(&install.stderr).trim()
+        );
+    }
+    Ok(true)
+}
+
 async fn ensure_direct_container_routing() -> Result<()> {
     let _guard = direct_routing_lock().lock().await;
+    // Keep nested sandbox isolation above Docker's container rules in DOCKER-USER.
+    let _ = ensure_iptables_rule(&sandbox_docker_user_rule(), false).await?;
+
     let network = container_network().map_err(anyhow::Error::msg)?;
     let Some(bridge_iface) = crate::init::detect_bridge_interface() else {
         tracing::debug!("no bridge NIC found; skipping direct container routing rule");
@@ -271,40 +321,15 @@ async fn ensure_direct_container_routing() -> Result<()> {
     let network = network.to_string();
 
     let rule = direct_routing_rule(&bridge_iface, &network);
-    let check = Command::new("/sbin/iptables")
-        .args(["-w", "2", "-C"])
-        .args(rule)
-        .output()
-        .await
-        .context("checking DOCKER-USER rule")?;
-    if check.status.success() {
-        return Ok(());
-    }
-    if check.status.code() != Some(1) {
-        bail!(
-            "iptables check failed: {}",
-            String::from_utf8_lossy(&check.stderr).trim()
+    if ensure_iptables_rule(&rule, true).await? {
+        // Re-assert sandbox isolation at position 1 above the newly inserted ACCEPT.
+        let _ = ensure_iptables_rule(&sandbox_docker_user_rule(), false).await?;
+        tracing::info!(
+            interface = bridge_iface,
+            subnet = network,
+            "direct container routing rule installed"
         );
     }
-
-    let install = Command::new("/sbin/iptables")
-        .args(["-w", "2", "-I"])
-        .args(rule)
-        .output()
-        .await
-        .context("installing DOCKER-USER rule")?;
-    if !install.status.success() {
-        bail!(
-            "iptables failed: {}",
-            String::from_utf8_lossy(&install.stderr).trim()
-        );
-    }
-
-    tracing::info!(
-        interface = bridge_iface,
-        subnet = network,
-        "direct container routing rule installed"
-    );
     Ok(())
 }
 

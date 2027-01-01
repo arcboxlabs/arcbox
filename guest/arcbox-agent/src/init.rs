@@ -857,61 +857,112 @@ exit 0
     /// PREPEND above these — safe because `MARK` is non-terminating, so a
     /// marked packet still falls through to the DROP.
     fn setup_sandbox_forwarding() {
+        use arcbox_tap_net::egress::{
+            SANDBOX_ALLOW_CHAIN, SANDBOX_EGRESS_CHAIN, SANDBOX_INPUT_CHAIN, baseline_egress_rules,
+            baseline_input_rules,
+        };
+
         let config = crate::config::load();
         let subnet = &config.runtime.network.cidr;
-        let guest_ip = format!("{}/32", arcbox_tap_net::invariant::GUEST_IP);
+        let docker_cidr = crate::agent::container_network()
+            .map_or_else(|_| "172.17.0.0/16".to_string(), |n| n.to_string());
 
-        run_iptables(
-            &["-I", "FORWARD", "-d", subnet, "-j", "ACCEPT"],
-            "FORWARD accept to sandbox subnet",
-        );
-        run_iptables(
-            &["-I", "FORWARD", "-s", subnet, "-j", "ACCEPT"],
-            "FORWARD accept from sandbox subnet",
-        );
-        run_iptables(
-            &["-I", "FORWARD", "-d", &guest_ip, "-j", "ACCEPT"],
-            "FORWARD accept to invariant sandbox address",
-        );
-        run_iptables(
-            &["-I", "FORWARD", "-s", &guest_ip, "-j", "ACCEPT"],
-            "FORWARD accept from invariant sandbox address",
-        );
+        for chain in [
+            SANDBOX_ALLOW_CHAIN,
+            SANDBOX_INPUT_CHAIN,
+            SANDBOX_EGRESS_CHAIN,
+        ] {
+            let _ = run_init_cmd(
+                "/sbin/iptables",
+                &["-w", "2", "-N", chain],
+                "create sandbox chain",
+                Duration::from_secs(5),
+            );
+            run_iptables(&["-w", "2", "-F", chain], "flush sandbox chain");
+        }
 
-        // Insert DROP first so the gateway ACCEPT lands above it.
+        for spec in baseline_input_rules() {
+            let mut args = vec!["-w", "2", "-A", SANDBOX_INPUT_CHAIN];
+            args.extend(spec.iter().map(String::as_str));
+            run_iptables(&args, "populate ARCBOX-SANDBOX-INPUT");
+        }
+        for spec in baseline_egress_rules(subnet, &docker_cidr) {
+            let mut args = vec!["-w", "2", "-A", SANDBOX_EGRESS_CHAIN];
+            args.extend(spec.iter().map(String::as_str));
+            run_iptables(&args, "populate ARCBOX-SANDBOX-EGRESS");
+        }
+
+        ensure_iptables_jump(&["INPUT", "-i", "vmtap+", "-j", SANDBOX_INPUT_CHAIN]);
+        ensure_iptables_jump(&[
+            "FORWARD", "!", "-i", "vmtap+", "-o", "vmtap+", "-j", "ACCEPT",
+        ]);
+        ensure_iptables_jump(&["FORWARD", "-i", "vmtap+", "-j", SANDBOX_EGRESS_CHAIN]);
+
+        // Keep mangle PREROUTING sandbox-to-sandbox pool isolation ahead of per-TAP MARK rules.
         let gateway = format!("{}/32", config.runtime.network.gateway);
-        run_iptables(
-            &[
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-i",
-                "vmtap+",
-                "-d",
-                subnet,
-                "-j",
-                "DROP",
-            ],
-            "isolate sandbox-to-sandbox pool traffic",
+        ensure_iptables_table_jump(
+            "mangle",
+            &["PREROUTING", "-i", "vmtap+", "-d", subnet, "-j", "DROP"],
         );
-        run_iptables(
-            &[
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-i",
-                "vmtap+",
-                "-d",
-                &gateway,
-                "-j",
-                "ACCEPT",
-            ],
-            "allow sandbox traffic to the pool gateway",
+        ensure_iptables_table_jump(
+            "mangle",
+            &["PREROUTING", "-i", "vmtap+", "-d", &gateway, "-j", "ACCEPT"],
         );
 
-        tracing::info!(subnet, "sandbox forwarding rules installed");
+        install_sandbox_ipv6_drops();
+        tracing::info!(subnet, docker_cidr, "sandbox isolation chains installed");
+    }
+
+    fn ensure_iptables_jump(chain_and_spec: &[&str]) {
+        ensure_iptables_table_jump("filter", chain_and_spec);
+    }
+
+    fn ensure_iptables_table_jump(table: &str, chain_and_spec: &[&str]) {
+        let mut check = vec!["-w", "2", "-t", table, "-C"];
+        check.extend_from_slice(chain_and_spec);
+        if run_init_cmd(
+            "/sbin/iptables",
+            &check,
+            "check sandbox jump",
+            Duration::from_secs(5),
+        ) {
+            return;
+        }
+        let mut insert = vec!["-w", "2", "-t", table, "-I"];
+        insert.extend_from_slice(chain_and_spec);
+        run_iptables(&insert, "insert sandbox jump");
+    }
+
+    fn install_sandbox_ipv6_drops() {
+        let Some(ip6tables) = ["/sbin/ip6tables", "/usr/sbin/ip6tables"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        for rule in [
+            &["INPUT", "-i", "vmtap+", "-j", "DROP"][..],
+            &["FORWARD", "-i", "vmtap+", "-j", "DROP"][..],
+            &["FORWARD", "-o", "vmtap+", "-j", "DROP"][..],
+        ] {
+            let mut check = vec!["-w", "2", "-C"];
+            check.extend_from_slice(rule);
+            if !run_init_cmd(
+                ip6tables,
+                &check,
+                "check ip6tables vmtap drop",
+                Duration::from_secs(5),
+            ) {
+                let mut insert = vec!["-w", "2", "-I"];
+                insert.extend_from_slice(rule);
+                run_init_cmd(
+                    ip6tables,
+                    &insert,
+                    "insert ip6tables vmtap drop",
+                    Duration::from_secs(5),
+                );
+            }
+        }
     }
 
     /// Run an iptables command, logging on failure.
