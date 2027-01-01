@@ -98,6 +98,10 @@ impl VirtioNet {
     /// from vmnet, and standard MTU frames all fit comfortably.
     pub const RX_SCRATCH_SIZE: usize = 65536;
 
+    /// Maximum per-chain TX byte budget (`64 KiB + virtio_net_hdr` + margin).
+    /// Prevents a malicious guest descriptor chain from allocating unbounded memory.
+    pub const MAX_TX_CHAIN_BYTES: usize = 65_600;
+
     /// Ethernet (14) + IPv4 (20) + TCP (20) header length.
     const ETH_IP_TCP_HDR_LEN: u16 = 54;
 

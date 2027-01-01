@@ -132,6 +132,9 @@ pub struct VirtioBalloon {
 impl VirtioBalloon {
     /// VirtIO 1.0 feature — required.
     pub const FEATURE_VERSION_1: u64 = 1 << virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
+    /// Maximum per-chain PFN payload size (`1 MiB`, 262,144 PFNs = 1 GiB per chain).
+    /// Bounds host allocation on inflate/deflate descriptor chains.
+    pub const MAX_PFN_CHAIN_BYTES: usize = 1024 * 1024;
 
     /// Creates a new balloon device in the reset state, releasing pages
     /// with [`MadviseReleaser`].
@@ -302,6 +305,24 @@ impl VirtioDevice for VirtioBalloon {
 
         let mut completions = Vec::new();
         while let Some(chain) = queue.pop_avail() {
+            if queue_idx == QUEUE_INFLATE || queue_idx == QUEUE_DEFLATE {
+                let pfn_bytes_total = chain
+                    .descriptors
+                    .iter()
+                    .filter(|d| !d.is_write())
+                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+                if pfn_bytes_total.is_none_or(|n| n > Self::MAX_PFN_CHAIN_BYTES) {
+                    tracing::warn!(
+                        "virtio-balloon: PFN chain {} exceeds max byte budget ({} bytes), skipping",
+                        chain.head_idx,
+                        Self::MAX_PFN_CHAIN_BYTES,
+                    );
+                    queue.push_used(chain.head_idx, 0);
+                    completions.push((chain.head_idx, 0));
+                    continue;
+                }
+            }
+
             let mut chain_pages_handled = 0u32;
             for desc in &chain.descriptors {
                 match queue_idx {
@@ -791,6 +812,34 @@ mod tests {
     fn advertises_reporting_feature() {
         let b = VirtioBalloon::new();
         assert!(b.features() & VIRTIO_BALLOON_F_REPORTING != 0);
+    }
+
+    #[test]
+    fn inflate_rejects_oversized_pfn_chain_while_completing_descriptor() {
+        let mut ram = TestRam::new(GPA_BASE);
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let mut b = VirtioBalloon::with_releaser(Box::new(std::sync::Arc::clone(&recorder)));
+        b.ack_features(b.features());
+        let cfg = ram.cfg();
+
+        // Single read-only descriptor exceeding MAX_PFN_CHAIN_BYTES (1 MiB) and
+        // a second chain overflowing usize/u32 addition across two descriptors.
+        ram.write_desc(
+            0,
+            GPA_BASE + DATA_OFF,
+            (VirtioBalloon::MAX_PFN_CHAIN_BYTES + 4) as u32,
+            0,
+            0,
+        );
+        ram.write_desc(1, GPA_BASE + DATA_OFF, u32::MAX, 1, 2); // F_NEXT = 1
+        ram.write_desc(2, GPA_BASE + DATA_OFF, u32::MAX, 0, 0);
+        ram.publish_avail(0, 0);
+        ram.publish_avail(1, 1);
+
+        let completions = b.process_queue(QUEUE_INFLATE, &ram.writer(), &cfg).unwrap();
+        assert_eq!(completions, vec![(0, 0), (1, 0)]);
+        assert_eq!(ram.used_idx(), 2);
+        assert!(recorder.0.lock().unwrap().is_empty());
     }
 
     #[test]

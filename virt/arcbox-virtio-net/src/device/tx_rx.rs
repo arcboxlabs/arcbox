@@ -68,13 +68,29 @@ impl VirtioNet {
                 .ok_or_else(|| VirtioError::NotReady("TX queue not ready".into()))?;
 
             while let Some((head_idx, chain)) = queue.pop_avail() {
-                let mut data = Vec::new();
+                let descs: Vec<_> = chain.copied().collect();
+                let total_bytes = descs
+                    .iter()
+                    .filter(|d| !d.is_write_only())
+                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+                let Some(total_bytes) = total_bytes.filter(|&n| n <= Self::MAX_TX_CHAIN_BYTES)
+                else {
+                    tracing::warn!(
+                        "VirtioNet TX: chain {} exceeds max byte budget ({} bytes), dropping",
+                        head_idx,
+                        Self::MAX_TX_CHAIN_BYTES,
+                    );
+                    tx_data.push((head_idx, Vec::new()));
+                    continue;
+                };
 
-                for desc in chain {
+                let mut data = Vec::with_capacity(total_bytes);
+                for desc in descs {
                     if !desc.is_write_only() {
                         let start = desc.addr as usize;
-                        let end = start + desc.len as usize;
-                        if end <= memory.len() {
+                        if let Some(end) = start.checked_add(desc.len as usize)
+                            && end <= memory.len()
+                        {
                             data.extend_from_slice(&memory[start..end]);
                         }
                     }
@@ -86,6 +102,10 @@ impl VirtioNet {
 
         let mut completed = Vec::new();
         for (head_idx, data) in tx_data {
+            if data.is_empty() {
+                completed.push((head_idx, 0));
+                continue;
+            }
             let len = data.len() as u32;
             self.handle_tx(&data)?;
             completed.push((head_idx, len));

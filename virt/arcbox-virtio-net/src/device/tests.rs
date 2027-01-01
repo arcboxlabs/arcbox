@@ -766,3 +766,24 @@ fn poll_rx_oob_descriptor_poisons_chain() {
         "nothing may be scattered past the refused descriptor"
     );
 }
+
+#[test]
+fn tx_queue_drops_oversized_chain_without_allocating() {
+    use arcbox_virtio_core::queue::Descriptor;
+    let mut net = VirtioNet::with_loopback();
+    net.activate().unwrap();
+    let q = net.tx_queue.as_mut().unwrap();
+    q.set_descriptor(
+        0,
+        Descriptor {
+            addr: 0,
+            len: (VirtioNet::MAX_TX_CHAIN_BYTES + 1) as u32,
+            flags: 0,
+            next: 0,
+        },
+    )
+    .unwrap();
+    q.add_avail(0).unwrap();
+    let completed = net.process_tx_queue(&[0u8; 64]).unwrap();
+    assert_eq!(completed, vec![(0, 0)]);
+}

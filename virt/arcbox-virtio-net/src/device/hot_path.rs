@@ -48,8 +48,24 @@ impl VirtioNet {
         loop {
             let mut completions = Vec::new();
             while let Some(chain) = queue.pop_avail() {
+                let total_bytes = chain
+                    .descriptors
+                    .iter()
+                    .filter(|d| !d.is_write())
+                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+                let Some(total_bytes) = total_bytes.filter(|&n| n <= Self::MAX_TX_CHAIN_BYTES)
+                else {
+                    tracing::warn!(
+                        "VirtioNet TX: chain {} exceeds max byte budget ({} bytes), dropping",
+                        chain.head_idx,
+                        Self::MAX_TX_CHAIN_BYTES,
+                    );
+                    completions.push((chain.head_idx, 0));
+                    continue;
+                };
+
                 // TX descriptors are read-only (guest → host data).
-                let mut packet_data = Vec::new();
+                let mut packet_data = Vec::with_capacity(total_bytes);
                 for desc in &chain.descriptors {
                     if !desc.is_write() {
                         if let Some(data) = queue.mem().slice(desc.addr as usize, desc.len as usize)
