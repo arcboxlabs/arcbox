@@ -89,9 +89,13 @@ pub const FILE_EVENT: u8 = 0x34;
 /// Maximum total file size for file I/O operations (256 MiB).
 pub const MAX_FILE_SIZE: usize = 256 * 1024 * 1024;
 
-// Machine-readable errno prefixes on `FILE_ERR` payloads for the path
-// verbs. The remainder of the payload is the affected path; the host maps
-// each prefix onto a typed error.
+/// Preferred streaming chunk size (64 KiB) for bounded-memory file read/write
+/// loops over vsock.
+pub const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+// Machine-readable errno prefixes on `FILE_ERR` payloads. The remainder of
+// the payload names the affected path or limit violation; the host maps each
+// prefix onto a typed error.
 
 /// `FILE_ERR` prefix: the path does not exist.
 pub const ERR_NOT_FOUND: &str = "ENOENT: ";
@@ -99,6 +103,11 @@ pub const ERR_NOT_FOUND: &str = "ENOENT: ";
 pub const ERR_NOT_A_DIRECTORY: &str = "ENOTDIR: ";
 /// `FILE_ERR` prefix: a non-recursive remove hit a non-empty directory.
 pub const ERR_NOT_EMPTY: &str = "ENOTEMPTY: ";
+/// `FILE_ERR` prefix: invalid input (e.g. reading or overwriting a
+/// non-regular file such as a device node, FIFO, socket, or directory).
+pub const ERR_INVALID_INPUT: &str = "EINVAL: ";
+/// `FILE_ERR` prefix: the file exceeds [`MAX_FILE_SIZE`].
+pub const ERR_FILE_TOO_LARGE: &str = "EFBIG: ";
 
 // `FileStatDto.kind` vocabulary.
 
@@ -213,4 +222,53 @@ pub struct FsEventDto {
     /// New path for a rename, empty otherwise.
     #[serde(default)]
     pub renamed_to: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_stream_chunk_size_fits_wire_and_file_caps() {
+        assert_eq!(FILE_STREAM_CHUNK_SIZE, 64 * 1024);
+        const {
+            assert!(FILE_STREAM_CHUNK_SIZE <= crate::exec::MAX_FRAME_SIZE);
+            assert!(FILE_STREAM_CHUNK_SIZE <= MAX_FILE_SIZE);
+        }
+        assert_eq!(MAX_FILE_SIZE % FILE_STREAM_CHUNK_SIZE, 0);
+    }
+
+    #[test]
+    fn file_err_prefixes_are_distinct_and_strip_cleanly() {
+        let prefixes = [
+            ERR_NOT_FOUND,
+            ERR_NOT_A_DIRECTORY,
+            ERR_NOT_EMPTY,
+            ERR_INVALID_INPUT,
+            ERR_FILE_TOO_LARGE,
+        ];
+        for (i, lhs) in prefixes.iter().enumerate() {
+            assert!(lhs.ends_with(": "), "prefix {lhs:?} must end with ': '");
+            for (j, rhs) in prefixes.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        !lhs.starts_with(rhs),
+                        "prefix {lhs:?} collides with {rhs:?}"
+                    );
+                }
+            }
+        }
+
+        let non_regular = format!("{ERR_INVALID_INPUT}/dev/zero: not a regular file");
+        assert_eq!(
+            non_regular.strip_prefix(ERR_INVALID_INPUT),
+            Some("/dev/zero: not a regular file")
+        );
+
+        let too_large = format!("{ERR_FILE_TOO_LARGE}/tmp/huge.bin exceeds {MAX_FILE_SIZE} bytes");
+        assert_eq!(
+            too_large.strip_prefix(ERR_FILE_TOO_LARGE),
+            Some("/tmp/huge.bin exceeds 268435456 bytes")
+        );
+    }
 }
