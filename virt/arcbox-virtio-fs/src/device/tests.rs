@@ -545,3 +545,125 @@ fn hv_queue_refuses_requests_longer_than_a_full_write() {
     );
     assert_eq!(getattr(MAX_REQUEST_SIZE + 1), (-libc::EINVAL, 0));
 }
+
+#[test]
+fn hiprio_queue0_forgets_multi_queue_cursors_truncated_len_and_event_idx() {
+    use arcbox_virtio_core::QueueConfig;
+
+    struct Handler(Arc<AtomicUsize>);
+    impl FuseRequestHandler for Handler {
+        fn handle_request(&self, request: &[u8]) -> Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let opcode = u32::from_le_bytes(request[4..8].try_into().unwrap());
+            let unique = u64::from_le_bytes(request[8..16].try_into().unwrap());
+            if opcode == 2 {
+                // FUSE_FORGET: no reply body.
+                return Ok(Vec::new());
+            }
+            Ok(FuseResponse::new(unique, vec![0xAB; 64]).into_data())
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let config = FsConfig {
+        shared_dir: "/tmp".to_string(),
+        num_queues: 2,
+        ..Default::default()
+    };
+    let mut fs = VirtioFs::with_handler(config, Arc::new(Handler(Arc::clone(&calls))));
+    assert_ne!(
+        fs.features() & arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX,
+        0,
+        "VIRTIO_F_EVENT_IDX must be advertised"
+    );
+    fs.ack_features(VirtioFs::FEATURE_VERSION_1 | arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX);
+
+    let mut init = vec![0u8; 56];
+    init[4..8].copy_from_slice(&VirtioFs::FUSE_INIT.to_le_bytes());
+    init[40..44].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+    init[44..48].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+    fs.process_request(&init).unwrap();
+
+    let mut mem = vec![0u8; 0x20000];
+    let mk_ring = |base: usize| QueueConfig {
+        desc_addr: base as u64,
+        avail_addr: (base + 0x200) as u64,
+        used_addr: (base + 0x400) as u64,
+        size: 4,
+        ready: true,
+        gpa_base: 0,
+    };
+    let q0 = mk_ring(0x1000);
+    let q1 = mk_ring(0x2000);
+    let q2 = mk_ring(0x3000);
+
+    // 1. Queue 0 (VQ_HIPRIO): read-only FUSE_FORGET (opcode 2), no writable desc.
+    let forget_req = 0x8000usize;
+    mem[forget_req..forget_req + 4].copy_from_slice(&48u32.to_le_bytes());
+    mem[forget_req + 4..forget_req + 8].copy_from_slice(&2u32.to_le_bytes());
+    mem[forget_req + 8..forget_req + 16].copy_from_slice(&77u64.to_le_bytes());
+    mem[0x1000..0x1008].copy_from_slice(&(forget_req as u64).to_le_bytes());
+    mem[0x1008..0x100c].copy_from_slice(&48u32.to_le_bytes());
+    mem[0x1202..0x1204].copy_from_slice(&1u16.to_le_bytes());
+
+    // 2. Queue 1: 80-byte response (16 hdr + 64 body) into a 24-byte buffer -> actual 24B!
+    // Set used_event = 0 so EVENT_IDX requests an interrupt on the first completion.
+    let req1 = 0x9000usize;
+    let rep1 = 0x9400usize;
+    mem[req1..req1 + 4].copy_from_slice(&40u32.to_le_bytes());
+    mem[req1 + 4..req1 + 8].copy_from_slice(&3u32.to_le_bytes());
+    mem[req1 + 8..req1 + 16].copy_from_slice(&88u64.to_le_bytes());
+    mem[0x2000..0x2008].copy_from_slice(&(req1 as u64).to_le_bytes());
+    mem[0x2008..0x200c].copy_from_slice(&40u32.to_le_bytes());
+    mem[0x200c..0x200e].copy_from_slice(&flags::NEXT.to_le_bytes());
+    mem[0x200e..0x2010].copy_from_slice(&1u16.to_le_bytes());
+    mem[0x2010..0x2018].copy_from_slice(&(rep1 as u64).to_le_bytes());
+    mem[0x2018..0x201c].copy_from_slice(&24u32.to_le_bytes());
+    mem[0x201c..0x201e].copy_from_slice(&flags::WRITE.to_le_bytes());
+    mem[0x2202..0x2204].copy_from_slice(&1u16.to_le_bytes());
+
+    // 3. Queue 2: independent cursor must still start at 0 even after Queue 1 advanced!
+    // Set used_event = 99 so EVENT_IDX suppresses the interrupt.
+    let req2 = 0xa000usize;
+    let rep2 = 0xa400usize;
+    mem[req2..req2 + 4].copy_from_slice(&40u32.to_le_bytes());
+    mem[req2 + 4..req2 + 8].copy_from_slice(&3u32.to_le_bytes());
+    mem[req2 + 8..req2 + 16].copy_from_slice(&99u64.to_le_bytes());
+    mem[0x3000..0x3008].copy_from_slice(&(req2 as u64).to_le_bytes());
+    mem[0x3008..0x300c].copy_from_slice(&40u32.to_le_bytes());
+    mem[0x300c..0x300e].copy_from_slice(&flags::NEXT.to_le_bytes());
+    mem[0x300e..0x3010].copy_from_slice(&1u16.to_le_bytes());
+    mem[0x3010..0x3018].copy_from_slice(&(rep2 as u64).to_le_bytes());
+    mem[0x3018..0x301c].copy_from_slice(&128u32.to_le_bytes());
+    mem[0x301c..0x301e].copy_from_slice(&flags::WRITE.to_le_bytes());
+    mem[0x3202..0x3204].copy_from_slice(&1u16.to_le_bytes());
+    let q2_used_event = 0x3200 + 4 + 4 * 2;
+    mem[q2_used_event..q2_used_event + 2].copy_from_slice(&99u16.to_le_bytes());
+
+    // SAFETY: `mem` outlives `writer` and is not mutated concurrently.
+    let writer = unsafe { arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) };
+
+    let (c0, n0) = fs.process_split_queue(0, &writer, &q0).unwrap();
+    assert_eq!(c0, vec![(0, 0)], "VQ_HIPRIO FORGET consumed with 0 bytes");
+    assert!(n0);
+    assert_eq!(u16::from_le_bytes([mem[0x1402], mem[0x1403]]), 1);
+
+    let (c1, n1) = fs.process_split_queue(1, &writer, &q1).unwrap();
+    assert_eq!(
+        c1,
+        vec![(0, 24)],
+        "used.len must match actual written bytes"
+    );
+    assert!(n1);
+    let q1_avail_event = 0x2400 + 4 + 4 * 8;
+    assert_eq!(
+        u16::from_le_bytes([mem[q1_avail_event], mem[q1_avail_event + 1]]),
+        1,
+        "avail_event published when EVENT_IDX negotiated"
+    );
+
+    let (c2, n2) = fs.process_split_queue(2, &writer, &q2).unwrap();
+    assert_eq!(c2, vec![(0, 80)], "queue 2 cursor isolated from queue 1");
+    assert!(!n2, "EVENT_IDX suppresses notify when used_event is far");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

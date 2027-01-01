@@ -57,8 +57,9 @@ pub struct VirtioFs {
     request_queues: Vec<VirtQueue>,
     /// Whether the device is activated.
     activated: bool,
-    /// Last processed avail index for request queue 1 (guest-memory path).
-    last_avail_idx_q1: u16,
+    /// Per-queue last processed avail index (indexed by `queue_idx`, `0..=num_queues`).
+    /// `None` seeds from `queue.used_idx()` on first access (including after restore).
+    last_avail_idx: Vec<Option<u16>>,
 }
 
 impl VirtioFs {
@@ -78,13 +79,13 @@ impl VirtioFs {
     pub fn new(config: FsConfig) -> Self {
         Self {
             config,
-            features: Self::FEATURE_VERSION_1,
+            features: Self::FEATURE_VERSION_1 | arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX,
             acked_features: 0,
             session: FuseSession::new(),
             handler: None,
             request_queues: Vec::new(),
             activated: false,
-            last_avail_idx_q1: 0,
+            last_avail_idx: Vec::new(),
         }
     }
 
@@ -93,13 +94,13 @@ impl VirtioFs {
     pub fn with_handler(config: FsConfig, handler: Arc<dyn FuseRequestHandler>) -> Self {
         Self {
             config,
-            features: Self::FEATURE_VERSION_1,
+            features: Self::FEATURE_VERSION_1 | arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX,
             acked_features: 0,
             session: FuseSession::new(),
             handler: Some(handler),
             request_queues: Vec::new(),
             activated: false,
-            last_avail_idx_q1: 0,
+            last_avail_idx: Vec::new(),
         }
     }
 
