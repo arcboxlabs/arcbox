@@ -347,13 +347,15 @@ impl HvMachine {
 
             let fs_dev = arcbox_virtio::fs::VirtioFs::with_handler(fs_config, handler);
             let name = format!("virtiofs-{}", dir.tag);
-            let (fs_device_id, _fs_arc) = device_manager.register_virtio_device(
+            let (fs_device_id, fs_arc) = device_manager.register_virtio_device(
                 DeviceType::VirtioFs,
                 name,
                 fs_dev,
                 &mut memory_manager,
                 &irq_chip,
             )?;
+            self.hv_fs_devices
+                .push((fs_device_id, dir.tag.clone(), fs_arc));
 
             // Configure per-device SHM region (non-overlapping DAX window slice).
             if let Some(dev) = device_manager.get_registered_device(fs_device_id) {

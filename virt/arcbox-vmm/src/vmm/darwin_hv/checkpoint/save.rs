@@ -78,9 +78,11 @@ impl HvMachine {
             .ok_or_else(|| VmmError::invalid_state("device manager not started"))?;
         self.io_running.store(false, Ordering::SeqCst);
         dm.clear_blk_workers();
+        dm.clear_fs_workers();
         let workers = self
             .hv_blk_worker_threads
             .drain(..)
+            .chain(self.hv_fs_worker_threads.drain(..))
             .chain(dm.take_net_rx_worker_handle())
             .chain(self.hv_vsock_worker.take())
             .chain(self.hv_console_worker.take());

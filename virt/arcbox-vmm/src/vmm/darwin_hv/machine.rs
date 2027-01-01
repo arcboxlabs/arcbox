@@ -103,6 +103,14 @@ pub struct HvMachine {
     pub(super) hv_blk_devices: Vec<(crate::device::DeviceId, i32, u32, u64, bool, String, u16)>,
     /// Block I/O worker thread handles for join on shutdown.
     pub(super) hv_blk_worker_threads: Vec<std::thread::JoinHandle<()>>,
+    /// VirtioFS device info captured during initialize for async worker spawn.
+    pub(super) hv_fs_devices: Vec<(
+        crate::device::DeviceId,
+        String,
+        std::sync::Arc<std::sync::Mutex<arcbox_virtio::fs::VirtioFs>>,
+    )>,
+    /// VirtioFS async worker thread handles for join on shutdown / checkpoint.
+    pub(super) hv_fs_worker_threads: Vec<std::thread::JoinHandle<()>>,
     /// HVC fast path: the block devices by device index. Shared with vCPU threads.
     pub(super) hvc_blk_fds: HvcBlkTable,
     /// Per-VirtioFS-share DAX mappers (concrete type).
@@ -220,6 +228,8 @@ impl HvMachine {
             hv_bridge_net_fd: None,
             hv_blk_devices: Vec::new(),
             hv_blk_worker_threads: Vec::new(),
+            hv_fs_devices: Vec::new(),
+            hv_fs_worker_threads: Vec::new(),
             hvc_blk_fds: Arc::new(Vec::new()),
             hv_dax_mappers: Vec::new(),
             hv_balloon: None,

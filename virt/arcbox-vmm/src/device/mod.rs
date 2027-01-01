@@ -22,6 +22,7 @@ mod checksum;
 mod completion;
 mod debug;
 mod dispatch;
+pub(crate) mod fs_worker;
 mod mmio_state;
 pub(crate) mod net_worker;
 mod poll;
@@ -174,6 +175,8 @@ pub struct DeviceManager {
     /// `blk_io_worker_loop` return `Err(RecvError)` and the worker thread
     /// exit promptly — see ABX-364.
     blk_workers: Mutex<HashMap<DeviceId, crate::blk_worker::BlkWorkerHandle>>,
+    /// Per-VirtioFS-share async worker handles so FUSE I/O runs off vCPU threads.
+    fs_workers: Mutex<HashMap<DeviceId, fs_worker::FsWorkerHandle>>,
     /// Network RX worker lifecycle (resource collection + spawn + join).
     net_rx_worker: net_worker::NetRxWorkerSlot,
 }
@@ -227,6 +230,7 @@ impl DeviceManager {
             console: None,
             debug_console_socket: None,
             blk_workers: Mutex::new(HashMap::new()),
+            fs_workers: Mutex::new(HashMap::new()),
             net_rx_worker: net_worker::NetRxWorkerSlot::new(),
         }
     }
@@ -525,6 +529,25 @@ impl DeviceManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// Registers an async VirtioFS worker handle for `device_id`.
+    pub(crate) fn set_fs_worker(&self, device_id: DeviceId, handle: fs_worker::FsWorkerHandle) {
+        self.fs_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(device_id, handle);
+    }
+
+    /// Signals and drops all async VirtioFS worker handles so their threads exit.
+    pub fn clear_fs_workers(&self) {
+        let mut map = self
+            .fs_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in map.drain() {
+            handle.shutdown();
+        }
     }
 
     /// Stores the hooks that the net-io worker thread needs for interrupt

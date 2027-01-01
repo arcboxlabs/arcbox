@@ -188,6 +188,44 @@ impl HvMachine {
                     );
                 }
             }
+
+            // Spawn async VirtioFS worker threads (one per shared directory) so
+            // FUSE operations never execute synchronously on a vCPU thread.
+            if let Some(guest_mem) = dm.guest_memory() {
+                let irq_cb = dm.irq_callback_clone().unwrap_or_else(|| {
+                    Arc::new(|_: crate::irq::Irq, _: bool| -> crate::error::Result<()> { Ok(()) })
+                });
+                let fs_infos = std::mem::take(&mut self.hv_fs_devices)
+                    .into_iter()
+                    .filter_map(|(dev_id, tag, fs_arc)| {
+                        let dev = dm.get_registered_device(dev_id)?;
+                        let irq = dev.info.irq?;
+                        let mmio_state = dev.mmio_state.as_ref()?.clone();
+                        Some((dev_id, tag, fs_arc, irq, mmio_state))
+                    })
+                    .collect::<Vec<_>>();
+
+                for (dev_id, tag, fs_arc, irq, mmio_state) in fs_infos {
+                    let completion =
+                        crate::device::IoCompletion::new(mmio_state.clone(), irq, irq_cb.clone());
+                    match crate::device::fs_worker::spawn_fs_worker(
+                        tag.clone(),
+                        fs_arc,
+                        mmio_state,
+                        Arc::clone(&guest_mem),
+                        completion,
+                        self.io_running.clone(),
+                    ) {
+                        Ok((handle, join)) => {
+                            dm.set_fs_worker(dev_id, handle);
+                            self.hv_fs_worker_threads.push(join);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn hv-virtiofs-{tag}: {e}");
+                        }
+                    }
+                }
+            }
         }
 
         // Wire net-io worker hooks before the Arc is shared.
@@ -435,6 +473,7 @@ impl HvMachine {
         // reference. ABX-364.
         if let Some(ref dm) = self.hv_device_manager {
             dm.clear_blk_workers();
+            dm.clear_fs_workers();
         }
 
         // Drive every vCPU thread to exit. `hv_vcpus_exit` needs a concrete
@@ -521,6 +560,12 @@ impl HvMachine {
         for t in self.hv_blk_worker_threads.drain(..) {
             if let Err(e) = t.join() {
                 tracing::warn!("blk worker thread join failed: {e:?}");
+            }
+        }
+
+        for t in self.hv_fs_worker_threads.drain(..) {
+            if let Err(e) = t.join() {
+                tracing::warn!("virtiofs worker thread join failed: {e:?}");
             }
         }
 
