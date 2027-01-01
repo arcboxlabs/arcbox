@@ -376,7 +376,7 @@ mod tests {
         // SAFETY: `sp[0]` and `sp[1]` are fresh owned descriptors.
         let _host_end = unsafe { OwnedFd::from_raw_fd(sp[0]) };
         let internal_end = unsafe { OwnedFd::from_raw_fd(sp[1]) };
-        let (_id, injected_rx) =
+        let (_id, connect_rx) =
             dm.vsock_connections()
                 .lock()
                 .unwrap()
@@ -391,18 +391,28 @@ mod tests {
         let handle = std::thread::spawn(move || vsock_rx_worker_loop(ctx));
 
         // Initial doorbell drains nothing because TRANSPORT_RESET is still pending.
-        assert!(injected_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(writer.read_u16(rx_used + 2), 0);
         assert!(dm.vsock_has_pending_reset());
+        assert!(connect_rx.try_recv().is_err());
 
         // Guest refills event queue 2 avail.idx WITHOUT ringing the doorbell.
         writer.write_u16(ev_avail + 2, 2);
 
         // Worker wakes on the bounded pending-reset timeout, clears the reset,
-        // and injects OP_REQUEST.
-        injected_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("worker must clear pending_reset and inject OP_REQUEST without doorbell");
+        // and injects OP_REQUEST into RX queue 0.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while writer.read_u16(rx_used + 2) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            writer.read_u16(rx_used + 2),
+            1,
+            "worker must clear pending_reset and inject OP_REQUEST without doorbell"
+        );
         assert!(!dm.vsock_has_pending_reset());
+        // Handshake receiver remains pending until OP_RESPONSE / OP_RST arrives.
+        assert!(connect_rx.try_recv().is_err());
 
         running.store(false, Ordering::SeqCst);
         dm.wake_vsock_rx();

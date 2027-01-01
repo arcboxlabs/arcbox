@@ -169,7 +169,7 @@ impl VirtioVsock {
             if avail_idx == used_idx {
                 let has_pending = conns
                     .lock()
-                    .map(|mgr| !mgr.backend_rxq.is_empty())
+                    .map(|mgr| mgr.has_pending_rx())
                     .unwrap_or(false);
                 if has_pending {
                     if event_idx {
@@ -185,6 +185,21 @@ impl VirtioVsock {
                     rxq_starved = true;
                 }
                 break;
+            }
+
+            // Drain stateless control replies (e.g. OP_RST for unhandled guest
+            // OP_REQUEST) ahead of stream data.
+            if let Some(ctrl_hdr) = conns
+                .lock()
+                .ok()
+                .and_then(|mut mgr| mgr.pop_control_packet())
+            {
+                let packet = ctrl_hdr.to_bytes().to_vec();
+                if Self::write_to_rx_descriptor(&mem_arc, rx_qcfg, &packet).is_some() {
+                    injected = true;
+                    wrote_any = true;
+                }
+                continue;
             }
 
             let conn_id = {
@@ -422,26 +437,12 @@ impl VirtioVsock {
             // Write the packet into an available RX descriptor.
             let written = Self::write_to_rx_descriptor(&mem_arc, rx_qcfg, &packet);
 
-            if let Some(n) = written {
+            if written.is_some() {
                 // Consuming a chain advances the used ring — even a zero-length
                 // completion of an unusable chain — so the guest must be
                 // interrupted to reclaim the descriptor.
                 injected = true;
                 wrote_any = true;
-
-                // Fire injected_notify only when the packet actually landed:
-                // a REQUEST op unblocks a daemon-side connect waiting in
-                // `connect_vsock_hv`. A zero-length completion delivered
-                // nothing, so it must not signal delivery.
-                if n > 0 {
-                    if let Ok(mut mgr) = conns.lock() {
-                        if let Some(conn) = mgr.get_mut(&conn_id) {
-                            if let Some(tx) = conn.injected_notify.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                }
             }
 
             // If the connection still has pending ops, re-push it.
@@ -502,7 +503,7 @@ impl VirtioVsock {
                         for id in ids {
                             mgr.backend_rxq.push_back(id);
                         }
-                        if !mgr.backend_rxq.is_empty() {
+                        if mgr.has_pending_rx() {
                             if event_idx {
                                 let used_now = mem_arc.read_u16(rx_used_gpa + 2);
                                 let mut rx_queue = arcbox_virtio_core::SplitQueue::from_borrowed(

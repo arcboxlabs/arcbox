@@ -429,3 +429,25 @@ fn rw_parked_on_empty_window_returns_when_the_peer_opens_it() {
     mgr.update_peer_credit(id.guest_port, id.host_port, 8192, 16384);
     assert_eq!(mgr.backend_rxq.pop_front(), Some(id));
 }
+
+#[test]
+fn connect_notify_distinguishes_connected_refused_and_closed() {
+    let mut mgr = VsockConnectionManager::new();
+    let (_, i1) = make_socketpair();
+    let (_, i2) = make_socketpair();
+    let (_, i3) = make_socketpair();
+
+    let (id1, rx1) = mgr.allocate(52, 3, i1);
+    let (id2, rx2) = mgr.allocate(52, 3, i2);
+    let (_id3, rx3) = mgr.allocate(52, 3, i3);
+
+    mgr.mark_connected(id1.guest_port, id1.host_port);
+    assert_eq!(rx1.try_recv().unwrap(), ConnectResult::Connected);
+
+    mgr.remove_connection(id2.guest_port, id2.host_port);
+    assert_eq!(rx2.try_recv().unwrap(), ConnectResult::Refused);
+
+    mgr.close();
+    assert_eq!(rx3.try_recv().unwrap(), ConnectResult::Closed);
+    assert!(mgr.is_closed());
+}

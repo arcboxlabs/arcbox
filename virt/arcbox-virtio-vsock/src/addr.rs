@@ -78,6 +78,19 @@ pub trait VsockHostConnections: Send + Sync {
     fn handle_shutdown(&mut self, guest_port: u32, host_port: u32, _flags: u32) {
         self.remove_connection(guest_port, host_port);
     }
+
+    /// Rejects an unhandled guest-initiated `OP_REQUEST` by queuing a
+    /// stateless `OP_RST` reply back to the guest so Linux does not stall for
+    /// `VSOCK_DEFAULT_CONNECT_TIMEOUT` (2.0 s).
+    fn reject_guest_request(
+        &mut self,
+        _guest_cid: u64,
+        _guest_port: u32,
+        _host_cid: u64,
+        _host_port: u32,
+        _socket_type: u16,
+    ) {
+    }
 }
 
 #[cfg(test)]

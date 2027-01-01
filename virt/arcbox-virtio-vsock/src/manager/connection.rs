@@ -38,6 +38,19 @@ pub const VSOCK_SHUTDOWN_F_SEND: u32 = 1 << 1;
 /// Mask of both shutdown flags — equivalent to `RST` when set.
 pub const VSOCK_SHUTDOWN_F_BOTH: u32 = VSOCK_SHUTDOWN_F_RECEIVE | VSOCK_SHUTDOWN_F_SEND;
 
+/// Outcome of a host-initiated vsock connection handshake (`OP_REQUEST`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectResult {
+    /// Guest accepted the connection (`OP_RESPONSE`).
+    Connected,
+    /// Guest refused or reset the connection before completing the handshake
+    /// (`OP_RST` or `OP_SHUTDOWN` while connecting).
+    Refused,
+    /// Connection was closed on the host side before the guest answered
+    /// (for example, VM shutdown or device reset).
+    Closed,
+}
+
 /// A single host↔guest vsock connection.
 ///
 /// Owns the internal end of the socketpair. When this entry is removed from
@@ -50,11 +63,10 @@ pub const VSOCK_SHUTDOWN_F_BOTH: u32 = VSOCK_SHUTDOWN_F_RECEIVE | VSOCK_SHUTDOWN
 pub struct VsockConnection {
     pub id: VsockConnectionId,
     pub internal_fd: OwnedFd,
-    /// Fired by vCPU thread's poll_vsock_rx after OP_REQUEST is written to
-    /// guest memory. The daemon blocks on this before returning the fd —
-    /// guarantees the guest will see the OP_REQUEST and respond (RST or
-    /// RESPONSE) so the daemon's read won't hang indefinitely.
-    pub injected_notify: Option<std::sync::mpsc::Sender<()>>,
+    /// Fired when the guest completes (`OP_RESPONSE` → `Connected`) or
+    /// rejects (`OP_RST` → `Refused`) the host-initiated handshake, or when
+    /// the host tears the connection down before a reply (`Closed`).
+    pub connect_notify: Option<std::sync::mpsc::Sender<ConnectResult>>,
     pub guest_cid: u64,
 
     /// Whether the connection handshake is complete.
@@ -104,14 +116,14 @@ impl VsockConnection {
         id: VsockConnectionId,
         guest_cid: u64,
         fd: OwnedFd,
-        injected_notify: std::sync::mpsc::Sender<()>,
+        connect_notify: std::sync::mpsc::Sender<ConnectResult>,
     ) -> Self {
         let mut conn = Self {
             id,
             internal_fd: fd,
             guest_cid,
             connect: false,
-            injected_notify: Some(injected_notify),
+            connect_notify: Some(connect_notify),
             rx_queue: RxOps::default(),
             fwd_cnt: Wrapping(0),
             last_fwd_cnt: Wrapping(0),

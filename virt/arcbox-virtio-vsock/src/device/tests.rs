@@ -1599,3 +1599,85 @@ fn event_idx_starved_rx_arms_avail_event_at_nonzero_cursor_and_wakes_on_tx_queue
         cursor + 2
     );
 }
+
+/// Guest-initiated `OP_REQUEST` to an unhandled host port (such as vm-agent's
+/// `signal_ready()` dial to host port 51 when no host listener is registered)
+/// must receive an immediate `OP_RST` instead of stalling Linux's 2.0 s
+/// `VSOCK_DEFAULT_CONNECT_TIMEOUT`.
+#[test]
+fn unhandled_guest_op_request_replies_with_op_rst() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut memory = vec![0u8; 0x40000];
+    let mut rx_ring = RxRing::layout(&mut memory);
+    rx_ring.post(&mut memory, 4);
+
+    let tx_q_size = 16usize;
+    let (tx_desc, tx_avail, tx_used) = setup_virtqueue_layout(&mut memory, 0x6000, tx_q_size);
+    let tx_cfg = QueueConfig {
+        desc_addr: tx_desc as u64,
+        avail_addr: tx_avail as u64,
+        used_addr: tx_used as u64,
+        size: tx_q_size as u16,
+        ready: true,
+        gpa_base: 0,
+    };
+
+    let mut vsock = VirtioVsock::new(VsockConfig::default());
+    // SAFETY: `memory` outlives `vsock` and is only mutated between calls.
+    let mem =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0) };
+    vsock.bind_ctx(arcbox_virtio_core::DeviceCtx {
+        mem: Arc::new(mem),
+        raise_irq: Arc::new(|_| {}),
+    });
+    let mgr = Arc::new(Mutex::new(manager::VsockConnectionManager::new()));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    mgr.lock().unwrap().set_doorbell(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    vsock.bind_connection_manager(Arc::clone(&mgr));
+
+    // Guest dials host port 51 from ephemeral guest port 41234.
+    let req = VsockHeader::new(
+        VsockAddr::new(3, 41_234),
+        VsockAddr::host(51),
+        VsockOp::Request,
+    );
+    let tx_buf = 0x20000usize;
+    memory[tx_buf..tx_buf + VsockHeader::SIZE].copy_from_slice(&req.to_bytes());
+    write_descriptor(
+        &mut memory,
+        tx_desc,
+        0,
+        tx_buf as u64,
+        VsockHeader::SIZE as u32,
+        0,
+        0,
+    );
+    avail_ring_push(&mut memory, tx_avail, tx_q_size, 0);
+
+    // TX queue processing queues the stateless OP_RST and rings the doorbell.
+    // SAFETY: `memory` outlives `tx_writer` and is only accessed by `process_queue`.
+    let tx_writer =
+        unsafe { arcbox_virtio_core::GuestMemWriter::new(memory.as_mut_ptr(), memory.len(), 0) };
+    let done =
+        <VirtioVsock as VirtioDevice>::process_queue(&mut vsock, 1, &tx_writer, &tx_cfg).unwrap();
+    assert_eq!(done.len(), 1);
+    assert!(mgr.lock().unwrap().is_empty(), "must not allocate a conn");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "OP_RST must ring doorbell");
+
+    // Next RX round injects the OP_RST with swapped endpoints.
+    let round = vsock.poll_rx_injection(&rx_ring.config(), None, false);
+    assert!(round.wrote && round.raise);
+    let pkts = rx_ring.completed(&memory);
+    assert_eq!(pkts.len(), 1);
+    let (rst, payload) = &pkts[0];
+    assert_eq!(payload.as_slice(), []);
+    assert_eq!(rst.operation(), Some(VsockOp::Rst));
+    assert_eq!({ rst.src_cid }, VirtioVsock::HOST_CID);
+    assert_eq!({ rst.src_port }, 51);
+    assert_eq!({ rst.dst_cid }, 3);
+    assert_eq!({ rst.dst_port }, 41_234);
+}

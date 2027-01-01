@@ -23,8 +23,8 @@ mod ops;
 mod tests;
 
 pub use connection::{
-    CREDIT_UPDATE_THRESHOLD, TX_BUFFER_SIZE, VSOCK_SHUTDOWN_F_BOTH, VSOCK_SHUTDOWN_F_RECEIVE,
-    VSOCK_SHUTDOWN_F_SEND, VsockConnection, VsockConnectionId,
+    CREDIT_UPDATE_THRESHOLD, ConnectResult, TX_BUFFER_SIZE, VSOCK_SHUTDOWN_F_BOTH,
+    VSOCK_SHUTDOWN_F_RECEIVE, VSOCK_SHUTDOWN_F_SEND, VsockConnection, VsockConnectionId,
 };
 pub use host_socket::{host_socketpair, relocate_daemon_end};
 pub use ops::RxOps;
@@ -33,6 +33,8 @@ use std::collections::{HashMap, VecDeque};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::protocol::VsockHeader;
 
 /// Wakeup hook invoked when host→guest RX work appears from outside the
 /// injection driver (new connection, handshake completion, credit grants).
@@ -52,6 +54,9 @@ pub struct VsockConnectionManager {
     /// FIFO of connection IDs with pending RX operations.
     /// Consumed by `poll_vsock_rx` → `recv_pkt`.
     pub backend_rxq: VecDeque<VsockConnectionId>,
+    /// Bounded FIFO of stateless host→guest control packets (such as `OP_RST`
+    /// replies rejecting unhandled guest `OP_REQUEST`s).
+    pending_control: VecDeque<VsockHeader>,
     /// Monotonically increasing counter for ephemeral host port allocation.
     next_host_port: AtomicU32,
     /// Rung when RX work appears from producer paths (allocate, handshake
@@ -67,12 +72,16 @@ pub struct VsockConnectionManager {
 impl VsockConnectionManager {
     /// Starting ephemeral port. Each connection gets the next value.
     const EPHEMERAL_PORT_BASE: u32 = 50_000;
+    /// Upper bound on queued stateless control replies so a hostile guest
+    /// flooding `OP_REQUEST` without posting RX descriptors cannot OOM the host.
+    const MAX_PENDING_CONTROL_PACKETS: usize = 256;
 
     /// Creates a new empty connection manager.
     pub fn new() -> Self {
         Self {
             connections: HashMap::new(),
             backend_rxq: VecDeque::new(),
+            pending_control: VecDeque::new(),
             next_host_port: AtomicU32::new(Self::EPHEMERAL_PORT_BASE),
             doorbell: None,
             closed: false,
@@ -109,28 +118,20 @@ impl VsockConnectionManager {
         self.ring_doorbell();
     }
 
-    /// Allocates a new connection to `guest_port`, returning a unique ID.
+    /// Allocates a new connection to `guest_port`, returning its ID and a
+    /// handshake receiver that yields [`ConnectResult::Connected`] on guest
+    /// `OP_RESPONSE`, [`ConnectResult::Refused`] on guest `OP_RST`, or
+    /// [`ConnectResult::Closed`] if the VMM tears down the connection first.
     ///
-    /// The `internal_fd` is the internal end of a socketpair; the external
-    /// end was returned to the daemon caller. Ownership of `internal_fd`
-    /// transfers to the manager — it will be closed automatically when the
-    /// connection is removed.
-    ///
-    /// Enqueues `RxOps::REQUEST` and pushes to `backend_rxq` so the next
-    /// `poll_vsock_rx` sends OP_REQUEST to the guest.
-    /// Allocates a new connection to `guest_port`, returning the ID and a
-    /// receiver that signals when the connection is established (OP_RESPONSE)
-    /// or rejected (OP_RST). The daemon should wait on this receiver before
-    /// using the socketpair for data transfer.
-    /// Allocates a new connection. Returns the ID and a receiver that fires
-    /// when the vCPU thread has injected the OP_REQUEST into guest memory.
-    /// The daemon MUST wait on this receiver before using the fd.
+    /// Ownership of `internal_fd` transfers to the manager and closes
+    /// automatically when the connection is removed. Enqueues `RxOps::REQUEST`,
+    /// pushes to `backend_rxq`, and rings the worker doorbell.
     pub fn allocate(
         &mut self,
         guest_port: u32,
         guest_cid: u64,
         internal_fd: OwnedFd,
-    ) -> (VsockConnectionId, std::sync::mpsc::Receiver<()>) {
+    ) -> (VsockConnectionId, std::sync::mpsc::Receiver<ConnectResult>) {
         let host_port = self.next_host_port.fetch_add(1, Ordering::Relaxed);
         let id = VsockConnectionId {
             host_port,
@@ -189,17 +190,42 @@ impl VsockConnectionManager {
         }
     }
 
-    /// Removes a connection and closes its fd.
-    pub fn remove(&mut self, id: &VsockConnectionId) {
-        if let Some(mut conn) = self.connections.remove(id) {
-            // Best-effort: notify the receiver (if still alive) that this
-            // connection is being torn down.
-            if let Some(tx) = conn.injected_notify.take() {
-                let _ = tx.send(());
+    /// Enqueues a stateless control packet (such as an `OP_RST` reply) to be
+    /// injected on the next RX round and wakes the injection worker.
+    pub fn enqueue_control_packet(&mut self, hdr: VsockHeader) {
+        if self.pending_control.len() >= Self::MAX_PENDING_CONTROL_PACKETS {
+            tracing::warn!(
+                "VsockConnectionManager: pending_control queue full ({}), dropping packet",
+                Self::MAX_PENDING_CONTROL_PACKETS,
+            );
+            return;
+        }
+        self.pending_control.push_back(hdr);
+        self.ring_doorbell();
+    }
+
+    /// Pops the next stateless control packet ready for RX injection.
+    pub fn pop_control_packet(&mut self) -> Option<VsockHeader> {
+        self.pending_control.pop_front()
+    }
+
+    /// Returns `true` if any host→guest packet is queued (either per-connection
+    /// RX ops or stateless control replies).
+    #[must_use]
+    pub fn has_pending_rx(&self) -> bool {
+        !self.backend_rxq.is_empty() || !self.pending_control.is_empty()
+    }
+
+    /// Removes a connection, closes its fd, and signals any pending handshake
+    /// waiter with `result`.
+    pub(super) fn remove_with_result(&mut self, id: VsockConnectionId, result: ConnectResult) {
+        if let Some(mut conn) = self.connections.remove(&id) {
+            if let Some(tx) = conn.connect_notify.take() {
+                let _ = tx.send(result);
             }
             // OwnedFd dropped here, closing the socketpair.
             // Remove from backend_rxq too.
-            self.backend_rxq.retain(|qid| qid != id);
+            self.backend_rxq.retain(|qid| *qid != id);
             self.ring_doorbell();
             tracing::debug!(
                 "VsockConnectionManager: removed connection guest_port={} host_port={} — fd closed",
@@ -209,6 +235,11 @@ impl VsockConnectionManager {
         }
     }
 
+    /// Removes a connection and closes its fd (host-initiated teardown).
+    pub fn remove(&mut self, id: &VsockConnectionId) {
+        self.remove_with_result(*id, ConnectResult::Closed);
+    }
+
     /// Removes every connection, closing each internal fd so the daemon side
     /// reads EOF. Host ports keep counting up.
     pub fn remove_all(&mut self) {
@@ -216,6 +247,7 @@ impl VsockConnectionManager {
         for id in ids {
             self.remove(&id);
         }
+        self.pending_control.clear();
     }
 
     /// Removes every connection for good: the device behind the manager is

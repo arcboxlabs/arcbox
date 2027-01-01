@@ -372,15 +372,20 @@ impl VirtioVsock {
         let fwd_cnt = { hdr.fwd_cnt };
         let flags = { hdr.flags };
 
+        let socket_type = { hdr.socket_type };
+
         match hdr.operation() {
             Some(VsockOp::Request) => {
                 tracing::debug!(
-                    "Vsock TX: OP_REQUEST src={}:{} dst={}:{}",
+                    "Vsock TX: unhandled guest OP_REQUEST src={}:{} dst={}:{} — replying OP_RST",
                     src_cid,
                     src_port,
                     dst_cid,
                     dst_port,
                 );
+                if let Some(conns) = connections {
+                    conns.reject_guest_request(src_cid, src_port, dst_cid, dst_port, socket_type);
+                }
             }
             Some(VsockOp::Response) => {
                 // Guest accepted a host-initiated connection.

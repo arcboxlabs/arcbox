@@ -1,9 +1,10 @@
 use std::os::unix::io::{AsRawFd, RawFd};
 
-use crate::VsockHostConnections;
+use crate::addr::{VsockAddr, VsockHostConnections};
+use crate::protocol::{VsockHeader, VsockOp};
 
 use super::{
-    RxOps, VSOCK_SHUTDOWN_F_BOTH, VSOCK_SHUTDOWN_F_RECEIVE, VSOCK_SHUTDOWN_F_SEND,
+    ConnectResult, RxOps, VSOCK_SHUTDOWN_F_BOTH, VSOCK_SHUTDOWN_F_RECEIVE, VSOCK_SHUTDOWN_F_SEND,
     VsockConnectionId, VsockConnectionManager,
 };
 
@@ -26,6 +27,9 @@ impl VsockHostConnections for VsockConnectionManager {
         };
         if let Some(conn) = self.connections.get_mut(&id) {
             conn.connect = true;
+            if let Some(tx) = conn.connect_notify.take() {
+                let _ = tx.send(ConnectResult::Connected);
+            }
             // The daemon may already have written request data into the
             // socketpair while the handshake was in flight; wake the
             // injection driver so it starts watching this fd now.
@@ -46,7 +50,7 @@ impl VsockHostConnections for VsockConnectionManager {
             host_port,
             guest_port,
         };
-        self.remove(&id);
+        self.remove_with_result(id, ConnectResult::Refused);
     }
 
     fn update_peer_credit(
@@ -151,5 +155,22 @@ impl VsockHostConnections for VsockConnectionManager {
                 }
             }
         }
+    }
+
+    fn reject_guest_request(
+        &mut self,
+        guest_cid: u64,
+        guest_port: u32,
+        host_cid: u64,
+        host_port: u32,
+        socket_type: u16,
+    ) {
+        let mut rst = VsockHeader::new(
+            VsockAddr::new(host_cid, host_port),
+            VsockAddr::new(guest_cid, guest_port),
+            VsockOp::Rst,
+        );
+        rst.socket_type = socket_type;
+        self.enqueue_control_packet(rst);
     }
 }

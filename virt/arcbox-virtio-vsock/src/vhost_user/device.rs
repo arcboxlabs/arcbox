@@ -134,7 +134,7 @@ impl VsockDevice {
         }
         // Work stuck on a missing buffer waits for the guest's next RX kick,
         // which the re-arm asks for; a buffer posted meanwhile means go on.
-        let starved = !lock(&self.connections).backend_rxq.is_empty();
+        let starved = lock(&self.connections).has_pending_rx();
         let posted = rx.queue_mut().is_some_and(|q| q.enable_notification());
         if starved && !posted {
             tracing::debug!("vhost-user vsock RX: no guest buffer; parked until the guest posts");
