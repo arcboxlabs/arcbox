@@ -39,9 +39,32 @@ pub struct PromotedSnapshot {
     pub artifact_bytes: u64,
 }
 
+fn validate_template_name_id(name: &str) -> Result<()> {
+    crate::template_catalog::validate_template_name(name)?;
+    arcbox_snapshot::validate_snapshot_id(name)?;
+    Ok(())
+}
+
+fn validate_template_version_id(version: &str) -> Result<()> {
+    crate::template_catalog::validate_template_version(version)?;
+    arcbox_snapshot::validate_snapshot_id(version)?;
+    Ok(())
+}
+
+fn validate_template_reference_ids(reference: &str) -> Result<()> {
+    match reference.split_once(':') {
+        None => validate_template_name_id(reference),
+        Some((name, version)) => {
+            validate_template_name_id(name)?;
+            validate_template_version_id(version)
+        }
+    }
+}
+
 impl ComputerManager {
     /// Resolve a `name[:version]` catalog reference.
     pub fn get_template(&self, reference: &str) -> Result<ResolvedTemplate> {
+        validate_template_reference_ids(reference)?;
         self.templates.resolve(reference).map_err(Into::into)
     }
 
@@ -58,6 +81,16 @@ impl ComputerManager {
         name: &str,
         entry: TemplateEntry,
     ) -> Result<TemplateEntry> {
+        validate_template_name_id(name)?;
+        if !entry.version.is_empty() {
+            validate_template_version_id(&entry.version)?;
+        }
+        if let Some(ref warm) = entry.warm {
+            arcbox_snapshot::validate_snapshot_id(&warm.snapshot_id)?;
+            let warm_meta = self.snapshots.restore(&warm.snapshot_id)?;
+            self.snapshots
+                .validate_vmstate_path(&warm_meta.vmstate_path)?;
+        }
         let outcome = self.templates.put_draft(name, entry)?;
         self.delete_released_snapshots(&outcome.released).await;
         info!(template = name, digest = %outcome.entry.digest, "template draft registered");
@@ -68,6 +101,8 @@ impl ComputerManager {
     /// exclusively-owned artifacts when an idempotent re-publish collapses a
     /// same-digest rebuild.
     pub async fn publish_template(&self, name: &str, version: &str) -> Result<TemplateEntry> {
+        validate_template_name_id(name)?;
+        validate_template_version_id(version)?;
         let outcome = self.templates.publish(name, version)?;
         self.delete_released_snapshots(&outcome.released).await;
         Ok(outcome.entry)
@@ -79,6 +114,7 @@ impl ComputerManager {
     /// [`Self::pinned_rootfs_paths`] stops reporting them.
     pub async fn delete_template(&self, reference: &str) -> Result<()> {
         self.check_reconcile()?;
+        validate_template_reference_ids(reference)?;
         let released = self.templates.delete(reference)?;
         self.delete_released_snapshots(&released).await;
         info!(template = reference, "template deleted");
@@ -101,8 +137,10 @@ impl ComputerManager {
         template_name: &str,
     ) -> Result<PromotedSnapshot> {
         self.check_reconcile()?;
-        crate::template_catalog::validate_template_name(template_name)?;
-        let source = self.snapshots.find_by_id(source_snapshot_id)?;
+        arcbox_snapshot::validate_snapshot_id(source_snapshot_id)?;
+        validate_template_name_id(template_name)?;
+        let source = self.snapshots.restore(source_snapshot_id)?;
+        let source_dir = self.snapshots.validate_vmstate_path(&source.vmstate_path)?;
         if source.name.as_deref() == Some(super::pause::PAUSE_SNAPSHOT_NAME) {
             return Err(ComputerError::FailedPrecondition(format!(
                 "snapshot {source_snapshot_id} is the internal pause checkpoint of a \
@@ -122,15 +160,16 @@ impl ComputerManager {
             ))
         })?;
 
-        let pending = self.snapshots.begin(&format!("template-{template_name}"))?;
+        let pending_owner = format!("template-{template_name}");
+        arcbox_snapshot::validate_snapshot_id(&pending_owner)?;
+        let pending = self.snapshots.begin(&pending_owner)?;
         let staging = pending.dir();
-        let source_dir = source.vmstate_path.parent().ok_or_else(|| {
-            ComputerError::Snapshot(format!("snapshot {source_snapshot_id} is in no directory"))
-        })?;
         let mut artifact_bytes = 0;
-        for file in arcbox_snapshot::snapshot::image_files(source_dir).map_err(ComputerError::Io)? {
+        for file in
+            arcbox_snapshot::snapshot::image_files(&source_dir).map_err(ComputerError::Io)?
+        {
             let relative = file
-                .strip_prefix(source_dir)
+                .strip_prefix(&source_dir)
                 .expect("image files are under the image");
             let target = staging.join(relative);
             if let Some(parent) = target.parent() {
@@ -175,6 +214,7 @@ impl ComputerManager {
         rootfs_path: &str,
         defaults: &TemplateDefaultsSpec,
     ) -> Result<PrewarmOutcome> {
+        validate_template_name_id(name)?;
         if self.config.firecracker.jailer.is_none() {
             return Err(ComputerError::FailedPrecondition(
                 "prewarm requires jailer mode (snapshot restore does)".into(),
@@ -299,6 +339,9 @@ impl ComputerManager {
     /// registration failed — without it the copy would sit as a
     /// (recoverable) orphan until an operator noticed the log line.
     pub async fn discard_promoted_snapshot(&self, snapshot_id: &str) {
+        if arcbox_snapshot::validate_snapshot_id(snapshot_id).is_err() {
+            return;
+        }
         self.delete_released_snapshots(&ReleasedArtifacts {
             snapshot_ids: vec![snapshot_id.to_owned()],
         })
@@ -592,5 +635,81 @@ mod tests {
             "snapshot must be reclaimed"
         );
         assert!(m.get_template("code").is_err());
+    }
+
+    #[tokio::test]
+    async fn template_entry_points_reject_traversal_ids_and_symlink_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path()).await;
+        let catalog = SnapshotCatalog::new(dir.path().to_str().unwrap());
+
+        let pending = catalog.begin("box-valid").unwrap();
+        std::fs::write(pending.dir().join("vmstate"), b"vmstate").unwrap();
+        let source = pending
+            .commit(crate::snapshot::SnapshotDraft {
+                name: Some("snap".into()),
+                labels: HashMap::new(),
+                snapshot_type: crate::config::SnapshotType::Full,
+                parent_id: None,
+                kernel_path: Some("/kernel".into()),
+                rootfs_path: Some("/cache/rootfs-tpl.ext4".into()),
+                net_invariant: true,
+                geometry: Some(crate::snapshot::SnapshotGeometry {
+                    vcpus: 2,
+                    memory_mib: 512,
+                }),
+                format: crate::sandbox::checkpoint::CHECKPOINT_FORMAT.to_owned(),
+            })
+            .unwrap();
+
+        // Snapshot IDs and template names/versions with traversal or leading dots fail.
+        for bad_snap in ["", ".", "..", ".partial", "../escape", "a/b"] {
+            assert!(
+                m.promote_snapshot_to_template(bad_snap, "code")
+                    .await
+                    .is_err(),
+                "must reject snapshot id {bad_snap:?}"
+            );
+        }
+        for bad_name in ["", ".", "..", ".hidden", "../escape", "a/b"] {
+            assert!(
+                m.promote_snapshot_to_template(&source.id, bad_name)
+                    .await
+                    .is_err(),
+                "must reject template name {bad_name:?}"
+            );
+            assert!(m.get_template(bad_name).is_err());
+            assert!(m.delete_template(bad_name).await.is_err());
+        }
+
+        m.register_template_draft("code", entry_with_warm(&source.id))
+            .await
+            .unwrap();
+        for bad_version in ["", ".", "..", ".draft", "../v1", "v1/v2"] {
+            assert!(
+                m.publish_template("code", bad_version).await.is_err(),
+                "must reject version {bad_version:?}"
+            );
+            assert!(m.get_template(&format!("code:{bad_version}")).is_err());
+            assert!(
+                m.delete_template(&format!("code:{bad_version}"))
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Replace `vmstate` inside the snapshot directory with a symlink pointing outside
+        // the catalog root and verify promotion refuses to clone it.
+        let outside = tempfile::tempdir().unwrap();
+        let leaked = outside.path().join("secret");
+        std::fs::write(&leaked, b"TOP-SECRET").unwrap();
+        std::fs::remove_file(&source.vmstate_path).unwrap();
+        std::os::unix::fs::symlink(&leaked, &source.vmstate_path).unwrap();
+        assert!(
+            m.promote_snapshot_to_template(&source.id, "escaped")
+                .await
+                .is_err(),
+            "promotion must reject symlinked vmstate_path escaping SnapshotCatalog"
+        );
     }
 }

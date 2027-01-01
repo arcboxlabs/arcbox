@@ -164,6 +164,7 @@ impl ComputerManager {
         // (create_dir_all / copy / remove_dir_all) — validate it too, or a
         // `../` id would traverse out of the snapshots directory.
         super::validate_id("snapshot id", &request.snapshot_id)?;
+        arcbox_snapshot::validate_snapshot_id(&request.snapshot_id)?;
 
         // Phase clocks for the completion log: restore latency is a product
         // metric (CORE-75) and the breakdown is what makes a regression
@@ -178,7 +179,7 @@ impl ComputerManager {
 
         // Resolve read-only prerequisites before claiming durable ownership.
         // Once the intent exists, every failure goes through rollback.
-        let snap_meta = self.snapshots.find_by_id(&request.snapshot_id)?;
+        let snap_meta = self.snapshots.restore(&request.snapshot_id)?;
         // A pause checkpoint pairs with its sandbox's retained disk overlay;
         // cloning it with a fresh overlay would silently discard that disk
         // state. Resume is the only consumer (CORE-21).
@@ -442,6 +443,7 @@ impl ComputerManager {
     /// only recovery path, since `list_checkpoints` hides it and
     /// `delete_template` answers `TemplateNotFound`.
     pub async fn delete_checkpoint(&self, snapshot_id: &str) -> Result<()> {
+        arcbox_snapshot::validate_snapshot_id(snapshot_id)?;
         let meta = self.snapshots.find_by_id(snapshot_id)?;
         if meta.name.as_deref() == Some(super::pause::PAUSE_SNAPSHOT_NAME) {
             return Err(ComputerError::WrongState {
