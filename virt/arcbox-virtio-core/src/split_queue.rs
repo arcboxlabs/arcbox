@@ -103,22 +103,21 @@ impl<M: Deref<Target = GuestMemWriter>> Iterator for ChainIter<'_, M> {
     }
 }
 
-/// Reads a little-endian `u16` at `base_gpa + byte_offset` with checked GPA
-/// arithmetic. Returns `None` on overflow or out-of-bounds GPA.
+/// Atomically reads a little-endian `u16` at `base_gpa + byte_offset` with
+/// checked GPA arithmetic. Returns `None` on overflow or out-of-bounds GPA.
 fn read_ring_u16(mem: &GuestMemWriter, base_gpa: u64, byte_offset: u64) -> Option<u16> {
     let gpa = usize::try_from(base_gpa.checked_add(byte_offset)?).ok()?;
-    let bytes = mem.slice(gpa, 2)?;
-    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    mem.load_u16(gpa, Ordering::Acquire)
 }
 
-/// Writes a little-endian `u16` at `base_gpa + byte_offset` with checked GPA
-/// arithmetic. No-op on overflow or out-of-bounds GPA.
+/// Atomically writes a little-endian `u16` at `base_gpa + byte_offset` with
+/// checked GPA arithmetic. No-op on overflow or out-of-bounds GPA.
 fn write_ring_u16(mem: &GuestMemWriter, base_gpa: u64, byte_offset: u64, val: u16) {
     if let Some(gpa) = base_gpa
         .checked_add(byte_offset)
         .and_then(|g| usize::try_from(g).ok())
     {
-        mem.write_u16(gpa, val);
+        mem.store_u16(gpa, val, Ordering::Release);
     }
 }
 
