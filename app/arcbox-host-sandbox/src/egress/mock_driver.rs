@@ -7,6 +7,7 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +22,9 @@ use arcbox_hv_driver::{EgressPolicy as HvEgressPolicy, HvDriver};
 use arcbox_vm_driver::net::NetworkIdentity;
 use arcbox_vm_driver::{
     Adopt, AfterCheckpoint, Checkpoint, CheckpointFormat, CheckpointImage, CheckpointOptions,
-    DriverCapabilities, ExitStatus, IsolationSpec, Prepare, PreparedVm, RestoreSpec, ShutdownMode,
-    VmDriver, VmEvent, VmHandle, VmId, VmRecord, VmSpec, VmState,
+    DriverCapabilities, Error, ExitStatus, IsolationSpec, MacAddr, NicAttachment, NicSpec, Prepare,
+    PreparedVm, RestoreSpec, ShutdownMode, VmDriver, VmEvent, VmHandle, VmId, VmRecord, VmSpec,
+    VmState,
 };
 use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc};
@@ -34,6 +36,96 @@ pub(super) struct ObservedLaunch {
     pub net_policy: HostNetEgressPolicy,
     pub hv_policy: Option<HvEgressPolicy>,
     pub vz_datapath_active: bool,
+    pub nics: Vec<NicSpec>,
+}
+
+const SAVED_NICS_FILE: &str = "nics.txt";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedNic {
+    id: String,
+    mac: MacAddr,
+    attachment_kind: String,
+}
+
+fn attachment_kind(attachment: &NicAttachment) -> &'static str {
+    match attachment {
+        NicAttachment::FileHandle { .. } => "file_handle",
+        NicAttachment::UserNat => "user_nat",
+        NicAttachment::HostNat => "host_nat",
+        NicAttachment::Tap { .. } => "tap",
+        _ => "other",
+    }
+}
+
+fn write_saved_nics(dir: &Path, nics: &[NicSpec]) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    let text = nics.iter().fold(String::new(), |mut acc, n| {
+        let _ = writeln!(
+            acc,
+            "{}\t{}\t{}",
+            n.id,
+            n.mac,
+            attachment_kind(&n.attachment)
+        );
+        acc
+    });
+    std::fs::write(dir.join(SAVED_NICS_FILE), text)
+}
+
+fn read_saved_nics(dir: &Path) -> std::io::Result<Vec<SavedNic>> {
+    std::fs::read_to_string(dir.join(SAVED_NICS_FILE))?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            let [id, mac, attachment_kind] = parts.as_slice() else {
+                return Err(std::io::Error::other(format!("malformed nic line: {line}")));
+            };
+            let mac = mac
+                .parse::<MacAddr>()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            Ok(SavedNic {
+                id: (*id).to_owned(),
+                mac,
+                attachment_kind: (*attachment_kind).to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Validates restored NICs with the same contract the real host drivers enforce:
+/// - `vz` mirrors `arcbox_vz_driver::checkpoint::Manifest::restore_spec`:
+///   same NIC count and exact MAC equality per NIC.
+/// - `hv` mirrors `arcbox_vmm::hv_driver::render::restored_spec`:
+///   same attachment kind in bus order.
+fn validate_restore_nics(
+    driver_name: &str,
+    image: &CheckpointImage,
+    nics: &[NicSpec],
+) -> arcbox_vm_driver::Result<()> {
+    let saved = read_saved_nics(&image.dir)?;
+    if saved.len() != nics.len() {
+        return Err(Error::InvalidSpec(format!(
+            "{driver_name}: the checkpoint has {} NICs, the restore names {}",
+            saved.len(),
+            nics.len()
+        )));
+    }
+    for (old, new) in saved.iter().zip(nics) {
+        if driver_name == "vz" && old.mac != new.mac {
+            return Err(Error::InvalidSpec(format!(
+                "{driver_name}: NIC `{}` must keep the MAC {} it was checkpointed with, not {}",
+                old.id, old.mac, new.mac
+            )));
+        }
+        if driver_name == "hv" && old.attachment_kind != attachment_kind(&new.attachment) {
+            return Err(Error::InvalidSpec(format!(
+                "{driver_name}: a restore's NICs must have the checkpoint's attachments in its order"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct MockHostDriver {
@@ -45,13 +137,14 @@ pub(super) struct MockHostDriver {
 }
 
 impl MockHostDriver {
-    fn snapshot_launch(&self, id: &VmId, is_restore: bool) {
+    fn snapshot_launch(&self, id: &VmId, is_restore: bool, nics: Vec<NicSpec>) {
         self.launches.lock().unwrap().push(ObservedLaunch {
             id: id.as_str().to_owned(),
             is_restore,
             net_policy: self.network.vm_egress_policy(id),
             hv_policy: self.hv_driver.as_ref().map(|hv| hv.vm_egress_policy(id)),
             vz_datapath_active: self.network.datapath_control(id).is_some(),
+            nics,
         });
     }
 }
@@ -79,18 +172,29 @@ impl VmDriver for MockHostDriver {
         spec: VmSpec,
         runtime_dir: &Path,
     ) -> arcbox_vm_driver::Result<Box<dyn VmHandle>> {
-        self.snapshot_launch(&spec.id, false);
-        Ok(Box::new(MockVmHandle::new(spec.id, self.name, runtime_dir)))
+        self.snapshot_launch(&spec.id, false, spec.nics.clone());
+        Ok(Box::new(MockVmHandle::new(
+            spec.id,
+            self.name,
+            runtime_dir,
+            spec.nics,
+        )))
     }
 
     async fn restore(
         &self,
-        _image: &CheckpointImage,
+        image: &CheckpointImage,
         spec: RestoreSpec,
         runtime_dir: &Path,
     ) -> arcbox_vm_driver::Result<Box<dyn VmHandle>> {
-        self.snapshot_launch(&spec.id, true);
-        Ok(Box::new(MockVmHandle::new(spec.id, self.name, runtime_dir)))
+        validate_restore_nics(self.name, image, &spec.nics)?;
+        self.snapshot_launch(&spec.id, true, spec.nics.clone());
+        Ok(Box::new(MockVmHandle::new(
+            spec.id,
+            self.name,
+            runtime_dir,
+            spec.nics,
+        )))
     }
 
     fn adopt(&self) -> Option<&dyn Adopt> {
@@ -131,13 +235,14 @@ struct MockPreparedVm {
 }
 
 impl MockPreparedVm {
-    fn record_launch(&self, id: &VmId, is_restore: bool) {
+    fn record_launch(&self, id: &VmId, is_restore: bool, nics: Vec<NicSpec>) {
         self.launches.lock().unwrap().push(ObservedLaunch {
             id: id.as_str().to_owned(),
             is_restore,
             net_policy: self.network.vm_egress_policy(id),
             hv_policy: self.hv_driver.as_ref().map(|hv| hv.vm_egress_policy(id)),
             vz_datapath_active: self.network.datapath_control(id).is_some(),
+            nics,
         });
     }
 }
@@ -162,24 +267,27 @@ impl PreparedVm for MockPreparedVm {
     }
 
     async fn boot(&self, spec: VmSpec) -> arcbox_vm_driver::Result<Box<dyn VmHandle>> {
-        self.record_launch(&spec.id, false);
+        self.record_launch(&spec.id, false, spec.nics.clone());
         Ok(Box::new(MockVmHandle::new(
             spec.id,
             self.driver_name,
             &self.runtime_dir,
+            spec.nics,
         )))
     }
 
     async fn restore(
         &self,
-        _image: &CheckpointImage,
+        image: &CheckpointImage,
         spec: RestoreSpec,
     ) -> arcbox_vm_driver::Result<Box<dyn VmHandle>> {
-        self.record_launch(&spec.id, true);
+        validate_restore_nics(self.driver_name, image, &spec.nics)?;
+        self.record_launch(&spec.id, true, spec.nics.clone());
         Ok(Box::new(MockVmHandle::new(
             spec.id,
             self.driver_name,
             &self.runtime_dir,
+            spec.nics,
         )))
     }
 
@@ -192,17 +300,19 @@ struct MockVmHandle {
     id: VmId,
     driver_name: &'static str,
     runtime_dir: PathBuf,
+    nics: Vec<NicSpec>,
     state: Mutex<VmState>,
     events: broadcast::Sender<VmEvent>,
 }
 
 impl MockVmHandle {
-    fn new(id: VmId, driver_name: &'static str, runtime_dir: &Path) -> Self {
+    fn new(id: VmId, driver_name: &'static str, runtime_dir: &Path, nics: Vec<NicSpec>) -> Self {
         let (events, _) = broadcast::channel(4);
         Self {
             id,
             driver_name,
             runtime_dir: runtime_dir.to_path_buf(),
+            nics,
             state: Mutex::new(VmState::Running),
             events,
         }
@@ -254,6 +364,7 @@ impl Checkpoint for MockVmHandle {
         std::fs::create_dir_all(dst)?;
         std::fs::write(dst.join("vmstate"), b"mock-vmstate")?;
         std::fs::write(dst.join("mem"), b"mock-mem")?;
+        write_saved_nics(dst, &self.nics)?;
         *self.state.lock().unwrap() = match opts.after {
             AfterCheckpoint::Resume => VmState::Running,
             AfterCheckpoint::HoldQuiesced => VmState::Quiesced,
@@ -266,7 +377,16 @@ impl Checkpoint for MockVmHandle {
     }
 }
 
-pub(super) struct MockAgentFactory;
+#[derive(Default)]
+pub(super) struct MockAgentFactory {
+    entropy_reseeds: Arc<AtomicUsize>,
+}
+
+impl MockAgentFactory {
+    pub(super) fn entropy_reseeds(&self) -> usize {
+        self.entropy_reseeds.load(Ordering::SeqCst)
+    }
+}
 
 #[async_trait]
 impl GuestAgentFactory for MockAgentFactory {
@@ -286,11 +406,15 @@ impl GuestAgentFactory for MockAgentFactory {
         _handle: Arc<dyn VmHandle>,
         _net: Option<&NetworkIdentity>,
     ) -> arcbox_computer_runtime::Result<Arc<dyn GuestAgent>> {
-        Ok(Arc::new(MockAgent))
+        Ok(Arc::new(MockAgent {
+            entropy_reseeds: Arc::clone(&self.entropy_reseeds),
+        }))
     }
 }
 
-struct MockAgent;
+struct MockAgent {
+    entropy_reseeds: Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl GuestAgent for MockAgent {
@@ -320,6 +444,7 @@ impl GuestAgent for MockAgent {
     }
 
     async fn sync_clock_with_entropy(&self) -> arcbox_computer_runtime::Result<ClockSync> {
+        self.entropy_reseeds.fetch_add(1, Ordering::SeqCst);
         Ok(ClockSync::Synced)
     }
 

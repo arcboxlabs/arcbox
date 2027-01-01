@@ -12,12 +12,12 @@ use arcbox_computer_runtime::{
     RestoreComputerSpec, SandboxNetworkPolicyHook, pause_reason,
 };
 use arcbox_host_net::{
-    DatapathPlacement, DatapathServices, EgressPolicy as HostNetEgressPolicy, HostNetwork, NoDns,
-    Pool,
+    DatapathPlacement, DatapathServices, EgressPolicy as HostNetEgressPolicy, GUEST_MAC,
+    HostNetwork, NoDns, Pool,
 };
 use arcbox_hv_driver::{EgressPolicy as HvEgressPolicy, HvDriver};
 use arcbox_snapshot::snapshot_cow::{CowBackend, CowManager, CowOptions};
-use arcbox_vm_driver::{VmDriver, VmId};
+use arcbox_vm_driver::{NicAttachment, VmDriver, VmId};
 
 use super::HostSandboxEgressHook;
 use super::mock_driver::{MockAgentFactory, MockHostDriver, ObservedLaunch};
@@ -30,6 +30,7 @@ struct ComposedHostHarness {
     manager: Arc<ComputerManager>,
     network: Arc<HostNetwork>,
     hv_driver: Option<Arc<HvDriver>>,
+    agents: Arc<MockAgentFactory>,
     launches: Arc<Mutex<Vec<ObservedLaunch>>>,
 }
 
@@ -81,10 +82,11 @@ impl ComposedHostHarness {
         }
         let mut cow = CowOptions::new(&root);
         cow.backend = CowBackend::Clonefile;
+        let agents = Arc::new(MockAgentFactory::default());
         let environment = NodeEnvironment {
             driver,
             network: Arc::clone(&network) as _,
-            agent: Arc::new(MockAgentFactory),
+            agent: Arc::clone(&agents) as _,
             cow_manager: Arc::new(CowManager::new(cow).unwrap()),
         }
         .with_egress_hook(egress_hook);
@@ -97,6 +99,7 @@ impl ComposedHostHarness {
             manager,
             network,
             hv_driver,
+            agents,
             launches,
         }
     }
@@ -112,6 +115,17 @@ impl ComposedHostHarness {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for {id} to reach {target:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn await_removed(&self, id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.manager.inspect_computer(&id.to_owned()).is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {id} removal"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -149,6 +163,10 @@ impl ComposedHostHarness {
         );
     }
 
+    fn launch_count(&self) -> usize {
+        self.launches.lock().unwrap().len()
+    }
+
     fn last_launch(&self, id: &str) -> ObservedLaunch {
         self.launches
             .lock()
@@ -157,6 +175,27 @@ impl ComposedHostHarness {
             .rfind(|l| l.id == id)
             .cloned()
             .unwrap_or_else(|| panic!("missing launch record for {id}"))
+    }
+
+    /// Returns the most recent launch recorded at or after `since` matching `id`
+    /// or a pre-warmed restore pool slot (`pool-*`), which HV restores may claim
+    /// when running under the default `SandboxRestricted` egress policy.
+    fn last_launch_since(&self, since: usize, backend: Backend, id: &str) -> ObservedLaunch {
+        let launches = self.launches.lock().unwrap();
+        let launch = launches[since..]
+            .iter()
+            .rfind(|l| l.id == id || (backend == Backend::Hv && l.id.starts_with("pool-")))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing launch record for {id} on {backend:?} since index {since}: {:?}",
+                    &launches[since..]
+                )
+            });
+        if backend == Backend::Vz {
+            assert_eq!(launch.id, id);
+        }
+        launch
     }
 }
 
@@ -363,6 +402,172 @@ async fn warm_template_create_restores_apply_caller_egress_overrides_on_vz_and_h
             harness.manager.remove_computer(&id, true).await.unwrap();
             harness.settle_cleanups().await;
             harness.assert_cleared(&id);
+        }
+    }
+}
+
+/// Concurrent networked clones restored from the same snapshot (origin alive,
+/// multiple sibling clones alive, clone-of-clone, and pause/resume across pool
+/// slot shifts) keep `GUEST_MAC` across every pool slot while getting distinct
+/// pool IPs, isolated VZ datapath fds, intact `SandboxRestricted` egress
+/// (`V-05`), and synchronous entropy reseeds (`V-08`).
+#[tokio::test]
+async fn concurrent_networked_clones_preserve_mac_isolation_egress_and_entropy_on_vz_and_hv() {
+    let restricted_net = HostNetEgressPolicy::sandbox_restricted();
+    let restricted_hv = HvEgressPolicy::sandbox_restricted();
+    let tap_spec = |id: &str| ComputerSpec {
+        id: Some(id.into()),
+        network: ComputerNetworkSpec {
+            mode: "tap".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let restore_req = |id: &str, snap_id: &str| RestoreComputerSpec {
+        id: Some(id.into()),
+        snapshot_id: snap_id.into(),
+        network_override: false,
+        ..Default::default()
+    };
+
+    for backend in [Backend::Vz, Backend::Hv] {
+        let harness = ComposedHostHarness::new(backend);
+
+        // 1. Boot origin on slot .2 and checkpoint while it stays alive.
+        let (orig_id, orig_ip) = harness
+            .manager
+            .create_computer(tap_spec("orig"))
+            .await
+            .unwrap();
+        harness.await_state(&orig_id, ComputerState::Ready).await;
+        assert_eq!(orig_ip, "10.200.0.2");
+        let orig_launch = harness.last_launch(&orig_id);
+        assert_eq!(orig_launch.nics[0].mac, GUEST_MAC);
+        let snap = harness
+            .manager
+            .checkpoint_computer(&orig_id, "net-snap".into(), HashMap::new())
+            .await
+            .unwrap();
+
+        // 2. Restore two concurrent clones while origin stays alive (default CLI
+        //    path: `network_override: false`). On HV, the second restore may
+        //    claim a pre-warmed `pool-*` slot whose `RestoreSpec::id` is the
+        //    slot id while still carrying `clone-2`'s activated NIC.
+        let before_c1 = harness.launch_count();
+        let (c1_id, c1_ip) = harness
+            .manager
+            .restore_computer(restore_req("clone-1", &snap.snapshot_id))
+            .await
+            .unwrap();
+        let c1_launch = harness.last_launch_since(before_c1, backend, &c1_id);
+        let before_c2 = harness.launch_count();
+        let (c2_id, c2_ip) = harness
+            .manager
+            .restore_computer(restore_req("clone-2", &snap.snapshot_id))
+            .await
+            .unwrap();
+        let c2_launch = harness.last_launch_since(before_c2, backend, &c2_id);
+        for id in [&c1_id, &c2_id] {
+            harness.await_state(id, ComputerState::Ready).await;
+            harness.assert_live_policy(id, &restricted_net, &restricted_hv);
+        }
+        assert_eq!(
+            (c1_ip.as_str(), c2_ip.as_str()),
+            ("10.200.0.3", "10.200.0.4")
+        );
+        assert_eq!(harness.agents.entropy_reseeds(), 2);
+
+        for launch in [&c1_launch, &c2_launch] {
+            assert!(launch.is_restore);
+            assert_eq!(launch.nics.len(), 1);
+            assert_eq!(launch.nics[0].mac, GUEST_MAC);
+        }
+        if backend == Backend::Vz {
+            let fds: std::collections::HashSet<_> = [&orig_launch, &c1_launch, &c2_launch]
+                .iter()
+                .map(|l| match l.nics[0].attachment {
+                    NicAttachment::FileHandle { fd } => fd,
+                    ref other => panic!("expected VZ FileHandle, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(fds.len(), 3, "each live VZ clone needs its own socketpair");
+        } else {
+            assert_eq!(c1_launch.nics[0].attachment, NicAttachment::UserNat);
+            assert_eq!(c2_launch.nics[0].attachment, NicAttachment::UserNat);
+        }
+
+        // 3. Delete origin (frees .2), restore clone-3 (reuses .2 while c1/c2 live),
+        //    and checkpoint clone-1 (.3) -> restore clone-4 (.5).
+        harness
+            .manager
+            .remove_computer(&orig_id, true)
+            .await
+            .unwrap();
+        harness.await_removed(&orig_id).await;
+        harness.settle_cleanups().await;
+
+        let before_c3 = harness.launch_count();
+        let (c3_id, c3_ip) = harness
+            .manager
+            .restore_computer(restore_req("clone-3", &snap.snapshot_id))
+            .await
+            .unwrap();
+        harness.await_state(&c3_id, ComputerState::Ready).await;
+        assert_eq!(c3_ip, "10.200.0.2");
+        let c3_launch = harness.last_launch_since(before_c3, backend, &c3_id);
+        assert!(c3_launch.is_restore);
+        assert_eq!(c3_launch.nics[0].mac, GUEST_MAC);
+
+        let c1_snap = harness
+            .manager
+            .checkpoint_computer(&c1_id, "c1-snap".into(), HashMap::new())
+            .await
+            .unwrap();
+        let before_c4 = harness.launch_count();
+        let (c4_id, c4_ip) = harness
+            .manager
+            .restore_computer(restore_req("clone-4", &c1_snap.snapshot_id))
+            .await
+            .unwrap();
+        harness.await_state(&c4_id, ComputerState::Ready).await;
+        assert_eq!(c4_ip, "10.200.0.5");
+        assert_eq!(
+            harness.last_launch_since(before_c4, backend, &c4_id).nics[0].mac,
+            GUEST_MAC
+        );
+
+        // 4. Pause clone-3 (frees .2), let another sandbox occupy .2, then resume
+        //    clone-3 onto a new pool slot: MAC remains GUEST_MAC.
+        harness.manager.pause_computer(&c3_id).await.unwrap();
+        harness.await_state(&c3_id, ComputerState::Paused).await;
+        harness.settle_cleanups().await;
+
+        let (occ_id, occ_ip) = harness
+            .manager
+            .create_computer(tap_spec("occupant"))
+            .await
+            .unwrap();
+        harness.await_state(&occ_id, ComputerState::Ready).await;
+        assert_eq!(occ_ip, "10.200.0.2");
+
+        let reseeds_before_resume = harness.agents.entropy_reseeds();
+        let c3_resumed_ip = harness
+            .manager
+            .resume_computer(&c3_id, pause_reason::RESUME)
+            .await
+            .unwrap();
+        harness.await_state(&c3_id, ComputerState::Ready).await;
+        assert_eq!(c3_resumed_ip, "10.200.0.6");
+        let c3_resumed = harness.last_launch(&c3_id);
+        assert!(c3_resumed.is_restore);
+        assert_eq!(c3_resumed.nics[0].mac, GUEST_MAC);
+        assert_eq!(harness.agents.entropy_reseeds(), reseeds_before_resume + 1);
+
+        for target in [&c1_id, &c2_id, &c3_id, &c4_id, &occ_id] {
+            harness.manager.remove_computer(target, true).await.unwrap();
+            harness.await_removed(target).await;
+            harness.settle_cleanups().await;
+            harness.assert_cleared(target);
         }
     }
 }
