@@ -6,6 +6,8 @@
 //! doorbell mask and signals a `Condvar`; the worker drains the notified
 //! queues and raises the device's GIC SPI via [`IoCompletion`].
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;

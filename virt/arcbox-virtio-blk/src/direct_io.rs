@@ -43,8 +43,10 @@ impl DirectIoBackend {
         // SAFETY: `stat` is zero-initialised plain-old-data; fstat fills it
         // in over the borrow we hand it. On error we close the fd we opened.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is live and `stat` is a writable `libc::stat`.
         let ret = unsafe { libc::fstat(fd, &mut stat) };
         if ret < 0 {
+            // SAFETY: `fd` is owned solely here and closed on initialization failure.
             unsafe { libc::close(fd) };
             return Err(std::io::Error::last_os_error());
         }
@@ -65,6 +67,18 @@ impl DirectIoBackend {
         })
     }
 
+    /// Returns the capacity in sectors.
+    #[must_use]
+    pub const fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Returns the logical block size in bytes.
+    #[must_use]
+    pub const fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
     /// Reads data at the given offset using pread.
     pub fn pread(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         // SAFETY: pread writes at most buf.len() bytes into our borrowed buffer.
@@ -73,7 +87,7 @@ impl DirectIoBackend {
                 self.fd,
                 buf.as_mut_ptr() as *mut libc::c_void,
                 buf.len(),
-                offset as libc::off_t,
+                offset.cast_signed(),
             )
         };
 
@@ -99,7 +113,7 @@ impl DirectIoBackend {
                 self.fd,
                 buf.as_ptr() as *const libc::c_void,
                 buf.len(),
-                offset as libc::off_t,
+                offset.cast_signed(),
             )
         };
 

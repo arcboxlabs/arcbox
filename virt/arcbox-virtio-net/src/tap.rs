@@ -38,12 +38,8 @@ impl TapBackend {
     pub fn new(name: Option<&str>) -> std::io::Result<Self> {
         // SAFETY: open() with a static null-terminated path string. The
         // returned fd (if non-negative) is owned by `Self` and closed in `Drop`.
-        let fd: RawFd = unsafe {
-            libc::open(
-                b"/dev/net/tun\0".as_ptr() as *const libc::c_char,
-                libc::O_RDWR | libc::O_CLOEXEC,
-            )
-        };
+        let fd: RawFd =
+            unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
 
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
@@ -76,6 +72,7 @@ impl TapBackend {
         // we close the fd we just opened.
         let ret = unsafe { libc::ioctl(fd, TUNSETIFF, &ifr) };
         if ret < 0 {
+            // SAFETY: `fd` is owned solely here and closed on initialization failure.
             unsafe { libc::close(fd) };
             return Err(std::io::Error::last_os_error());
         }
@@ -140,10 +137,7 @@ impl TapBackend {
         if status.success() {
             Ok(())
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "Failed to bring interface up",
-            ))
+            Err(std::io::Error::other("Failed to bring interface up"))
         }
     }
 
@@ -159,10 +153,7 @@ impl TapBackend {
         if status.success() {
             Ok(())
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "Failed to set IP address",
-            ))
+            Err(std::io::Error::other("Failed to set IP address"))
         }
     }
 }

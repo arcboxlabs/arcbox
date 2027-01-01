@@ -159,23 +159,23 @@ impl Vmm {
 
         #[repr(C)]
         struct SockaddrVm {
-            svm_family: libc::sa_family_t,
-            svm_reserved1: u16,
-            svm_port: u32,
-            svm_cid: u32,
-            svm_flags: u8,
-            svm_zero: [u8; 3],
+            family: libc::sa_family_t,
+            reserved1: u16,
+            port: u32,
+            cid: u32,
+            flags: u8,
+            zero: [u8; 3],
         }
 
         impl SockaddrVm {
             fn new(cid: u32, port: u32) -> Self {
                 Self {
-                    svm_family: libc::AF_VSOCK as libc::sa_family_t,
-                    svm_reserved1: 0,
-                    svm_port: port,
-                    svm_cid: cid,
-                    svm_flags: 0,
-                    svm_zero: [0; 3],
+                    family: libc::AF_VSOCK as libc::sa_family_t,
+                    reserved1: 0,
+                    port,
+                    cid,
+                    flags: 0,
+                    zero: [0; 3],
                 }
             }
         }
@@ -185,6 +185,7 @@ impl Vmm {
             .guest_cid
             .ok_or_else(|| VmmError::invalid_state("guest_cid not configured".to_string()))?;
 
+        // SAFETY: `socket` with valid `AF_VSOCK` domain and stream flags returns a fresh fd or -1.
         let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return Err(VmmError::Device(format!(
@@ -194,16 +195,18 @@ impl Vmm {
         }
 
         let sockaddr = SockaddrVm::new(guest_cid, port);
+        // SAFETY: `fd` is open and `sockaddr` is a `#[repr(C)]` `sockaddr_vm` valid for the call.
         let result = unsafe {
             libc::connect(
                 fd,
-                &sockaddr as *const SockaddrVm as *const libc::sockaddr,
+                (&raw const sockaddr).cast::<libc::sockaddr>(),
                 std::mem::size_of::<SockaddrVm>() as libc::socklen_t,
             )
         };
 
         if result < 0 {
             let err = std::io::Error::last_os_error();
+            // SAFETY: `fd` is owned solely here and closed on connect failure.
             unsafe { libc::close(fd) };
             return Err(VmmError::Device(format!("vsock connect failed: {}", err)));
         }
@@ -270,7 +273,7 @@ impl Vmm {
 
     /// Restores snapshot data to the running Linux VM.
     pub(super) fn restore_snapshot_linux(
-        &mut self,
+        &self,
         restore_data: &crate::snapshot::VmRestoreData,
     ) -> Option<Result<()>> {
         use arcbox_hypervisor::traits::{GuestMemory, VirtualMachine};
@@ -329,12 +332,14 @@ pub(super) fn map_virtio_devices_to_fdt_entries(
 
 #[cfg(target_arch = "aarch64")]
 fn build_fdt_config(config: &VmmConfig, virtio_devices: &[VirtioDeviceInfo]) -> Result<FdtConfig> {
-    let mut fdt_config = FdtConfig::default();
-    fdt_config.num_cpus = config.vcpu_count;
-    fdt_config.memory_size = config.memory_size;
-    fdt_config.memory_base = 0;
-    fdt_config.cmdline = config.kernel_cmdline.clone();
-    fdt_config.virtio_devices = map_virtio_devices_to_fdt_entries(virtio_devices);
+    let mut fdt_config = FdtConfig {
+        num_cpus: config.vcpu_count,
+        memory_size: config.memory_size,
+        memory_base: 0,
+        cmdline: config.kernel_cmdline.clone(),
+        virtio_devices: map_virtio_devices_to_fdt_entries(virtio_devices),
+        ..Default::default()
+    };
 
     if let Some(initrd) = &config.initrd_path {
         let size = std::fs::metadata(initrd)

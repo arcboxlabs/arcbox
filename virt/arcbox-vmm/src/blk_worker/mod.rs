@@ -289,13 +289,20 @@ fn process_item(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> (u16, u32) {
     (item.head_idx, total_bytes)
 }
 
-/// Executes `preadv` across `iovecs` in chunks of at most `libc::IOV_MAX`.
+/// Maximum `iovec` entries per `preadv` / `pwritev` syscall (`IOV_MAX` on
+/// macOS, kernel `UIO_MAXIOV = 1024` on Linux).
+#[cfg(target_os = "macos")]
+const MAX_IOV_SEGMENTS: usize = libc::IOV_MAX as usize;
+#[cfg(not(target_os = "macos"))]
+const MAX_IOV_SEGMENTS: usize = 1024;
+
+/// Executes `preadv` across `iovecs` in chunks of at most [`MAX_IOV_SEGMENTS`].
 fn preadv_chunked(
     raw_fd: i32,
     iovecs: &[libc::iovec],
     start_offset: u64,
 ) -> std::io::Result<usize> {
-    let chunk_limit = (libc::IOV_MAX as usize).max(1);
+    let chunk_limit = MAX_IOV_SEGMENTS.max(1);
     let mut total_read = 0usize;
     let mut cur_offset = start_offset;
     for chunk in iovecs.chunks(chunk_limit) {
@@ -330,13 +337,13 @@ fn preadv_chunked(
     Ok(total_read)
 }
 
-/// Executes `pwritev` across `iovecs` in chunks of at most `libc::IOV_MAX`.
+/// Executes `pwritev` across `iovecs` in chunks of at most [`MAX_IOV_SEGMENTS`].
 fn pwritev_chunked(
     raw_fd: i32,
     iovecs: &[libc::iovec],
     start_offset: u64,
 ) -> std::io::Result<usize> {
-    let chunk_limit = (libc::IOV_MAX as usize).max(1);
+    let chunk_limit = MAX_IOV_SEGMENTS.max(1);
     let mut total_written = 0usize;
     let mut cur_offset = start_offset;
     for chunk in iovecs.chunks(chunk_limit) {
@@ -1020,7 +1027,7 @@ mod tests {
     fn write_and_read_chunk_past_iov_max() {
         use std::os::unix::io::AsRawFd;
 
-        let segs = (libc::IOV_MAX as usize) + 26;
+        let segs = MAX_IOV_SEGMENTS + 26;
         let total_bytes = segs * 512;
         let temp = tempfile::NamedTempFile::new().unwrap();
         temp.as_file().set_len(total_bytes as u64).unwrap();

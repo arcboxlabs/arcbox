@@ -566,6 +566,7 @@ impl DeviceManager {
     }
 
     /// Registers an async VirtioFS worker handle for `device_id`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn set_fs_worker(&self, device_id: DeviceId, handle: fs_worker::FsWorkerHandle) {
         self.fs_workers
             .lock()
@@ -585,6 +586,7 @@ impl DeviceManager {
     }
 
     /// Registers an async VirtioBalloon worker doorbell for `device_id`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn set_balloon_worker(
         &self,
         device_id: DeviceId,
