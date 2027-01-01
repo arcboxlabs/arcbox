@@ -12,6 +12,10 @@
 
 use std::path::{Path, PathBuf};
 
+mod staging;
+
+pub use staging::prepare_guest_shares;
+
 use arcbox_constants::paths::{share_agent_dir, share_system_dir};
 use arcbox_constants::virtiofs::{
     MOUNT_PRIVATE_ETC, MOUNT_PRIVATE_TMP, MOUNT_PRIVATE_VAR_FOLDERS, MOUNT_USERS, TAG_ARCBOX,
