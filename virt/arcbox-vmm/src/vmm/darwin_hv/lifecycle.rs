@@ -225,6 +225,32 @@ impl HvMachine {
                         }
                     }
                 }
+
+                // Spawn background Stage-2 page-release worker for VirtioBalloon
+                // so `hv_vm_unmap` + `mmap(MAP_FIXED)` + `hv_vm_map` never stalls vCPUs.
+                if let (Some(dev_id), Some(balloon_arc)) =
+                    (self.hv_balloon_device_id, self.hv_balloon.clone())
+                    && let Some(dev) = dm.get_registered_device(dev_id)
+                    && let (Some(irq), Some(mmio_state)) = (dev.info.irq, dev.mmio_state.clone())
+                {
+                    let completion =
+                        crate::device::IoCompletion::new(mmio_state.clone(), irq, irq_cb);
+                    match super::page_release::spawn_balloon_worker(
+                        balloon_arc,
+                        mmio_state,
+                        guest_mem,
+                        completion,
+                        self.io_running.clone(),
+                    ) {
+                        Ok((doorbell, join)) => {
+                            dm.set_balloon_worker(dev_id, doorbell);
+                            self.hv_balloon_worker = Some(join);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn hv-balloon worker: {e}");
+                        }
+                    }
+                }
             }
         }
 
@@ -474,6 +500,7 @@ impl HvMachine {
         if let Some(ref dm) = self.hv_device_manager {
             dm.clear_blk_workers();
             dm.clear_fs_workers();
+            dm.clear_balloon_workers();
         }
 
         // Drive every vCPU thread to exit. `hv_vcpus_exit` needs a concrete
@@ -566,6 +593,12 @@ impl HvMachine {
         for t in self.hv_fs_worker_threads.drain(..) {
             if let Err(e) = t.join() {
                 tracing::warn!("virtiofs worker thread join failed: {e:?}");
+            }
+        }
+
+        if let Some(t) = self.hv_balloon_worker.take() {
+            if let Err(e) = t.join() {
+                tracing::warn!("balloon worker thread join failed: {e:?}");
             }
         }
 

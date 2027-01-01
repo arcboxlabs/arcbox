@@ -254,6 +254,18 @@ impl DeviceManager {
                                 }
                             {
                                 let () = dispatched;
+                            } else if device.info.device_type == DeviceType::VirtioBalloon
+                                && let Some(dispatched) = {
+                                    let workers = self
+                                        .balloon_workers
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    workers.get(&device_id).map(|d| {
+                                        d.ring(queue_idx);
+                                    })
+                                }
+                            {
+                                let () = dispatched;
                             }
                             // VirtioNet TX (queue 1): extract ethernet frames
                             // from guest memory and write to the network host fd.

@@ -20,20 +20,20 @@ struct SignalState {
     shutdown: bool,
 }
 
-struct QueueSignal {
+pub struct QueueDoorbell {
     state: Mutex<SignalState>,
     cvar: Condvar,
 }
 
-impl QueueSignal {
-    fn new() -> Self {
+impl QueueDoorbell {
+    pub fn new() -> Self {
         Self {
             state: Mutex::new(SignalState::default()),
             cvar: Condvar::new(),
         }
     }
 
-    fn ring(&self, queue_idx: u16) {
+    pub fn ring(&self, queue_idx: u16) {
         if usize::from(queue_idx) >= MAX_VIRTQUEUES {
             return;
         }
@@ -42,16 +42,29 @@ impl QueueSignal {
         self.cvar.notify_one();
     }
 
-    fn shutdown(&self) {
+    pub fn shutdown(&self) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.shutdown = true;
         self.cvar.notify_all();
+    }
+
+    /// Blocks until at least one queue bit is set or shutdown is requested.
+    /// Returns `None` when the caller should exit its worker loop.
+    pub fn wait_pending(&self, running: &AtomicBool) -> Option<u64> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while running.load(Ordering::Acquire) && !st.shutdown && st.pending_mask == 0 {
+            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        if !running.load(Ordering::Acquire) || st.shutdown {
+            return None;
+        }
+        Some(std::mem::take(&mut st.pending_mask))
     }
 }
 
 /// Handle held by `DeviceManager` to notify and stop a per-share VirtioFS worker.
 pub struct FsWorkerHandle {
-    signal: Arc<QueueSignal>,
+    signal: Arc<QueueDoorbell>,
 }
 
 impl FsWorkerHandle {
@@ -75,7 +88,7 @@ pub fn spawn_fs_worker(
     completion: IoCompletion,
     running: Arc<AtomicBool>,
 ) -> std::io::Result<(FsWorkerHandle, JoinHandle<()>)> {
-    let signal = Arc::new(QueueSignal::new());
+    let signal = Arc::new(QueueDoorbell::new());
     let worker_signal = Arc::clone(&signal);
     let thread_name = format!("hv-virtiofs-{tag}");
     let join = std::thread::Builder::new()
@@ -96,25 +109,14 @@ pub fn spawn_fs_worker(
 
 fn fs_worker_loop(
     tag: &str,
-    signal: &QueueSignal,
+    signal: &QueueDoorbell,
     fs_device: &Arc<Mutex<arcbox_virtio::fs::VirtioFs>>,
     mmio_state: &Arc<RwLock<VirtioMmioState>>,
     guest_mem: &Arc<arcbox_virtio::GuestMemWriter>,
     completion: &IoCompletion,
     running: &AtomicBool,
 ) {
-    loop {
-        let mut mask = {
-            let mut st = signal.state.lock().unwrap_or_else(PoisonError::into_inner);
-            while running.load(Ordering::Acquire) && !st.shutdown && st.pending_mask == 0 {
-                st = signal.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
-            }
-            if !running.load(Ordering::Acquire) || st.shutdown {
-                break;
-            }
-            std::mem::take(&mut st.pending_mask)
-        };
-
+    while let Some(mut mask) = signal.wait_pending(running) {
         let mut should_interrupt = false;
         while mask != 0 {
             let qi = mask.trailing_zeros() as usize;

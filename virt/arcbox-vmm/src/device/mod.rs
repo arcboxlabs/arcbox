@@ -177,6 +177,8 @@ pub struct DeviceManager {
     blk_workers: Mutex<HashMap<DeviceId, crate::blk_worker::BlkWorkerHandle>>,
     /// Per-VirtioFS-share async worker handles so FUSE I/O runs off vCPU threads.
     fs_workers: Mutex<HashMap<DeviceId, fs_worker::FsWorkerHandle>>,
+    /// Async balloon worker doorbells so Stage-2 page unmap/remap runs off vCPU threads.
+    balloon_workers: Mutex<HashMap<DeviceId, Arc<fs_worker::QueueDoorbell>>>,
     /// Network RX worker lifecycle (resource collection + spawn + join).
     net_rx_worker: net_worker::NetRxWorkerSlot,
 }
@@ -231,6 +233,7 @@ impl DeviceManager {
             debug_console_socket: None,
             blk_workers: Mutex::new(HashMap::new()),
             fs_workers: Mutex::new(HashMap::new()),
+            balloon_workers: Mutex::new(HashMap::new()),
             net_rx_worker: net_worker::NetRxWorkerSlot::new(),
         }
     }
@@ -547,6 +550,29 @@ impl DeviceManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, handle) in map.drain() {
             handle.shutdown();
+        }
+    }
+
+    /// Registers an async VirtioBalloon worker doorbell for `device_id`.
+    pub(crate) fn set_balloon_worker(
+        &self,
+        device_id: DeviceId,
+        doorbell: Arc<fs_worker::QueueDoorbell>,
+    ) {
+        self.balloon_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(device_id, doorbell);
+    }
+
+    /// Signals and drops all async VirtioBalloon worker doorbells so their threads exit.
+    pub fn clear_balloon_workers(&self) {
+        let mut map = self
+            .balloon_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, doorbell) in map.drain() {
+            doorbell.shutdown();
         }
     }
 

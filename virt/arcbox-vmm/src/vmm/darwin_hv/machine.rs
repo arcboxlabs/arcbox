@@ -134,6 +134,10 @@ pub struct HvMachine {
     /// path in `darwin.rs` for `set_balloon_target` / `get_balloon_stats`.
     pub(super) hv_balloon:
         Option<std::sync::Arc<std::sync::Mutex<arcbox_virtio::balloon::VirtioBalloon>>>,
+    /// Registered `DeviceId` for the HV balloon device, used to wire its async worker.
+    pub(super) hv_balloon_device_id: Option<crate::device::DeviceId>,
+    /// Background worker thread executing Stage-2 balloon page releases off vCPU threads.
+    pub(super) hv_balloon_worker: Option<std::thread::JoinHandle<()>>,
     /// GICv3 handle (custom VMM path, macOS 15+).
     ///
     /// **Drop order — must be declared before `hv_vm`.**
@@ -233,6 +237,8 @@ impl HvMachine {
             hvc_blk_fds: Arc::new(Vec::new()),
             hv_dax_mappers: Vec::new(),
             hv_balloon: None,
+            hv_balloon_device_id: None,
+            hv_balloon_worker: None,
             #[cfg(feature = "gic")]
             hv_gic: None,
             hv_vm: None,

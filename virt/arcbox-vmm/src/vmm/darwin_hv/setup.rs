@@ -496,7 +496,7 @@ impl HvMachine {
             let balloon_dev = arcbox_virtio::balloon::VirtioBalloon::with_releaser(Box::new(
                 page_release::Stage2Refresh,
             ));
-            let (_balloon_id, balloon_arc) = device_manager.register_virtio_device(
+            let (balloon_id, balloon_arc) = device_manager.register_virtio_device(
                 DeviceType::VirtioBalloon,
                 "virtio-balloon",
                 balloon_dev,
@@ -504,6 +504,7 @@ impl HvMachine {
                 &irq_chip,
             )?;
             self.hv_balloon = Some(balloon_arc);
+            self.hv_balloon_device_id = Some(balloon_id);
             tracing::info!("Added memory balloon device (HV)");
         }
 

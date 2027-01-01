@@ -30,8 +30,16 @@
 //! the vCPU loop's unknown-MMIO path and reads zero — the same thing it
 //! would read after a correct release.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::thread::JoinHandle;
+
 use arcbox_hv::MemoryPermission;
-use arcbox_virtio::balloon::PageReleaser;
+use arcbox_virtio::balloon::{PageReleaser, VirtioBalloon};
+use arcbox_virtio::{GuestMemWriter, QueueConfig, VirtioDevice};
+
+use crate::device::fs_worker::QueueDoorbell;
+use crate::device::{IoCompletion, MAX_VIRTQUEUES, VirtioMmioState};
 
 /// Releases guest pages by refreshing their stage-2 and host mappings.
 #[derive(Debug, Default, Clone, Copy)]
@@ -90,5 +98,194 @@ impl PageReleaser for Stage2Refresh {
             return Err(std::io::Error::other(format!("hv_vm_map: {e}")));
         }
         mmap_result
+    }
+}
+
+/// Spawns the dedicated `"hv-balloon"` background worker thread.
+///
+/// Offloads `Stage2Refresh` (`hv_vm_unmap` + `mmap(MAP_FIXED)` + `hv_vm_map`)
+/// off vCPU MMIO exit threads while upholding VirtIO 1.2 §5.5.6.3: descriptors
+/// are completed in the `used` ring only *after* `Stage2Refresh::release` has
+/// finished refreshing the Stage-2 mapping on this background thread.
+pub(super) fn spawn_balloon_worker(
+    balloon: Arc<Mutex<VirtioBalloon>>,
+    mmio_state: Arc<RwLock<VirtioMmioState>>,
+    guest_mem: Arc<GuestMemWriter>,
+    completion: IoCompletion,
+    running: Arc<AtomicBool>,
+) -> std::io::Result<(Arc<QueueDoorbell>, JoinHandle<()>)> {
+    let doorbell = Arc::new(QueueDoorbell::new());
+    let worker_doorbell = Arc::clone(&doorbell);
+    let join = std::thread::Builder::new()
+        .name("hv-balloon".to_string())
+        .spawn(move || {
+            balloon_worker_loop(
+                &worker_doorbell,
+                &balloon,
+                &mmio_state,
+                &guest_mem,
+                &completion,
+                &running,
+            );
+        })?;
+    Ok((doorbell, join))
+}
+
+fn balloon_worker_loop(
+    doorbell: &QueueDoorbell,
+    balloon: &Arc<Mutex<VirtioBalloon>>,
+    mmio_state: &Arc<RwLock<VirtioMmioState>>,
+    guest_mem: &Arc<GuestMemWriter>,
+    completion: &IoCompletion,
+    running: &AtomicBool,
+) {
+    while let Some(mut mask) = doorbell.wait_pending(running) {
+        let mut completed_any = false;
+        while mask != 0 {
+            let qi = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+
+            let qcfg = {
+                let Ok(s) = mmio_state.read() else {
+                    continue;
+                };
+                if qi >= MAX_VIRTQUEUES || !s.queue_ready[qi] || s.queue_num[qi] == 0 {
+                    continue;
+                }
+                QueueConfig {
+                    desc_addr: s.queue_desc[qi],
+                    avail_addr: s.queue_driver[qi],
+                    used_addr: s.queue_device[qi],
+                    size: s.queue_num[qi],
+                    ready: true,
+                    gpa_base: guest_mem.gpa_base() as u64,
+                }
+            };
+
+            let res = balloon
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .process_queue(qi as u16, guest_mem, &qcfg);
+            match res {
+                Ok(completions) if !completions.is_empty() => {
+                    completed_any = true;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("hv-balloon queue {qi} error: {e}");
+                }
+            }
+        }
+        if completed_any {
+            completion.complete();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use arcbox_virtio::DeviceStatus;
+
+    use super::*;
+
+    struct ThreadCheckingReleaser {
+        caller_id: std::thread::ThreadId,
+        released: Arc<Mutex<Vec<(u64, usize)>>>,
+    }
+
+    impl PageReleaser for ThreadCheckingReleaser {
+        fn release(&self, _host: *mut u8, gpa: u64, len: usize) -> std::io::Result<()> {
+            assert_ne!(
+                std::thread::current().id(),
+                self.caller_id,
+                "Stage-2 page release must run on background hv-balloon thread, not caller"
+            );
+            self.released.lock().unwrap().push((gpa, len));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn balloon_worker_releases_reported_pages_off_vcpu_thread_and_joins_cleanly() {
+        // SAFETY: sysconf has no preconditions.
+        let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let len = host_page * 8;
+        // SAFETY: anonymous private mapping owned for the duration of this test.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let ptr = ptr.cast::<u8>();
+
+        // SAFETY: exclusive test mapping.
+        let ram = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let mut dev = VirtioBalloon::with_releaser(Box::new(ThreadCheckingReleaser {
+            caller_id: std::thread::current().id(),
+            released: Arc::clone(&released),
+        }));
+        dev.ack_features(dev.features());
+        let balloon = Arc::new(Mutex::new(dev));
+
+        // Reporting queue is index 2 when reporting is negotiated.
+        let mmio = Arc::new(RwLock::new(VirtioMmioState::new(5, 0)));
+        {
+            let mut s = mmio.write().unwrap();
+            s.status = DeviceStatus::DRIVER_OK;
+            s.queue_desc[2] = 0x100;
+            s.queue_driver[2] = 0x200;
+            s.queue_device[2] = 0x300;
+            s.queue_num[2] = 4;
+            s.queue_ready[2] = true;
+        }
+        let target_off = host_page * 4;
+        ram[0x100..0x108].copy_from_slice(&(target_off as u64).to_le_bytes());
+        ram[0x108..0x10c].copy_from_slice(&(host_page as u32).to_le_bytes());
+        ram[0x10c..0x10e].copy_from_slice(&2u16.to_le_bytes()); // VIRTQ_DESC_F_WRITE
+        ram[0x202..0x204].copy_from_slice(&1u16.to_le_bytes()); // avail.idx = 1
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let completion = IoCompletion::new(
+            Arc::clone(&mmio),
+            40,
+            Arc::new(move |_, level| {
+                if level {
+                    let _ = done_tx.send(());
+                }
+                Ok(())
+            }),
+        );
+        // SAFETY: `ptr..ptr+len` remains mapped until after `join.join()` below.
+        let guest_mem = Arc::new(unsafe { GuestMemWriter::new(ptr, len, 0) });
+        let running = Arc::new(AtomicBool::new(true));
+        let (doorbell, join) =
+            spawn_balloon_worker(balloon, mmio, guest_mem, completion, Arc::clone(&running))
+                .unwrap();
+
+        doorbell.ring(2);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        running.store(false, Ordering::SeqCst);
+        doorbell.shutdown();
+        join.join().unwrap();
+
+        assert_eq!(
+            *released.lock().unwrap(),
+            vec![(target_off as u64, host_page)]
+        );
+        assert_eq!(u16::from_le_bytes([ram[0x302], ram[0x303]]), 1);
+
+        // SAFETY: matches mmap above after worker has joined.
+        unsafe { libc::munmap(ptr.cast(), len) };
     }
 }
