@@ -75,15 +75,94 @@ pub async fn serve(listener: UnixListener, app: axum::Router, shutdown: Cancella
 ///
 /// Each server owns its socket (remove-before-bind) rather than relying on
 /// a central cleanup pass, so a crashed predecessor cannot block startup.
+/// Private parent directories owned by the current user are restricted to
+/// `0o700` and the bound socket itself is restricted to `0o600` (`V-04`).
 pub fn bind(socket_path: &std::path::Path) -> Result<UnixListener> {
-    let _ = std::fs::remove_file(socket_path);
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent).context("Failed to create socket directory")?;
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_socket_parent(parent)?;
     }
-    UnixListener::bind(socket_path).context(format!(
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.is_dir() => {
+            anyhow::bail!(
+                "Refusing to remove directory at socket path: {}",
+                socket_path.display()
+            );
+        }
+        Ok(_) => {
+            std::fs::remove_file(socket_path).with_context(|| {
+                format!("Failed to remove stale socket: {}", socket_path.display())
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Failed to inspect socket: {}", socket_path.display()));
+        }
+    }
+    let listener = UnixListener::bind(socket_path).context(format!(
         "Failed to bind gRPC socket: {}",
         socket_path.display()
-    ))
+    ))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+        let meta = std::fs::symlink_metadata(socket_path).with_context(|| {
+            format!(
+                "Failed to inspect bound gRPC socket: {}",
+                socket_path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_socket(),
+            "Bound control-plane path is not a Unix socket: {}",
+            socket_path.display()
+        );
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "Failed to restrict gRPC socket permissions: {}",
+                    socket_path.display()
+                )
+            })?;
+    }
+    Ok(listener)
+}
+
+fn ensure_private_socket_parent(parent: &std::path::Path) -> Result<()> {
+    let created = match std::fs::symlink_metadata(parent) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent).context("Failed to create socket directory")?;
+            true
+        }
+        Err(err) => return Err(err).context("Failed to inspect socket directory"),
+    };
+    let meta = std::fs::symlink_metadata(parent).context("Failed to inspect socket directory")?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "Socket parent directory must be a real directory, not a symlink: {}",
+        parent.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        let is_sticky = (meta.permissions().mode() & 0o1000) != 0;
+        if created || (meta.uid() == euid && !is_sticky) {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).with_context(
+                || {
+                    format!(
+                        "Failed to restrict socket directory permissions: {}",
+                        parent.display()
+                    )
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds the router: every service, plus server reflection.
@@ -684,5 +763,70 @@ mod tests {
         sender.await.expect("sender task");
 
         shutdown.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_enforces_0700_parent_and_0600_socket_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let socket = run_dir.join("arcbox.sock");
+        let listener = bind(&socket).expect("bind private socket");
+        assert_eq!(
+            std::fs::symlink_metadata(&run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Same-UID client connection contract continues to succeed.
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = UnixStream::connect(&socket)
+            .await
+            .expect("same-UID connect");
+        accept.await.unwrap();
+
+        // Missing nested parent directories are created as 0o700 with 0o600 socket.
+        let nested_dir = dir.path().join("nested/private");
+        let nested_sock = nested_dir.join("arcbox.sock");
+        let _nested_listener = bind(&nested_sock).expect("bind nested socket");
+        assert_eq!(
+            std::fs::symlink_metadata(&nested_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&nested_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Symlinked parent directory is rejected.
+        let real_parent = dir.path().join("real-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        let symlink_parent = dir.path().join("symlink-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        assert!(bind(&symlink_parent.join("arcbox.sock")).is_err());
     }
 }

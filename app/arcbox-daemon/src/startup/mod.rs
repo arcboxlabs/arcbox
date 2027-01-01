@@ -53,16 +53,7 @@ async fn init_early(args: DaemonArgs, handles: StartupHandles) -> Result<EarlyCo
     validate_explicit_dns_resolver(profile, args.install_dns_resolver, dns_domain.as_str())?;
 
     std::fs::create_dir_all(&layout.data_dir).context("Failed to create data directory")?;
-    std::fs::create_dir_all(&layout.run_dir).context("Failed to create run directory")?;
-    // The gRPC/Docker sockets live in run_dir and are the daemon's only access
-    // control (a connected client gets full sandbox read/write/exec). Restrict
-    // the directory to the owner so the posture doesn't depend on the umask.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&layout.run_dir, std::fs::Permissions::from_mode(0o700))
-            .context("Failed to restrict run directory permissions")?;
-    }
+    ensure_private_runtime_dir(&layout.run_dir)?;
     std::fs::create_dir_all(&layout.log_dir).context("Failed to create log directory")?;
     std::fs::create_dir_all(&layout.data_subdir)
         .context("Failed to create persistent data directory")?;
@@ -123,6 +114,27 @@ fn validate_explicit_dns_resolver(
         profile == ArcboxProfile::Production || !enabled || domain != DEFAULT_DNS_DOMAIN,
         "development --install-dns-resolver requires a non-canonical --dns-domain"
     );
+    Ok(())
+}
+
+/// Ensures `run_dir` exists as a real non-symlink directory with `0o700`
+/// permissions (`V-04`).
+fn ensure_private_runtime_dir(run_dir: &std::path::Path) -> Result<()> {
+    if std::fs::symlink_metadata(run_dir).is_err() {
+        std::fs::create_dir_all(run_dir).context("Failed to create run directory")?;
+    }
+    let meta = std::fs::symlink_metadata(run_dir).context("Failed to inspect run directory")?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "Run directory must be a real directory, not a symlink: {}",
+        run_dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700))
+            .context("Failed to restrict run directory permissions")?;
+    }
     Ok(())
 }
 
@@ -447,5 +459,40 @@ mod tests {
             validate_explicit_dns_resolver(ArcboxProfile::Production, true, DEFAULT_DNS_DOMAIN)
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_runtime_dir_enforces_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        super::ensure_private_runtime_dir(&run_dir).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::ensure_private_runtime_dir(&run_dir).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let linked = dir.path().join("linked-run");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        assert!(super::ensure_private_runtime_dir(&linked).is_err());
     }
 }

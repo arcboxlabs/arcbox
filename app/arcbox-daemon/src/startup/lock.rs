@@ -28,13 +28,19 @@ impl DaemonLock {
     /// `spawn_blocking`.
     pub fn acquire(lock_path: &Path) -> Result<Self> {
         use std::io::{Seek, Write};
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let mut file = options
             .open(lock_path)
             .context("Failed to open daemon lock")?;
+        #[cfg(unix)]
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("Failed to restrict daemon lock permissions")?;
 
         // Try non-blocking lock first.
         let displaced_stale = !try_flock_exclusive(&file);

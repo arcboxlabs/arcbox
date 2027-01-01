@@ -40,6 +40,12 @@ impl Runtime {
         tokio::fs::create_dir_all(&self.config.data_dir).await?;
         tokio::fs::create_dir_all(self.config.data_dir.join("vms")).await?;
         tokio::fs::create_dir_all(self.config.data_dir.join("machines")).await?;
+        let run_dir = self.config.run_dir();
+        tokio::task::spawn_blocking(move || ensure_private_runtime_dir(&run_dir))
+            .await
+            .map_err(|error| {
+                CoreError::Vm(format!("run directory setup task failed: {error}"))
+            })??;
 
         #[cfg(target_os = "macos")]
         {
@@ -138,6 +144,30 @@ impl Runtime {
     }
 }
 
+/// Ensures `run_dir` exists as a real (non-symlink) directory with `0o700`
+/// permissions (`V-04`).
+pub(super) fn ensure_private_runtime_dir(run_dir: &std::path::Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(run_dir).is_err() {
+        std::fs::create_dir_all(run_dir)?;
+    }
+    let meta = std::fs::symlink_metadata(run_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "runtime directory {} must be a real directory, not a symlink",
+                run_dir.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::Runtime;
@@ -177,6 +207,18 @@ mod tests {
 
         assert!(directory.path().join("vms").is_dir());
         assert!(directory.path().join("machines").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(directory.path().join("run"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
         assert!(runtime.machine_manager().list().is_empty());
         let error = runtime
             .init_system(|_| panic!("System VM cannot start without assets"))

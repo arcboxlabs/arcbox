@@ -685,12 +685,11 @@ impl Runtime {
         }
         let binary = crate::qemu::binary(&self.config).await?;
         tracing::info!(binary = %binary.display(), "System VM boots on QEMU");
+        let run_dir = self.config.qemu_run_dir();
+        initialization::ensure_private_runtime_dir(&run_dir)?;
         self.machine_manager
             .vm_manager()
-            .set_qemu_host(arcbox_vmm::QemuHost {
-                binary,
-                run_dir: self.config.qemu_run_dir(),
-            })?;
+            .set_qemu_host(arcbox_vmm::QemuHost { binary, run_dir })?;
         Ok(())
     }
 
