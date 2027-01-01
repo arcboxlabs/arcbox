@@ -6,12 +6,16 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use arcbox_constants::paths::{guest, host, share_agent_dir, share_system_dir};
+use uuid::Uuid;
 
 use super::GuestShareRole;
 use crate::error::Result;
+
+pub(super) static SHARE_STAGING_LOCK: Mutex<()> = Mutex::new(());
 
 const SYSTEM_ALLOWED_ROOT_DIRS: &[&str] =
     &["bin", "boot", "runtime", "config", "tls", "log", "storage"];
@@ -24,6 +28,9 @@ const SYSTEM_ALLOWED_BINARIES: &[&str] = &["arcbox-agent", "vm-agent", "dmsetup"
 ///
 /// Returns an error if creating directories or staging allowlisted files fails.
 pub fn prepare_guest_shares(data_dir: &Path, role: GuestShareRole) -> Result<PathBuf> {
+    let _guard = SHARE_STAGING_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     match role {
         GuestShareRole::DistroMachine | GuestShareRole::StorageRecovery => {
             prepare_agent_share(data_dir)
@@ -78,7 +85,7 @@ fn stage_system_binaries(data_dir: &Path, dst_bin: &Path) -> Result<()> {
     let mut staged = Vec::with_capacity(SYSTEM_ALLOWED_BINARIES.len());
     for &name in SYSTEM_ALLOWED_BINARIES {
         if let Some(src) = resolve_guest_binary_source(data_dir, name) {
-            stage_hardlink_or_copy(&src, &dst_bin.join(name))?;
+            stage_independent_clone_or_copy(&src, &dst_bin.join(name), true)?;
             staged.push(name);
         }
     }
@@ -194,7 +201,7 @@ fn sync_directory_tree(src_dir: &Path, dst_dir: &Path) -> Result<()> {
             if fs::symlink_metadata(&dst_path).is_ok_and(|m| m.is_dir()) {
                 fs::remove_dir_all(&dst_path)?;
             }
-            stage_hardlink_or_copy(&src_path, &dst_path)?;
+            stage_independent_clone_or_copy(&src_path, &dst_path, false)?;
             kept.insert(name);
         }
     }
@@ -234,6 +241,46 @@ fn prepare_system_logs(data_dir: &Path, dst_log: &Path) -> Result<()> {
                 move_or_copy_file(&entry.path(), &target)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Stages `src` into writable `share/system/` as an independent inode via APFS
+/// CoW `clone_file` (falling back to streaming `fs::copy`), never sharing an
+/// inode with `<data_dir>` or read-only `share/agent/`.
+fn stage_independent_clone_or_copy(src: &Path, dst: &Path, force_refresh: bool) -> Result<()> {
+    let real_src = if fs::symlink_metadata(src)?.file_type().is_symlink() {
+        fs::canonicalize(src)?
+    } else {
+        src.to_path_buf()
+    };
+    let src_meta = fs::metadata(&real_src)?;
+    let src_mode = src_meta.permissions().mode() & 0o777;
+    if !force_refresh
+        && let Ok(dst_meta) = fs::symlink_metadata(dst)
+        && dst_meta.is_file()
+        && !(dst_meta.dev() == src_meta.dev() && dst_meta.ino() == src_meta.ino())
+        && dst_meta.nlink() == 1
+        && dst_meta.len() == src_meta.len()
+        && (dst_meta.permissions().mode() & 0o777) == src_mode
+        && dst_meta
+            .modified()
+            .ok()
+            .zip(src_meta.modified().ok())
+            .is_some_and(|(d, s)| d >= s)
+    {
+        return Ok(());
+    }
+    let tmp = temp_sibling(dst);
+    let _ = fs::remove_file(&tmp);
+    if super::super::clone_file(&real_src, &tmp).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::copy(&real_src, &tmp)?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(src_mode))?;
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     Ok(())
 }
@@ -294,7 +341,7 @@ fn temp_sibling(dst: &Path) -> PathBuf {
     let name = dst
         .file_name()
         .map_or_else(|| "staged".to_owned(), |n| n.to_string_lossy().into_owned());
-    dst.with_file_name(format!(".{name}.staging.{}", std::process::id()))
+    dst.with_file_name(format!(".{name}.staging.{}", Uuid::new_v4().simple()))
 }
 
 fn prune_dir_except(dir: &Path, allowed: &[&str]) -> Result<()> {

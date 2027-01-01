@@ -2,11 +2,12 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::PoisonError;
 
 use arcbox_constants::paths::{host, share_system_dir};
 use arcbox_storage::{StorageLayout, StorageManifest, VolumeState};
 
-use super::staging::{move_or_copy_file, stage_regular_copy};
+use super::staging::{SHARE_STAGING_LOCK, move_or_copy_file, stage_regular_copy};
 use crate::error::Result;
 
 const STORAGE_MANIFEST_SUFFIX: &str = ".storage.json";
@@ -15,6 +16,13 @@ const STORAGE_MANIFEST_SUFFIX: &str = ".storage.json";
 /// `<data_dir>/share/system/storage/` and reconciles guest formatting progress
 /// back into `<data_dir>/data/*.storage.json`.
 pub fn reconcile_system_storage_manifests_to_host(data_dir: &Path) -> Result<()> {
+    let _guard = SHARE_STAGING_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reconcile_system_storage_manifests_to_host_unlocked(data_dir)
+}
+
+fn reconcile_system_storage_manifests_to_host_unlocked(data_dir: &Path) -> Result<()> {
     let share_storage = share_system_dir(data_dir).join("storage");
     migrate_legacy_storage_dir(data_dir, &share_storage)?;
 
@@ -63,7 +71,7 @@ pub fn reconcile_system_storage_manifests_to_host(data_dir: &Path) -> Result<()>
 
 pub(super) fn sync_system_storage_manifests(data_dir: &Path, dst_storage: &Path) -> Result<()> {
     fs::create_dir_all(dst_storage)?;
-    reconcile_system_storage_manifests_to_host(data_dir)?;
+    reconcile_system_storage_manifests_to_host_unlocked(data_dir)?;
 
     let Ok(entries) = fs::read_dir(data_dir.join(host::DATA)) else {
         return Ok(());

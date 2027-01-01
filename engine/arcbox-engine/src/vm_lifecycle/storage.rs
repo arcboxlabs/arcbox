@@ -36,6 +36,7 @@ impl VmLifecycleManager {
             .default_machine_config(self.shared.desired_boot(assets));
         if let Some(machine) = existing
             && machine.kernel == config.kernel
+            && machine.cmdline == config.cmdline
             && machine.block_devices.first().map(|disk| &disk.path)
                 == config.block_devices.first().map(|disk| &disk.path)
         {
@@ -201,6 +202,48 @@ mod tests {
         assert_eq!(replaced.state, MachineState::Created);
         assert_eq!(snapshot(directory.path()), original, "disks stay untouched");
         assert!(machines.storage_is_held().unwrap());
+    }
+
+    #[tokio::test]
+    async fn replaces_a_record_with_legacy_data_storage_manifest_cmdline() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = fixture(directory.path());
+        let machines = &lifecycle.shared.machine_manager;
+        let reservation = machines.reserve_storage().unwrap();
+        let current = lifecycle
+            .storage_recovery_machine(&reservation)
+            .await
+            .unwrap();
+        let legacy_cmdline = current.cmdline.as_deref().unwrap().replace(
+            "/arcbox/storage/docker.storage.json",
+            "/arcbox/data/docker.storage.json",
+        );
+        assert_ne!(Some(legacy_cmdline.as_str()), current.cmdline.as_deref());
+        let stale_cmdline_cfg = crate::machine::MachineConfig {
+            name: current.name.clone(),
+            kernel: current.kernel.clone(),
+            cmdline: Some(legacy_cmdline),
+            block_devices: current.block_devices.clone(),
+            ..Default::default()
+        };
+        reservation
+            .replace_system_machine(stale_cmdline_cfg)
+            .unwrap();
+
+        let original = snapshot(directory.path());
+        let replaced = lifecycle
+            .storage_recovery_machine(&reservation)
+            .await
+            .unwrap();
+        assert_eq!(replaced.cmdline, current.cmdline);
+        assert!(
+            replaced
+                .cmdline
+                .as_deref()
+                .unwrap()
+                .contains("arcbox.storage_manifest=/arcbox/storage/docker.storage.json")
+        );
+        assert_eq!(snapshot(directory.path()), original);
     }
 
     /// A copied or restored pair is what recovery exists to rebind, so its

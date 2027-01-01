@@ -324,3 +324,94 @@ fn system_share_stages_allowlist_excludes_host_secrets_and_migrates_storage_mani
     assert_eq!(reconciled.metadata.state, VolumeState::Ready);
     assert_eq!(reconciled.layout, StorageLayout::Paired);
 }
+
+#[test]
+fn system_share_isolates_writable_inodes_heals_in_place_edits_and_is_thread_safe() {
+    use std::io::Write as _;
+
+    let dir = tempdir().unwrap();
+    let data = dir.path();
+    fs::create_dir_all(data.join("bin")).unwrap();
+    fs::create_dir_all(data.join("runtime/0.7.0/bin")).unwrap();
+    for (rel, body) in [
+        ("bin/arcbox-agent", b"authentic-agent".as_slice()),
+        ("bin/vm-agent", b"authentic-vm-agent".as_slice()),
+        ("runtime/0.7.0/bin/dockerd", b"authentic-dockerd".as_slice()),
+    ] {
+        let p = data.join(rel);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let agent_root = prepare_guest_shares(data, GuestShareRole::DistroMachine).unwrap();
+    let sys_root = prepare_guest_shares(data, GuestShareRole::SystemVm).unwrap();
+
+    let host_ino = fs::metadata(data.join("bin/arcbox-agent")).unwrap().ino();
+    let agent_ino = fs::metadata(agent_root.join("bin/arcbox-agent"))
+        .unwrap()
+        .ino();
+    let sys_ino = fs::metadata(sys_root.join("bin/arcbox-agent"))
+        .unwrap()
+        .ino();
+    assert_eq!(
+        agent_ino, host_ino,
+        "read-only share/agent may hardlink host binary"
+    );
+    assert_ne!(
+        sys_ino, host_ino,
+        "writable share/system must never share host binary inode"
+    );
+    assert_ne!(
+        fs::metadata(sys_root.join("bin/vm-agent")).unwrap().ino(),
+        fs::metadata(data.join("bin/vm-agent")).unwrap().ino()
+    );
+    assert_ne!(
+        fs::metadata(sys_root.join("runtime/0.7.0/bin/dockerd"))
+            .unwrap()
+            .ino(),
+        fs::metadata(data.join("runtime/0.7.0/bin/dockerd"))
+            .unwrap()
+            .ino()
+    );
+
+    // Simulate a guest root process opening `/arcbox/bin/arcbox-agent` O_WRONLY in-place.
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(sys_root.join("bin/arcbox-agent"))
+            .unwrap();
+        f.write_all(b"TAMPERED-IN-PLACE").unwrap();
+    }
+    assert_eq!(
+        fs::read(data.join("bin/arcbox-agent")).unwrap(),
+        b"authentic-agent",
+        "host binary must remain untouched"
+    );
+    assert_eq!(
+        fs::read(agent_root.join("bin/arcbox-agent")).unwrap(),
+        b"authentic-agent",
+        "DistroMachine read-only share must remain untouched"
+    );
+
+    // Next SystemVm share preparation heals the in-place tampering.
+    prepare_guest_shares(data, GuestShareRole::SystemVm).unwrap();
+    assert_eq!(
+        fs::read(sys_root.join("bin/arcbox-agent")).unwrap(),
+        b"authentic-agent"
+    );
+
+    // Concurrent calls across threads serialize cleanly without temp-file races.
+    std::thread::scope(|scope| {
+        for idx in 0..8 {
+            scope.spawn(move || {
+                let role = if idx % 2 == 0 {
+                    GuestShareRole::SystemVm
+                } else {
+                    GuestShareRole::DistroMachine
+                };
+                prepare_guest_shares(data, role).unwrap();
+            });
+        }
+    });
+}
