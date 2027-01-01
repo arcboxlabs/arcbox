@@ -239,12 +239,6 @@ impl PassthroughFs {
         Ok(self.root.join(parent_rel).join(name))
     }
 
-    /// Gets the relative path from full path.
-    fn relative_path(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root)
-            .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
-    }
-
     /// Creates `FuseAttr` from metadata.
     #[allow(dead_code, clippy::cast_possible_truncation)]
     fn metadata_to_attr(ino: u64, metadata: &std::fs::Metadata) -> crate::fuse::FuseAttr {

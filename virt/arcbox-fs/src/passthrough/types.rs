@@ -70,14 +70,24 @@ pub(super) struct HandleData {
     pub(super) writable: bool,
 }
 
+/// Cached directory entry captured via `fstatat(..., AT_SYMLINK_NOFOLLOW)` during `opendir`.
+#[derive(Debug, Clone)]
+pub struct CachedDirEntry {
+    pub name: OsString,
+    pub file_type: FileType,
+    pub stat_attr: crate::fuse::FuseAttr,
+    pub key: super::inode_table::InodeKey,
+    pub rel_path: Option<std::path::PathBuf>,
+    pub fixed_ino: Option<u64>,
+}
+
 /// Handle data for an open directory.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(super) struct DirHandleData {
-    /// Inode this handle refers to.
-    pub(super) inode: u64,
-    /// Cached directory entries.
-    pub(super) entries: Vec<DirEntry>,
+    /// Pinned directory descriptor used for `fsyncdir`.
+    pub(super) dir_file: Arc<File>,
+    /// Cached directory entries with pre-fetched attributes.
+    pub(super) entries: Vec<CachedDirEntry>,
 }
 
 /// A directory entry.
