@@ -204,6 +204,7 @@ mod listeners {
 
     #[tokio::test]
     async fn pending_publication_rejects_cancellation_and_vm_replacement() {
+        let _children = crate::test_support::CHILD_PROCESSES.read().await;
         for replace_vm in [false, true] {
             let (runtime, _commands, _dir) = runtime().await;
             let expected = runtime.container_network_incarnation().unwrap();
@@ -249,6 +250,7 @@ mod listeners {
 
     #[tokio::test]
     async fn replacement_vm_retries_old_failures_and_rejects_old_snapshots() {
+        let _children = crate::test_support::CHILD_PROCESSES.read().await;
         let (runtime, _commands, _dir) = runtime().await;
         let old = runtime.container_network_incarnation().unwrap();
         let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

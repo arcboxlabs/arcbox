@@ -1281,6 +1281,7 @@ async fn real_actor_reconfigure_updates_backend_and_size_before_starting_state_i
     use std::sync::Arc;
     use std::time::Duration;
 
+    let _children = crate::test_support::CHILD_PROCESSES.write().await;
     if !arcbox_engine::host_virtualization().available {
         return;
     }
