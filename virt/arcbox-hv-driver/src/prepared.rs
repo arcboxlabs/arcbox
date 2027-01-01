@@ -1,7 +1,7 @@
 //! A spawned `arcbox-hv-vmm` process with no VM yet.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arcbox_vm_driver::{
     CheckpointImage, Error, ExitStatus, PreparedVm, RestoreSpec, Result, VmHandle, VmId, VmRecord,
@@ -10,9 +10,10 @@ use arcbox_vm_driver::{
 use async_trait::async_trait;
 
 use crate::control::{self, Control, unexpected};
+use crate::egress::EgressPolicy;
 use crate::handle::HvHandle;
 use crate::process::VmmProcess;
-use crate::proto::{Request, Response};
+use crate::proto::{BootRequest, Request, Response, RestoreRequest};
 
 /// A VMM process waiting for its spec. Dropping it kills the process
 /// unless a boot or restore handed it to a handle.
@@ -20,19 +21,43 @@ pub struct HvPrepared {
     record: VmRecord,
     process: Arc<VmmProcess>,
     control: Control,
+    egress_policy: Mutex<EgressPolicy>,
     /// Set once a handle owns the process.
     handed_over: AtomicBool,
 }
 
 impl HvPrepared {
-    pub(crate) fn new(record: VmRecord, process: Arc<VmmProcess>) -> Self {
+    pub(crate) fn new(
+        record: VmRecord,
+        process: Arc<VmmProcess>,
+        egress_policy: EgressPolicy,
+    ) -> Self {
         let control = Control::new(process.socket().to_path_buf());
         Self {
             record,
             process,
             control,
+            egress_policy: Mutex::new(egress_policy),
             handed_over: AtomicBool::new(false),
         }
+    }
+
+    /// Overrides the outbound [`EgressPolicy`] sent with the upcoming
+    /// [`PreparedVm::boot`] or [`PreparedVm::restore`] request.
+    pub fn set_egress_policy(&self, policy: EgressPolicy) {
+        *self
+            .egress_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Returns the outbound [`EgressPolicy`] configured for this prepared VM.
+    #[must_use]
+    pub fn egress_policy(&self) -> EgressPolicy {
+        self.egress_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn require_alive(&self) -> Result<()> {
@@ -91,7 +116,11 @@ impl PreparedVm for HvPrepared {
             )));
         }
         spec.validate()?;
-        self.start(Request::Boot(Box::new(spec))).await
+        self.start(Request::Boot(Box::new(BootRequest {
+            spec,
+            egress_policy: Some(self.egress_policy()),
+        })))
+        .await
     }
 
     async fn restore(
@@ -106,10 +135,11 @@ impl PreparedVm for HvPrepared {
                 spec.id, self.record.id
             )));
         }
-        self.start(Request::Restore {
+        self.start(Request::Restore(Box::new(RestoreRequest {
             image: image.clone(),
             spec,
-        })
+            egress_policy: Some(self.egress_policy()),
+        })))
         .await
     }
 

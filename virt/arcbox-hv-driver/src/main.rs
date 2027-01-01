@@ -60,7 +60,10 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "macos")]
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<arcbox_hv_driver::serve::Args, String> {
-    let (mut socket, mut id, mut detect_proxy) = (None, None, false);
+    let mut socket = None;
+    let mut id = None;
+    let mut detect_proxy = false;
+    let mut default_egress_policy = arcbox_hv_driver::EgressPolicy::sandbox_restricted();
     while let Some(flag) = argv.next() {
         match flag.as_str() {
             "--socket" => socket = argv.next().map(std::path::PathBuf::from),
@@ -69,6 +72,10 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<arcbox_hv_driver::ser
                 id = Some(arcbox_vm_driver::VmId::new(value).map_err(|e| e.to_string())?);
             }
             "--detect-proxy" => detect_proxy = true,
+            "--egress-policy" => {
+                let value = argv.next().ok_or("--egress-policy needs a value")?;
+                default_egress_policy = arcbox_hv_driver::EgressPolicy::parse_cli(&value)?;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -76,6 +83,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<arcbox_hv_driver::ser
         socket: socket.ok_or("--socket is required")?,
         id: id.ok_or("--id is required")?,
         detect_proxy,
+        default_egress_policy,
     })
 }
 

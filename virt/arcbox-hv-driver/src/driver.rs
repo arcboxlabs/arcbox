@@ -1,10 +1,11 @@
 //! [`HvDriver`]: spawns, finds and boots `arcbox-hv-vmm` processes.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arcbox_vm_driver::{
@@ -14,6 +15,7 @@ use arcbox_vm_driver::{
 use async_trait::async_trait;
 
 use crate::control::{self, Control};
+use crate::egress::EgressPolicy;
 use crate::handle::HvHandle;
 use crate::prepared::HvPrepared;
 use crate::process::VmmProcess;
@@ -70,17 +72,65 @@ fn open_private_log(path: &Path) -> std::io::Result<File> {
 pub struct HvDriver {
     binary: PathBuf,
     detect_proxy: bool,
+    default_egress_policy: EgressPolicy,
+    vm_egress_policies: Mutex<BTreeMap<VmId, EgressPolicy>>,
 }
 
 impl HvDriver {
     /// A driver that spawns `binary`, an `arcbox-hv-vmm` signed with the
     /// hypervisor entitlement. With `detect_proxy`, each VM tunnels its
     /// egress through the host's configured proxy, as the System VM does.
+    ///
+    /// Outbound egress defaults to [`EgressPolicy::SandboxRestricted`].
     pub const fn new(binary: PathBuf, detect_proxy: bool) -> Self {
         Self {
             binary,
             detect_proxy,
+            default_egress_policy: EgressPolicy::sandbox_restricted(),
+            vm_egress_policies: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Overrides the driver-wide default [`EgressPolicy`] applied to VMs
+    /// without a per-VM override.
+    #[must_use]
+    pub fn with_default_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.default_egress_policy = policy;
+        self
+    }
+
+    /// Returns the driver-wide default [`EgressPolicy`].
+    #[must_use]
+    pub fn default_egress_policy(&self) -> &EgressPolicy {
+        &self.default_egress_policy
+    }
+
+    /// Sets the outbound [`EgressPolicy`] for `vm` before it is spawned,
+    /// booted, or restored.
+    pub fn set_vm_egress_policy(&self, vm: &VmId, policy: EgressPolicy) {
+        self.vm_egress_policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(vm.clone(), policy);
+    }
+
+    /// Clears any per-VM [`EgressPolicy`] override recorded for `vm`.
+    pub fn clear_vm_egress_policy(&self, vm: &VmId) {
+        self.vm_egress_policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(vm);
+    }
+
+    /// Effective [`EgressPolicy`] for `vm`.
+    #[must_use]
+    pub fn vm_egress_policy(&self, vm: &VmId) -> EgressPolicy {
+        self.vm_egress_policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(vm)
+            .cloned()
+            .unwrap_or_else(|| self.default_egress_policy.clone())
     }
 
     async fn spawn(&self, id: &VmId, runtime_dir: &Path) -> Result<HvPrepared> {
@@ -93,12 +143,18 @@ impl HvDriver {
         }
         ensure_private_runtime_dir(runtime_dir)?;
         let log = open_private_log(&runtime_dir.join(LOG))?;
+        let egress_policy = self.vm_egress_policy(id);
+        let egress_json = egress_policy
+            .to_cli_json()
+            .map_err(|e| driver_error("serialize egress policy", e))?;
         let mut command = tokio::process::Command::new(&self.binary);
         command
             .arg("--socket")
             .arg(&socket)
             .arg("--id")
             .arg(id.as_str())
+            .arg("--egress-policy")
+            .arg(egress_json)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -113,7 +169,11 @@ impl HvDriver {
             .spawn()
             .map_err(|e| driver_error(format!("spawn {}", self.binary.display()), e))?;
         let process = VmmProcess::spawned(child, socket.clone())?;
-        let prepared = HvPrepared::new(record(id, runtime_dir, &process), Arc::clone(&process));
+        let prepared = HvPrepared::new(
+            record(id, runtime_dir, &process),
+            Arc::clone(&process),
+            egress_policy,
+        );
         wait_ready(&process, id, runtime_dir).await?;
         process.watch()?;
         tracing::info!(vm = %id, pid = process.pid(), "arcbox-hv-vmm started");

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use arcbox_vm_driver::{
     AfterCheckpoint, CheckpointKind, CheckpointOptions, ConsoleSpec, Error, PortForward, Result,
-    ShutdownMode, VmDriver, VmEvent, VmHandle, VmId, VmSpec,
+    ShutdownMode, VmDriver, VmEvent, VmHandle, VmId,
 };
 use arcbox_vmm::hv_driver::HvMachineDriver;
 use tokio::runtime::Handle;
@@ -30,7 +30,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::driver::ensure_private_runtime_dir;
-use crate::proto::{Booted, Event, Request, Response, WireError};
+use crate::egress::EgressPolicy;
+use crate::proto::{BootRequest, Booted, Event, Request, Response, RestoreRequest, WireError};
 use crate::wire;
 
 pub mod console;
@@ -43,6 +44,8 @@ pub struct Args {
     pub id: VmId,
     /// Tunnel guest egress through the host's configured proxy.
     pub detect_proxy: bool,
+    /// Default outbound isolation policy for this sandbox VMM process.
+    pub default_egress_policy: EgressPolicy,
 }
 
 struct Server {
@@ -50,6 +53,8 @@ struct Server {
     /// The directory the socket is in: the VM's runtime dir.
     dir: PathBuf,
     driver: HvMachineDriver,
+    default_egress_policy: EgressPolicy,
+    active_egress_policy: Mutex<EgressPolicy>,
     runtime: Handle,
     /// Set by the first `Boot` or `Restore`, cleared if it fails.
     claimed: AtomicBool,
@@ -122,10 +127,13 @@ pub fn run(args: Args, runtime: &tokio::runtime::Runtime) -> std::io::Result<i32
         .detect_proxy
         .then(arcbox_fakeip::proxy_detect::ProxyEnvironment::detect);
     let (exit_tx, mut exit_rx) = watch::channel(None);
+    let default_policy = args.default_egress_policy;
     let server = Arc::new(Server {
         id: args.id,
         dir: args.socket.parent().map_or_default(PathBuf::from),
         driver: HvMachineDriver::new(None, proxy),
+        active_egress_policy: Mutex::new(default_policy.clone()),
+        default_egress_policy: default_policy,
         runtime: runtime.handle().clone(),
         claimed: AtomicBool::new(false),
         console: Mutex::new(ConsoleSpec::Off),
@@ -136,6 +144,7 @@ pub fn run(args: Args, runtime: &tokio::runtime::Runtime) -> std::io::Result<i32
     tracing::info!(
         vm = %server.id,
         socket = %args.socket.display(),
+        egress = ?server.effective_egress_policy(),
         "arcbox-hv-vmm ready"
     );
 
@@ -206,9 +215,15 @@ impl Server {
                     ..vm.booted
                 }),
             }),
-            Request::Boot(spec) => plain(Response::Booted(self.boot(*spec)?)),
-            Request::Restore { image, spec } => {
+            Request::Boot(req) => plain(Response::Booted(self.boot(*req)?)),
+            Request::Restore(req) => {
+                let RestoreRequest {
+                    image,
+                    spec,
+                    egress_policy,
+                } = *req;
                 self.claim(&spec.id)?;
+                self.record_egress_policy(egress_policy);
                 let console = read_console(&image.dir);
                 let handle = self.open_console(&console).and_then(|()| {
                     self.runtime
@@ -284,15 +299,31 @@ impl Server {
         }
     }
 
-    /// Boots `spec`. Its console is this process's: the machine itself
+    /// Boots `req.spec`. Its console is this process's: the machine itself
     /// boots without one.
-    fn boot(self: &Arc<Self>, mut spec: VmSpec) -> Result<Booted> {
+    fn boot(self: &Arc<Self>, req: BootRequest) -> Result<Booted> {
+        let BootRequest {
+            mut spec,
+            egress_policy,
+        } = req;
         self.claim(&spec.id)?;
+        self.record_egress_policy(egress_policy);
         let console = std::mem::take(&mut spec.console);
         let handle = self
             .open_console(&console)
             .and_then(|()| self.runtime.block_on(self.driver.boot(spec, &self.dir)));
         self.install(handle, console)
+    }
+
+    fn record_egress_policy(&self, policy: Option<EgressPolicy>) {
+        let resolved = policy.unwrap_or_else(|| self.default_egress_policy.clone());
+        *lock(&self.active_egress_policy) = resolved;
+    }
+
+    /// Returns the effective [`EgressPolicy`] for the booted or pending VM.
+    #[must_use]
+    pub fn effective_egress_policy(&self) -> EgressPolicy {
+        lock(&self.active_egress_policy).clone()
     }
 
     fn open_console(&self, console: &ConsoleSpec) -> Result<()> {
@@ -560,6 +591,8 @@ mod tests {
             id,
             dir: PathBuf::new(),
             driver: HvMachineDriver::new(None, None),
+            default_egress_policy: EgressPolicy::sandbox_restricted(),
+            active_egress_policy: Mutex::new(EgressPolicy::sandbox_restricted()),
             runtime: Handle::current(),
             claimed: AtomicBool::new(true),
             console: Mutex::new(ConsoleSpec::Off),
