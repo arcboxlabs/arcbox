@@ -11,7 +11,9 @@
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
+use crate::error::{Result, TapNetError};
 use crate::invariant::GUEST_GATEWAY;
 
 /// Filter chain guarding traffic from `vmtap+` to the System VM itself.
@@ -348,4 +350,209 @@ fn join_ports(ports: &[u16]) -> String {
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Install `rules` using `iptables` via `-I` in reverse order so evaluation
+/// order matches `rules` from top to bottom. Rolls back on error.
+pub(crate) fn install_iptables_rules(iptables: &Path, rules: &[EgressRule]) -> Result<()> {
+    install_rules_with(rules, |rule, verb, tolerate| {
+        run_iptables(iptables, rule, verb, tolerate)
+    })
+}
+
+fn install_rules_with<F>(rules: &[EgressRule], mut runner: F) -> Result<()>
+where
+    F: FnMut(&EgressRule, &str, bool) -> Result<bool>,
+{
+    let mut installed: Vec<&EgressRule> = Vec::with_capacity(rules.len());
+    for rule in rules.iter().rev() {
+        if !runner(rule, "-C", true)?
+            && let Err(err) = runner(rule, "-I", false)
+        {
+            for prev in installed {
+                let _ = runner(prev, "-D", true);
+            }
+            return Err(err);
+        }
+        installed.push(rule);
+    }
+    Ok(())
+}
+
+/// Remove `rules` using `iptables`, tolerating rules or chains that are absent.
+pub(crate) fn remove_iptables_rules(iptables: &Path, rules: &[EgressRule]) -> Result<()> {
+    let mut errors = Vec::new();
+    for rule in rules {
+        if let Err(err) = run_iptables(iptables, rule, "-D", true) {
+            errors.push(err.to_string());
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(TapNetError::Network(errors.join("; ")))
+    }
+}
+
+fn run_iptables(
+    iptables: &Path,
+    rule: &EgressRule,
+    verb: &str,
+    tolerate_missing: bool,
+) -> Result<bool> {
+    let output = std::process::Command::new(iptables)
+        .args(["-w", "2", "-t", rule.table, verb, rule.chain])
+        .args(&rule.spec)
+        .output()
+        .map_err(|e| TapNetError::Network(format!("run {}: {e}", iptables.display())))?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if tolerate_missing && matches!(output.status.code(), Some(1 | 2)) {
+        return Ok(false);
+    }
+    Err(TapNetError::Network(format!(
+        "iptables -t {} {verb} {} {}: {}",
+        rule.table,
+        rule.chain,
+        rule.spec.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POOL_GW: Ipv4Addr = Ipv4Addr::new(172, 20, 0, 1);
+
+    #[test]
+    fn baseline_chains_enforce_sandbox_restricted_by_default() {
+        let input: Vec<String> = baseline_input_rules()
+            .into_iter()
+            .map(|r| r.join(" "))
+            .collect();
+        assert_eq!(
+            input,
+            vec![
+                "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-p udp --dport 67 -j ACCEPT",
+                "-p udp --dport 53 -j ACCEPT",
+                "-p tcp --dport 53 -j ACCEPT",
+                "-p tcp -j REJECT --reject-with tcp-reset",
+                "-j DROP",
+            ]
+        );
+
+        let egress: Vec<String> = baseline_egress_rules("172.20.0.0/16", "172.17.0.0/16")
+            .into_iter()
+            .map(|r| r.join(" "))
+            .collect();
+        let allow_idx = egress
+            .iter()
+            .position(|r| r == "-j ARCBOX-SANDBOX-ALLOW")
+            .unwrap();
+
+        // Sibling sandboxes, link-local, loopback, and Docker/k3s subnets MUST
+        // sit BEFORE ARCBOX-SANDBOX-ALLOW so `allow_local_network` never opens them.
+        for always_blocked in [
+            "-o vmtap+ -j DROP",
+            "-o docker+ -j DROP",
+            "-o br-+ -j DROP",
+            "-o cni+ -j DROP",
+            "-d 0.0.0.0/8 -j DROP",
+            "-d 127.0.0.0/8 -j DROP",
+            "-d 169.254.0.0/16 -j DROP",
+            "-d 172.20.0.0/16 -p tcp -j REJECT --reject-with tcp-reset",
+            "-d 172.17.0.0/16 -p tcp -j REJECT --reject-with tcp-reset",
+            "-d 10.42.0.0/16 -j DROP",
+            "-d 10.43.0.0/16 -j DROP",
+            "-d 224.0.0.0/4 -j DROP",
+            "-d 240.0.0.0/4 -j DROP",
+        ] {
+            let idx = egress.iter().position(|r| r == always_blocked).unwrap();
+            assert!(idx < allow_idx, "{always_blocked} must precede allow chain");
+        }
+
+        // RFC 1918 & RFC 6598 sit AFTER ARCBOX-SANDBOX-ALLOW, followed by Internet ACCEPT.
+        for lan_blocked in [
+            "-d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset",
+            "-d 172.16.0.0/12 -j DROP",
+            "-d 192.168.0.0/16 -j DROP",
+            "-d 100.64.0.0/10 -j DROP",
+        ] {
+            let idx = egress.iter().position(|r| r == lan_blocked).unwrap();
+            assert!(idx > allow_idx, "{lan_blocked} must follow allow chain");
+        }
+        assert_eq!(egress.last().unwrap(), "-j ACCEPT");
+    }
+
+    #[test]
+    fn per_tap_rules_cover_host_ports_lan_and_disabled() {
+        assert_eq!(
+            tap_policy_rules("vmtap0-2", POOL_GW, &TapEgressPolicy::sandbox_restricted()),
+            Vec::new()
+        );
+
+        // allow_host_ports chunks >15 ports and excludes :53/:67 from DNAT.
+        let mut ports: Vec<u16> = (8000..8017).collect();
+        ports.push(53);
+        let by_port = TapEgressPolicy::sandbox_restricted().with_allow_host_ports(ports);
+        let rules = tap_policy_rules("vmtap0-2", POOL_GW, &by_port);
+        assert!(rules.iter().any(|r| {
+            r.table == "nat"
+                && r.chain == "PREROUTING"
+                && r.spec.join(" ").contains("-d 169.254.100.1/32")
+                && !r.spec.join(" ").contains("53")
+        }));
+        let accept_tcp = rules
+            .iter()
+            .filter(|r| r.chain == SANDBOX_ALLOW_CHAIN && r.spec.contains(&"tcp".into()))
+            .count();
+        assert_eq!(accept_tcp, 2, "18 ports must split into two 15-port chunks");
+
+        // allow_local_network protects 10.0.2.0/24 via RETURN before 10.0.0.0/8 ACCEPT.
+        let lan = TapEgressPolicy::sandbox_restricted().with_allow_local_network(true);
+        let lan_specs: Vec<String> = tap_policy_rules("vmtap0-3", POOL_GW, &lan)
+            .into_iter()
+            .map(|r| r.spec.join(" "))
+            .collect();
+        assert!(lan_specs[0].contains("-d 10.0.2.0/24"));
+        assert!(lan_specs[0].ends_with("-j RETURN"));
+        assert!(lan_specs[1].contains("-d 10.0.0.0/8"));
+        assert!(lan_specs[1].ends_with("-j ACCEPT"));
+
+        // Disabled blocks DNS on INPUT (preserving DHCP :67) and blocks ALLOW chain.
+        let disabled = tap_policy_rules("vmtap0-4", POOL_GW, &TapEgressPolicy::Disabled);
+        assert!(
+            disabled
+                .iter()
+                .any(|r| r.chain == SANDBOX_INPUT_CHAIN && r.spec.ends_with(&["DROP".into()]))
+        );
+        assert!(
+            disabled
+                .iter()
+                .any(|r| r.chain == SANDBOX_ALLOW_CHAIN && r.spec.ends_with(&["DROP".into()]))
+        );
+
+        // Reverse `-I` install preserves top-to-bottom evaluation order.
+        let mut inserted = Vec::new();
+        install_rules_with(&disabled, |rule, verb, _| {
+            if verb == "-I" {
+                inserted.insert(0, format!("{}:{}", rule.chain, rule.spec.last().unwrap()));
+            }
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(
+            inserted,
+            vec![
+                "ARCBOX-SANDBOX-INPUT:ACCEPT",
+                "ARCBOX-SANDBOX-INPUT:tcp-reset",
+                "ARCBOX-SANDBOX-INPUT:DROP",
+                "ARCBOX-SANDBOX-ALLOW:tcp-reset",
+                "ARCBOX-SANDBOX-ALLOW:DROP",
+            ]
+        );
+    }
 }
