@@ -145,7 +145,7 @@ async fn a_datapath_lives_from_activation_to_quarantine() {
             .await
             .unwrap()
             .unwrap();
-    assert!(resets.is_empty());
+    assert_eq!(resets, Vec::<Vec<u8>>::new());
 
     // Activating again replaces the datapath, with a fresh forward.
     net.activate(&a, AttachMode::Invariant).await.unwrap();
@@ -262,4 +262,67 @@ async fn the_dns_name_follows_the_live_lease() {
     // The refusal took nothing: the same adoption goes through.
     hv.adopt(&running, AttachMode::Invariant).await.unwrap();
     assert_eq!(dns.calls(), ["+c=10.200.0.7", "+c=10.200.0.7"]);
+}
+
+#[tokio::test]
+async fn sandbox_restricted_and_compact_pool_default_with_per_vm_egress_lifecycle() {
+    let net = network(DatapathPlacement::Driver);
+    assert!(net.compact_pool());
+    assert_eq!(
+        net.default_egress_policy(),
+        EgressPolicy::sandbox_restricted()
+    );
+    assert_eq!(
+        net.vm_egress_policy(&vm("a")),
+        EgressPolicy::sandbox_restricted()
+    );
+
+    // Failed reservation does not leak an override.
+    assert!(
+        net.reserve_with_egress(
+            &vm("bad"),
+            NetworkPolicy {
+                mode: NetworkMode::Isolated,
+            },
+            EgressPolicy::Disabled,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        net.vm_egress_policy(&vm("bad")),
+        EgressPolicy::sandbox_restricted()
+    );
+
+    let a = net
+        .reserve_with_egress(&vm("a"), nat(), EgressPolicy::Disabled)
+        .unwrap();
+    assert_eq!(net.vm_egress_policy(&vm("a")), EgressPolicy::Disabled);
+    assert_eq!(
+        net.vm_egress_policy(&vm("b")),
+        EgressPolicy::sandbox_restricted()
+    );
+    net.release(a).await.unwrap();
+    assert_eq!(
+        net.vm_egress_policy(&vm("a")),
+        EgressPolicy::sandbox_restricted()
+    );
+
+    let b = net.reserve(&vm("b"), nat()).await.unwrap();
+    let custom = EgressPolicy::sandbox_restricted().with_allow_host_ports([8080]);
+    net.set_vm_egress_policy(&vm("b"), custom.clone());
+    assert_eq!(net.vm_egress_policy(&vm("b")), custom);
+    net.quarantine(b.clone()).await.unwrap();
+    net.finalize_cleanup(&vm("b"), &b.cleanup_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        net.vm_egress_policy(&vm("b")),
+        EgressPolicy::sandbox_restricted()
+    );
+
+    net.set_vm_egress_policy(&vm("temp"), EgressPolicy::Permissive);
+    assert_eq!(
+        net.clear_vm_egress_policy(&vm("temp")),
+        Some(EgressPolicy::Permissive)
+    );
 }

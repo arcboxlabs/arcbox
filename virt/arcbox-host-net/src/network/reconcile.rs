@@ -25,6 +25,7 @@ impl NetworkReconcile for HostNetwork {
         let pool = self.pool();
         let mut state = self.state();
         state.validate_cleanup(vm, token)?;
+        state.egress_policies.remove(vm);
         if let Some(lease) = state.quarantined.remove(vm)
             && let Some(host) = pool.host(lease.ip)
         {

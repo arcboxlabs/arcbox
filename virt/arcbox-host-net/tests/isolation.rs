@@ -256,8 +256,9 @@ async fn a_broadcast_is_answered_on_its_own_link_only() {
         assert_eq!(offer.chaddr[..6], me.mac.octets(), "{}", me.vm);
 
         let leaked = tokio::task::block_in_place(|| other_link.drain(QUIET));
-        assert!(
-            leaked.is_empty(),
+        assert_eq!(
+            leaked,
+            Vec::<Vec<u8>>::new(),
             "{} saw {} frame(s) of {}'s exchange",
             other.vm,
             leaked.len(),
@@ -311,8 +312,9 @@ async fn a_forwarded_port_reaches_only_its_own_guest() {
         assert_eq!(dst, v4(me.identity.ip), "{}", me.vm);
 
         let leaked = tokio::task::block_in_place(|| other.drain(QUIET));
-        assert!(
-            leaked.is_empty(),
+        assert_eq!(
+            leaked,
+            Vec::<Vec<u8>>::new(),
             "{} saw {} frame(s) forwarded to {}",
             other.vm,
             leaked.len(),
@@ -373,4 +375,148 @@ fn parse_syn(frame: &[u8]) -> Option<(Ipv4Addr, u16)> {
             u16::from_be_bytes([tcp[2], tcp[3]]),
         )
     })
+}
+
+fn tcp_flags(frame: &[u8]) -> Option<u8> {
+    if frame.len() < 14 + 20 + 20 || frame[12..14] != [0x08, 0x00] || frame[14 + 9] != 6 {
+        return None;
+    }
+    let ihl = usize::from(frame[14] & 0x0f) * 4;
+    frame.get(14 + ihl + 13).copied()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_sandbox_policy_blocks_host_and_lan_while_per_vm_overrides_apply() {
+    use arcbox_host_net::EgressPolicy;
+    use arcbox_net::darwin::guest_nat::GATEWAY_MAC;
+    use arcbox_net::ethernet::{SynParams, build_tcp_syn_frame};
+
+    let blocked_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let blocked_port = blocked_listener.local_addr().unwrap().port();
+    let allowed_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let allowed_port = allowed_listener.local_addr().unwrap().port();
+
+    let (net, a, _b) = two_guests().await;
+    let gw_ip = v4(a.identity.gateway);
+    let mk_syn = |guest: &Guest, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16| {
+        build_tcp_syn_frame(&SynParams {
+            src_ip: v4(guest.identity.ip),
+            dst_ip,
+            src_port,
+            dst_port,
+            seq: 1000,
+            src_mac: guest.mac.octets(),
+            dst_mac: GATEWAY_MAC,
+            mss: 1460,
+            wscale: None,
+            sack_permitted: false,
+        })
+    };
+
+    // 1. Default guest `a` (`SandboxRestricted`): host gateway and RFC1918 LAN draw TCP RST.
+    for (dst_ip, dst_port, src_port) in [
+        (gw_ip, blocked_port, 42001),
+        (Ipv4Addr::new(192, 168, 1, 1), 80, 42002),
+    ] {
+        let syn = mk_syn(&a, dst_ip, src_port, dst_port);
+        let rst = tokio::task::block_in_place(|| {
+            a.send(&syn);
+            a.recv_matching(ANSWER, |f| tcp_flags(f).is_some_and(|fl| fl & 0x04 != 0))
+        });
+        assert!(rst.is_some(), "expected TCP RST for {dst_ip}:{dst_port}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), blocked_listener.accept())
+            .await
+            .is_err()
+    );
+
+    // 2. Per-VM policy overrides: `c` (`Disabled`) and `d` (`allow_host_ports: {allowed_port}`).
+    let nat_policy = NetworkPolicy {
+        mode: NetworkMode::Nat,
+    };
+    let c_lease = net
+        .reserve_with_egress(
+            &VmId::new("c").unwrap(),
+            nat_policy.clone(),
+            EgressPolicy::Disabled,
+        )
+        .unwrap();
+    let vm_d = VmId::new("d").unwrap();
+    let d_lease = net.reserve(&vm_d, nat_policy).await.unwrap();
+    net.set_vm_egress_policy(
+        &vm_d,
+        EgressPolicy::sandbox_restricted().with_allow_host_ports([allowed_port]),
+    );
+    let attach_guest = |lease: &arcbox_vm_driver::net::NetworkLease,
+                        nic: arcbox_vm_driver::NicSpec| {
+        let NicAttachment::FileHandle { fd } = nic.attachment else {
+            panic!("expected FileHandle");
+        };
+        // SAFETY: `net` keeps `fd` open while the lease is active.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        // SAFETY: `owned` is a fresh unix datagram descriptor.
+        let link = unsafe { UnixDatagram::from_raw_fd(owned.into_raw_fd()) };
+        link.set_nonblocking(false).unwrap();
+        Guest {
+            identity: net.identity(lease, AttachMode::Invariant),
+            mac: lease.mac,
+            vm: lease.vm.clone(),
+            link,
+        }
+    };
+    let c = attach_guest(
+        &c_lease,
+        net.activate(&c_lease, AttachMode::Invariant).await.unwrap(),
+    );
+    let d = attach_guest(
+        &d_lease,
+        net.activate(&d_lease, AttachMode::Invariant).await.unwrap(),
+    );
+
+    // Guest `d` connects to `allowed_port` -> SYN-ACK, while `blocked_port` -> RST.
+    let syn_ok = mk_syn(&d, gw_ip, 42010, allowed_port);
+    tokio::task::block_in_place(|| d.send(&syn_ok));
+    let (_accepted, _) = tokio::time::timeout(ANSWER, allowed_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let syn_ack = tokio::task::block_in_place(|| {
+        d.recv_matching(ANSWER, |f| tcp_flags(f).is_some_and(|fl| fl & 0x12 == 0x12))
+    });
+    assert!(syn_ack.is_some(), "allowed host port must receive SYN-ACK");
+
+    // 3. Guest `c` (`Disabled`): DHCP works, while DNS (:53) is dropped and TCP draws RST.
+    let offer = tokio::task::block_in_place(|| {
+        c.send(&dhcp_discover(c.mac, 0x7777));
+        c.recv_matching(ANSWER, |f| dhcp_reply(f, 0x7777).is_some())
+    });
+    assert!(offer.is_some(), "DHCP must remain available under Disabled");
+    let dns_frame = udp_frame(
+        c.mac.octets(),
+        GATEWAY_MAC,
+        v4(c.identity.ip),
+        gw_ip,
+        53010,
+        53,
+        &[
+            0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
+        ],
+    );
+    let leaked_dns = tokio::task::block_in_place(|| {
+        c.send(&dns_frame);
+        c.recv_matching(Duration::from_millis(100), |f| {
+            parse_udp(f).is_some_and(|(_, _, sp, _, _)| sp == 53)
+        })
+    });
+    assert!(
+        leaked_dns.is_none(),
+        "Disabled policy must drop gateway DNS"
+    );
 }

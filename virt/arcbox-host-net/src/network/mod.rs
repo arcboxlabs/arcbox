@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arcbox_net::darwin::datapath_loop::DatapathControl;
-use arcbox_net::darwin::guest_nat;
+use arcbox_net::darwin::guest_nat::{self, EgressPolicy};
 use arcbox_vm_driver::net::{
     AttachMode, GuestNetwork, HostIngress, NetworkIdentity, NetworkLease, NetworkMode,
     NetworkPolicy, NetworkReconcile,
@@ -91,6 +91,8 @@ struct State {
     used: BTreeSet<u32>,
     live: HashMap<VmId, Live>,
     quarantined: HashMap<VmId, NetworkLease>,
+    /// Optional per-VM outbound egress policy overrides.
+    egress_policies: HashMap<VmId, EgressPolicy>,
     /// The owner has replayed its durable leases; `reserve` is open.
     replayed: bool,
 }
@@ -135,6 +137,106 @@ impl HostNetwork {
     /// Where this view runs its VMs' datapaths.
     pub const fn placement(&self) -> DatapathPlacement {
         self.placement
+    }
+
+    /// Returns the network's default outbound [`EgressPolicy`].
+    #[must_use]
+    pub fn default_egress_policy(&self) -> EgressPolicy {
+        self.shared.services.default_egress_policy.clone()
+    }
+
+    /// Returns whether datapaths started by this network use the compact
+    /// Sandbox packet pool preset.
+    #[must_use]
+    pub fn compact_pool(&self) -> bool {
+        self.shared.services.compact_pool
+    }
+
+    /// Overrides the outbound [`EgressPolicy`] for `vm` before (or across)
+    /// [`GuestNetwork::activate`]. Cleaned up automatically when the lease is
+    /// released or finalized.
+    pub fn set_vm_egress_policy(&self, vm: &VmId, policy: EgressPolicy) {
+        self.state().egress_policies.insert(vm.clone(), policy);
+    }
+
+    /// Returns the effective outbound [`EgressPolicy`] for `vm`: its per-VM
+    /// override if configured, otherwise [`Self::default_egress_policy`].
+    #[must_use]
+    pub fn vm_egress_policy(&self, vm: &VmId) -> EgressPolicy {
+        self.state()
+            .egress_policies
+            .get(vm)
+            .cloned()
+            .unwrap_or_else(|| self.shared.services.default_egress_policy.clone())
+    }
+
+    /// Removes any per-VM [`EgressPolicy`] override registered for `vm`.
+    pub fn clear_vm_egress_policy(&self, vm: &VmId) -> Option<EgressPolicy> {
+        self.state().egress_policies.remove(vm)
+    }
+
+    /// Reserves a pool lease for `vm` and binds `egress_policy` to it
+    /// atomically so [`GuestNetwork::activate`] enforces `egress_policy`.
+    pub fn reserve_with_egress(
+        &self,
+        vm: &VmId,
+        policy: NetworkPolicy,
+        egress_policy: EgressPolicy,
+    ) -> Result<NetworkLease> {
+        self.reserve_inner(vm, policy, Some(egress_policy))
+    }
+
+    fn reserve_inner(
+        &self,
+        vm: &VmId,
+        policy: NetworkPolicy,
+        egress_policy: Option<EgressPolicy>,
+    ) -> Result<NetworkLease> {
+        if policy.mode != NetworkMode::Nat {
+            return Err(Error::Network(format!(
+                "network mode {:?} is not offered for host VMs; only nat is",
+                policy.mode
+            )));
+        }
+        let pool = self.pool();
+        let mut state = self.state();
+        if !state.replayed {
+            return Err(Error::Unavailable(
+                "the network's owner has not finished replaying its durable leases".into(),
+            ));
+        }
+        if state.quarantined.contains_key(vm) {
+            return Err(Error::Unavailable(format!(
+                "vm {vm} cleanup is awaiting host finalization"
+            )));
+        }
+        if state.live.contains_key(vm) {
+            return Err(Error::Network(format!("vm {vm} already holds a lease")));
+        }
+        let host = pool
+            .hosts()
+            .find(|host| !state.used.contains(host))
+            .ok_or_else(|| Error::Network("host network address pool exhausted".into()))?;
+        state.used.insert(host);
+        if let Some(egress) = egress_policy {
+            state.egress_policies.insert(vm.clone(), egress);
+        }
+        let lease = NetworkLease {
+            vm: vm.clone(),
+            ip: IpAddr::V4(pool.address(host)),
+            prefix_len: pool.prefix_len(),
+            gateway: IpAddr::V4(pool.gateway()),
+            mac: Pool::mac(host),
+            cleanup_token: uuid::Uuid::new_v4().to_string(),
+        };
+        state.live.insert(
+            vm.clone(),
+            Live {
+                lease: lease.clone(),
+                datapath: None,
+            },
+        );
+        Ok(lease)
     }
 
     /// The control handle of the datapath this network runs for `vm`: the
@@ -260,48 +362,7 @@ impl GuestNetwork for HostNetwork {
     /// host, so `Isolated` would be a promise it cannot keep, and there is
     /// no host link to bridge onto.
     async fn reserve(&self, vm: &VmId, policy: NetworkPolicy) -> Result<NetworkLease> {
-        if policy.mode != NetworkMode::Nat {
-            return Err(Error::Network(format!(
-                "network mode {:?} is not offered for host VMs; only nat is",
-                policy.mode
-            )));
-        }
-        let pool = self.pool();
-        let mut state = self.state();
-        if !state.replayed {
-            return Err(Error::Unavailable(
-                "the network's owner has not finished replaying its durable leases".into(),
-            ));
-        }
-        if state.quarantined.contains_key(vm) {
-            return Err(Error::Unavailable(format!(
-                "vm {vm} cleanup is awaiting host finalization"
-            )));
-        }
-        if state.live.contains_key(vm) {
-            return Err(Error::Network(format!("vm {vm} already holds a lease")));
-        }
-        let host = pool
-            .hosts()
-            .find(|host| !state.used.contains(host))
-            .ok_or_else(|| Error::Network("host network address pool exhausted".into()))?;
-        state.used.insert(host);
-        let lease = NetworkLease {
-            vm: vm.clone(),
-            ip: IpAddr::V4(pool.address(host)),
-            prefix_len: pool.prefix_len(),
-            gateway: IpAddr::V4(pool.gateway()),
-            mac: Pool::mac(host),
-            cleanup_token: uuid::Uuid::new_v4().to_string(),
-        };
-        state.live.insert(
-            vm.clone(),
-            Live {
-                lease: lease.clone(),
-                datapath: None,
-            },
-        );
-        Ok(lease)
+        self.reserve_inner(vm, policy, None)
     }
 
     /// Starts the lease's datapath (under [`DatapathPlacement::Network`])
@@ -329,8 +390,11 @@ impl GuestNetwork for HostNetwork {
                 Some(_) => {}
             }
         }
+        let egress_policy = self.vm_egress_policy(&lease.vm);
         let datapath = match self.placement {
-            DatapathPlacement::Network => Some(VmDatapath::start(&self.shared.services)?),
+            DatapathPlacement::Network => {
+                Some(VmDatapath::start(&self.shared.services, egress_policy)?)
+            }
             DatapathPlacement::Driver => None,
         };
         let attachment = match &datapath {
@@ -470,6 +534,7 @@ impl GuestNetwork for HostNetwork {
             match current {
                 Some(current) if *current == lease => {
                     state.quarantined.remove(&lease.vm);
+                    state.egress_policies.remove(&lease.vm);
                     state.used.remove(&host);
                     state.live.remove(&lease.vm).and_then(|live| live.datapath)
                 }

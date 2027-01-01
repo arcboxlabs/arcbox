@@ -31,6 +31,7 @@ mod network;
 mod pool;
 mod port_forward;
 
+pub use arcbox_net::darwin::guest_nat::EgressPolicy;
 pub use datapath::{DEFAULT_MTU, DatapathServices};
 pub use dns::{DnsPublisher, NoDns};
 pub use network::{DatapathPlacement, HostNetwork, NIC_ID};

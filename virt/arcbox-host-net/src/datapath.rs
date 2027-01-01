@@ -3,7 +3,7 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use arcbox_net::darwin::datapath_loop::DatapathControl;
-use arcbox_net::darwin::guest_nat::GuestNat;
+use arcbox_net::darwin::guest_nat::{EgressPolicy, GuestNat, GuestNatOptions};
 use arcbox_net::darwin::inbound_relay::InboundListenerManager;
 use arcbox_net::darwin::proxy_detect::ProxyEnvironment;
 use arcbox_net::dns::SharedDns;
@@ -31,6 +31,12 @@ pub struct DatapathServices {
     pub proxy: Option<ProxyEnvironment>,
     /// The MTU of the guest NIC: guest-bound UDP is fragmented to it.
     pub mtu: usize,
+    /// Default outbound isolation policy applied to sandbox datapaths unless
+    /// overridden per VM on [`HostNetwork`](crate::HostNetwork).
+    pub default_egress_policy: EgressPolicy,
+    /// Sizes each sandbox datapath's packet pool with the compact preset
+    /// (`256` × `2 KiB` + `32` × `64 KiB`) when `true`.
+    pub compact_pool: bool,
 }
 
 impl Default for DatapathServices {
@@ -39,6 +45,8 @@ impl Default for DatapathServices {
             dns: None,
             proxy: None,
             mtu: DEFAULT_MTU,
+            default_egress_policy: EgressPolicy::sandbox_restricted(),
+            compact_pool: true,
         }
     }
 }
@@ -57,19 +65,23 @@ pub struct VmDatapath {
 }
 
 impl VmDatapath {
-    /// Builds the datapath on a fresh socketpair and starts it on the
-    /// current tokio runtime.
-    pub fn start(services: &DatapathServices) -> Result<Self> {
+    /// Builds the datapath on a fresh socketpair with `egress_policy` and
+    /// starts it on the current tokio runtime.
+    pub fn start(services: &DatapathServices, egress_policy: EgressPolicy) -> Result<Self> {
         let (vm_fd, host_fd) = socketpair()?;
         let GuestNat {
             datapath,
             inbound,
             cancel,
-        } = GuestNat::new(
+        } = GuestNat::with_options(
             host_fd,
             services.mtu,
             services.dns.as_ref(),
             services.proxy.clone(),
+            GuestNatOptions {
+                egress_policy,
+                compact_pool: services.compact_pool,
+            },
         );
         let control = datapath.control();
         tokio::spawn(async move {
