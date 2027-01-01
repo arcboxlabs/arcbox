@@ -70,6 +70,9 @@ from memory. Every new file is added to the index below.
 
 ### Decisions
 
+- [0015 — Every host-exclusive guest vsock listener enforces `VMADDR_CID_HOST` via `accept_host_only`](adr/0015-host-only-vsock.md) (2027-01-01)
+- [0014 — Sandbox outbound traffic defaults to `EgressPolicy::SandboxRestricted` with explicit opt-in switches across VZ, HV, and nested Firecracker](adr/0014-sandbox-egress-policy-model.md) (2027-01-01)
+- [0013 — Guest VirtioFS shares are tiered by `GuestShareRole`, with isolated `share/system` and read-only `share/agent` roots and decomposed `/private`](adr/0013-guest-share-role-model.md) (2027-01-01)
 - [0012 — HV block I/O runs off vCPU execution threads](adr/0012-hv-block-io-runs-off-vcpu-threads.md) (proposed, 2027-01-01)
 - [0011 — Sandboxes run on the host, one VM each, with checkpoints in v1](adr/0011-sandboxes-run-on-the-host.md) (2026-11-01; supersedes the sandbox rows of `architecture/vm-stack-redesign.md`)
 - [0010 — vhost-user back-ends use ArcBox's own protocol layer, kqueue loop and `SplitQueue`](adr/0010-vhost-user-protocol-layer-is-arcbox-own.md) (2026-11-02)
@@ -129,6 +132,7 @@ from memory. Every new file is added to the index below.
 
 ### Logs
 
+- [2027-01-01 — P0 security hardening (V-01..V-15) and performance optimizations (P-01..P-07)](logs/2027-01-01-p0-hardening-and-p01-p07.md)
 - [2027-01-01 — Host `st_dev` remount drift heals under lock, and HV retires synchronous HVC block I/O after APFS CoW unshare stalls](logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md)
 - [2026-12-29 — HV `rx-inject` skips idle `InlineConn` `readv` scans on channel wakeups, `IcmpProxy` drops non-Echo frames before `EINVAL`, and guest/daemon steady-state log floods are silenced](logs/2026-12-29-hv-rx-inject-selective-readv-icmp-and-log-noise.md)
 - [2026-12-25 — Headless locked macOS Keychain skips CDSA unlock traps with backoff, and `[tls] enabled = false` disables local HTTPS cleanly](logs/2026-12-25-headless-keychain-locked-and-tls-config.md)
