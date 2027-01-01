@@ -1,5 +1,64 @@
 use super::segmentation::{FrameCtx, emit_data_frames};
-use super::{SynFlowKey, TcpBridge};
+use super::{FastPathConn, SynFlowKey, TcpBridge};
+
+/// Returns `true` if `a >= b` in 32-bit modular TCP sequence space.
+#[inline]
+fn seq_ge(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) < 0x8000_0000
+}
+
+impl FastPathConn {
+    /// Emits recovery frames from `buf` starting at `acked` (capped by
+    /// `max_bytes` and committed `our_seq`), plus our FIN when reached.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_recovery_frames(
+        &self,
+        ctx: &FrameCtx,
+        buf: &std::collections::VecDeque<u8>,
+        buf_base: u32,
+        fin_seq: Option<u32>,
+        acked: u32,
+        sent: u32,
+        max_bytes: usize,
+        frames: &mut Vec<Vec<u8>>,
+    ) -> (usize, bool) {
+        let in_flight = sent.wrapping_sub(acked);
+        let offset = acked.wrapping_sub(buf_base) as usize;
+        let mut emitted = 0usize;
+        if offset < buf.len() {
+            let take_len = (buf.len() - offset).min(in_flight as usize).min(max_bytes);
+            if take_len > 0 {
+                let data: Vec<u8> = buf.iter().skip(offset).take(take_len).copied().collect();
+                emit_data_frames(ctx, self, acked, &data, frames);
+                emitted = data.len();
+            }
+        }
+        let end_data_seq = acked.wrapping_add(emitted as u32);
+        let emitted_fin = if let Some(fin_seq) = fin_seq
+            && seq_ge(sent, fin_seq)
+            && seq_ge(fin_seq, acked)
+            && seq_ge(end_data_seq, fin_seq)
+        {
+            frames.push(crate::ethernet::build_tcp_fin_frame(
+                &crate::ethernet::TcpFrameParams {
+                    src_ip: self.remote_ip,
+                    dst_ip: self.guest_ip,
+                    src_port: self.remote_port,
+                    dst_port: self.guest_port,
+                    seq: fin_seq,
+                    ack: self.last_ack,
+                    window: 65535,
+                    src_mac: ctx.gw_mac,
+                    dst_mac: ctx.guest_mac,
+                },
+            ));
+            true
+        } else {
+            false
+        };
+        (emitted, emitted_fin)
+    }
+}
 
 impl TcpBridge {
     pub(super) fn intercept_open_at<const IP_START: usize, T: AsRef<[u8]>>(
@@ -444,40 +503,17 @@ impl TcpBridge {
                     if !nothing_in_flight {
                         let timed_out = now.duration_since(conn.last_progress) >= conn.rto;
                         if conn.fast_retransmit || timed_out {
-                            let offset = acked.wrapping_sub(*base) as usize;
-                            if offset < ring_buf.len() {
-                                // Clamp to in-flight bytes: the owner tees
-                                // after advancing SND.NXT, but never emit
-                                // past `sent` even if a racing tee briefly
-                                // runs ahead — the guest would ACK bytes
-                                // the intercept then rejects as beyond
-                                // `our_seq`.
-                                let data: Vec<u8> = ring_buf
-                                    .iter()
-                                    .skip(offset)
-                                    .take(in_flight as usize)
-                                    .copied()
-                                    .collect();
-                                emit_data_frames(&ctx, conn, acked, &data, &mut frames);
-                            }
-                            if let Some(fin_seq) = fin_seq
-                                && sent.wrapping_sub(fin_seq) < 0x8000_0000
-                                && fin_seq.wrapping_sub(acked) < 0x8000_0000
-                            {
-                                frames.push(crate::ethernet::build_tcp_fin_frame(
-                                    &crate::ethernet::TcpFrameParams {
-                                        src_ip: conn.remote_ip,
-                                        dst_ip: conn.guest_ip,
-                                        src_port: conn.remote_port,
-                                        dst_port: conn.guest_port,
-                                        seq: fin_seq,
-                                        ack: conn.last_ack,
-                                        window: 65535,
-                                        src_mac: gw_mac,
-                                        dst_mac: guest_mac,
-                                    },
-                                ));
-                            }
+                            let ring_base = *base;
+                            let _ = conn.emit_recovery_frames(
+                                &ctx,
+                                ring_buf,
+                                ring_base,
+                                fin_seq,
+                                acked,
+                                sent,
+                                usize::MAX,
+                                &mut frames,
+                            );
                             tracing::debug!(
                                 "Fast path inline retransmit {}:{} → {}:{} ({} bytes from seq={acked}, cause={}, rto={:?})",
                                 conn.remote_ip,
@@ -650,35 +686,16 @@ impl TcpBridge {
             if in_flight > 0 && in_flight < 0x8000_0000 {
                 let timed_out = now.duration_since(conn.last_progress) >= conn.rto;
                 if conn.fast_retransmit || timed_out {
-                    // Resend everything from the guest's ack point: buffered
-                    // data first, then the FIN if it is still unACKed. The
-                    // path beyond guest eth0 (bridge → veth → container
-                    // backlog) drops under burst; without this a single
-                    // dropped frame wedges the flow forever.
-                    let offset = acked.wrapping_sub(conn.retransmit_seq) as usize;
-                    if offset < conn.retransmit_buf.len() {
-                        let data: Vec<u8> =
-                            conn.retransmit_buf.iter().skip(offset).copied().collect();
-                        emit_data_frames(&ctx, conn, acked, &data, &mut frames);
-                    }
-                    if let Some(fin_seq) = conn.fin_seq
-                        && sent.wrapping_sub(fin_seq) < 0x8000_0000
-                        && fin_seq.wrapping_sub(acked) < 0x8000_0000
-                    {
-                        frames.push(crate::ethernet::build_tcp_fin_frame(
-                            &crate::ethernet::TcpFrameParams {
-                                src_ip: conn.remote_ip,
-                                dst_ip: conn.guest_ip,
-                                src_port: conn.remote_port,
-                                dst_port: conn.guest_port,
-                                seq: fin_seq,
-                                ack: conn.last_ack,
-                                window: 65535,
-                                src_mac: gw_mac,
-                                dst_mac: guest_mac,
-                            },
-                        ));
-                    }
+                    let _ = conn.emit_recovery_frames(
+                        &ctx,
+                        &conn.retransmit_buf,
+                        conn.retransmit_seq,
+                        conn.fin_seq,
+                        acked,
+                        sent,
+                        usize::MAX,
+                        &mut frames,
+                    );
                     tracing::debug!(
                         "Fast path retransmit {}:{} → {}:{} ({} bytes from seq={acked}, cause={}, rto={:?})",
                         conn.remote_ip,

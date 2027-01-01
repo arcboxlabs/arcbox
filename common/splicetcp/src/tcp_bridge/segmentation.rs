@@ -13,6 +13,23 @@ pub(super) struct FrameCtx {
     pub(super) guest_mac: [u8; 6],
 }
 
+/// Returns the payload size of a single emitted download data frame for `conn`.
+pub(super) fn segment_payload_len(ctx: &FrameCtx, conn: &FastPathConn) -> usize {
+    if ctx.large_frames
+        && conn.remote_ip.is_ipv4()
+        && conn.guest_ip.is_ipv4()
+        && conn.peer_mss >= GSO_SEGMENT_MSS
+    {
+        return LARGE_FRAME_MAX_PAYLOAD;
+    }
+    let peer_mss = if conn.guest_ip.is_ipv6() {
+        conn.peer_mss.max(1)
+    } else {
+        conn.peer_mss.max(TCP_MIN_MSS)
+    };
+    family_mss(conn.guest_ip, ctx.guest_mss).min(usize::from(peer_mss))
+}
+
 /// Builds guest-bound TCP data frames for `data` starting at `seq_start`:
 /// IPv4 GSO-style frames of at most [`LARGE_FRAME_MAX_PAYLOAD`] bytes when
 /// enabled and the peer accepts 1460-byte segments, MSS-clamped segmentation
@@ -52,12 +69,7 @@ pub(super) fn emit_data_frames(
         }
         return;
     }
-    let peer_mss = if conn.guest_ip.is_ipv6() {
-        conn.peer_mss.max(1)
-    } else {
-        conn.peer_mss.max(TCP_MIN_MSS)
-    };
-    let seg = family_mss(conn.guest_ip, ctx.guest_mss).min(usize::from(peer_mss));
+    let seg = segment_payload_len(ctx, conn);
     let mut offset = 0;
     while offset < data.len() {
         let chunk_end = (offset + seg).min(data.len());
