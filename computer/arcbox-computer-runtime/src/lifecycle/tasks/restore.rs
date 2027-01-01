@@ -137,7 +137,8 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
     // reconfiguration as the only restore work. From the claim on, the
     // slot's resources are owned by this restore and unwind through
     // rollback_restore like freshly created ones.
-    let pool_hit = claimed.is_some();
+    let mut pool_hit = claimed.is_some();
+    let mut claimed_slot_dir: Option<PathBuf> = None;
     // The id this restore's resources are keyed by (the slot's for a pool
     // hit), which is also the id the driver prepared the VMM under.
     let (prepared, resource_owner, rootfs, staged_checkpoint, pending_cow, t_prepared, t_staged) =
@@ -220,6 +221,7 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
             // Both phases were pre-executed by the slot; the timestamps
             // collapse so the completion log reports them honestly as ~0.
             let t_claimed = std::time::Instant::now();
+            claimed_slot_dir = Some(slot_vm_dir);
             (
                 slot_prepared,
                 slot_id,
@@ -265,18 +267,104 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
     // nothing is told how to reach it by address in the meantime.
     let settled_on_load = snap_meta.net_invariant.then(|| identity.clone()).flatten();
 
+    let (mut prepared, mut pending_cow, mut t_prepared, mut t_staged) =
+        (prepared, pending_cow, t_prepared, t_staged);
+
     // Load the image on the prepared VMM: the disk is the rootfs staging
-    // put in the VMM's reach, eth0 lands on the fresh TAP.
-    let loaded: Result<(Arc<dyn VmHandle>, Arc<dyn GuestAgent>)> = async {
-        let restore = restore_spec(&resource_owner, rootfs, nic.clone(), isolation.clone())?;
-        let handle: Arc<dyn VmHandle> =
-            Arc::from(prepared.restore(&staged_checkpoint, restore).await?);
-        let agent = agents.connect(Arc::clone(&handle), settled_on_load.as_ref())?;
-        Ok((handle, agent))
-    }
-    .await;
-    let (handle, agent) = match loaded {
-        Ok(loaded) => loaded,
+    // put in the VMM's reach, eth0 lands on the fresh TAP. If a claimed
+    // warm-pool slot fails before commit with a stale-slot or transport error
+    // (e.g. dead VMM or missing control socket), discard it cleanly and fall
+    // back once to a fresh cold prepare + restore.
+    let restore = match restore_spec(&resource_owner, rootfs, nic.clone(), isolation.clone()) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return Err(RestoreFailure {
+                error,
+                prepared: Some(prepared),
+                cow_handle: pending_cow,
+            });
+        }
+    };
+    let handle: Arc<dyn VmHandle> = match prepared.restore(&staged_checkpoint, restore).await {
+        Ok(handle) => Arc::from(handle),
+        Err(error)
+            if claimed_slot_dir.is_some()
+                && is_stale_slot_restore_error(prepared.alive(), &error) =>
+        {
+            let broken_dir = claimed_slot_dir.take().expect("checked is_some above");
+            warn!(
+                sandbox_id = %new_id,
+                slot_id = %resource_owner,
+                error = %error,
+                "claimed restore pool slot failed before commit; discarding broken slot and falling back to cold prepare"
+            );
+            discard_broken_slot(
+                new_id,
+                vm_dir,
+                &resource_owner,
+                &broken_dir,
+                prepared,
+                pending_cow.take(),
+                instance,
+                lease,
+                net_invariant,
+                config,
+                cow_manager,
+            )
+            .await?;
+
+            pool_hit = false;
+            let cold = prepare_and_stage_cold(
+                new_id,
+                snap_meta,
+                lease,
+                net_invariant,
+                vm_dir,
+                isolation,
+                config,
+                cow_manager,
+                driver,
+            )
+            .await?;
+            prepared = cold.prepared;
+            pending_cow = cold.cow_handle;
+            t_prepared = cold.t_prepared;
+            t_staged = cold.t_staged;
+            let cold_restore =
+                match restore_spec(new_id, cold.rootfs, nic.clone(), isolation.clone()) {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        return Err(RestoreFailure {
+                            error,
+                            prepared: Some(prepared),
+                            cow_handle: pending_cow,
+                        });
+                    }
+                };
+            match prepared
+                .restore(&cold.staged_checkpoint, cold_restore)
+                .await
+            {
+                Ok(handle) => Arc::from(handle),
+                Err(error) => {
+                    return Err(RestoreFailure {
+                        error: error.into(),
+                        prepared: Some(prepared),
+                        cow_handle: pending_cow,
+                    });
+                }
+            }
+        }
+        Err(error) => {
+            return Err(RestoreFailure {
+                error: error.into(),
+                prepared: Some(prepared),
+                cow_handle: pending_cow,
+            });
+        }
+    };
+    let agent = match agents.connect(Arc::clone(&handle), settled_on_load.as_ref()) {
+        Ok(agent) => agent,
         Err(error) => {
             return Err(RestoreFailure {
                 error,
@@ -516,4 +604,136 @@ async fn prepare_and_stage_cold(
         t_prepared,
         t_staged: Instant::now(),
     })
+}
+
+/// Discards a claimed pool slot whose `PreparedVm::restore` failed before
+/// commit so the restore can retry cleanly on a fresh cold `driver.prepare()`.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::result_large_err,
+    reason = "tears down every resource the failed slot handover acquired before cold fallback"
+)]
+async fn discard_broken_slot(
+    new_id: &str,
+    vm_dir: &Path,
+    slot_id: &str,
+    slot_vm_dir: &Path,
+    slot_prepared: Arc<dyn PreparedVm>,
+    slot_cow: Option<CowHandle>,
+    instance: &Arc<Mutex<ComputerRuntime>>,
+    lease: Option<&NetworkLease>,
+    net_invariant: bool,
+    config: &RuntimeConfig,
+    cow_manager: &CowManager,
+) -> std::result::Result<(), RestoreFailure> {
+    let record_runtime_dir = slot_prepared.record().runtime_dir;
+    // Kill and reap the broken slot's VMM first: dm-snapshot teardown
+    // returns EBUSY while a VMM still holds the block device open.
+    if let Err(error) = slot_prepared.discard().await {
+        return Err(RestoreFailure {
+            error: ComputerError::Process(format!(
+                "discard broken pool slot {slot_id} for sandbox {new_id}: {error}"
+            )),
+            prepared: Some(slot_prepared),
+            cow_handle: slot_cow,
+        });
+    }
+    if let Some(cow_handle) = slot_cow
+        && let Err(error) = cow_manager.teardown_checked(&cow_handle).await
+    {
+        return Err(RestoreFailure {
+            error: error.into(),
+            prepared: None,
+            cow_handle: Some(cow_handle),
+        });
+    }
+
+    let sandboxes_dir = PathBuf::from(&config.firecracker.data_dir).join("sandboxes");
+    for dir in [slot_vm_dir, record_runtime_dir.as_path()] {
+        if let Err(error) =
+            super::release::remove_managed_pool_dir(dir, vm_dir, &sandboxes_dir).await
+        {
+            warn!(
+                sandbox_id = %new_id,
+                slot_id = %slot_id,
+                path = %dir.display(),
+                %error,
+                "broken pool slot runtime dir not removed before cold fallback"
+            );
+        }
+    }
+
+    // The broken slot's VMM, CoW overlay, and runtime dir are gone; clear
+    // its ownership from the runtime and crash journal before cold prepare
+    // allocates fresh resources under `new_id`.
+    instance.lock().unwrap().pool_slot_id = None;
+    let cleared_journal = sandbox::reconcile::ComputerStateRecord::new(
+        new_id,
+        None,
+        lease.map(|lease| JournaledLease::from_snapshot(lease, net_invariant)),
+        None,
+        config,
+        None,
+    )
+    .and_then(|record| sandbox::reconcile::write_state_record(vm_dir, &record));
+    if let Err(error) = cleared_journal {
+        return Err(RestoreFailure {
+            error,
+            prepared: None,
+            cow_handle: None,
+        });
+    }
+    Ok(())
+}
+
+/// Whether a `PreparedVm::restore` failure on a claimed pre-warmed slot
+/// indicates the slot itself is dead or unreachable (exited VMM, missing
+/// control socket, broken transport) rather than a bad spec or checkpoint
+/// that a fresh cold prepare would hit identically.
+fn is_stale_slot_restore_error(slot_alive: bool, error: &arcbox_vm_driver::Error) -> bool {
+    match error {
+        arcbox_vm_driver::Error::InvalidSpec(_)
+        | arcbox_vm_driver::Error::ForeignCheckpoint(_)
+        | arcbox_vm_driver::Error::Network(_)
+        | arcbox_vm_driver::Error::PreconditionFailed(_) => false,
+        arcbox_vm_driver::Error::WrongState {
+            state: arcbox_vm_driver::VmState::Exited(_),
+            ..
+        } => true,
+        arcbox_vm_driver::Error::Io(io) => is_transport_io_error(io),
+        arcbox_vm_driver::Error::Driver { source, .. } => {
+            !slot_alive
+                || source
+                    .as_deref()
+                    .is_some_and(|err| error_chain_has_transport_io(err))
+        }
+        _ => !slot_alive,
+    }
+}
+
+fn is_transport_io_error(io: &std::io::Error) -> bool {
+    matches!(
+        io.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+fn error_chain_has_transport_io(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && is_transport_io_error(io)
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
 }
