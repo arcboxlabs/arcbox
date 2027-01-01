@@ -326,18 +326,29 @@ fn device_drift_rejects_inode_change_symlink_split_device_or_uuid_mismatch_witho
     fs::remove_file(&metadata).unwrap();
     fs::rename(&relocated, &metadata).unwrap();
 
+    let original = dir.path().join("original-meta.img");
     let copy = metadata.with_extension("copy");
     fs::copy(&metadata, &copy).unwrap();
+    fs::rename(&metadata, &original).unwrap();
     fs::rename(&copy, &metadata).unwrap();
     assert_rejected(&saved);
+    fs::remove_file(&metadata).unwrap();
+    fs::rename(&original, &metadata).unwrap();
 
-    // If the persisted manifest was rebound to different inodes on disk, an
-    // older in-memory manifest with drifted st_dev must not heal or pass.
+    // With the original file inodes restored on disk, `drifted.check_images_for_drift`
+    // succeeds and enters `heal_persisted_manifest`; if the persisted manifest on disk
+    // was rebound to different inodes, `heal_persisted_manifest` must reject without
+    // mutating the manifest.
     let mut mismatched_persisted = drifted.clone();
     mismatched_persisted.metadata.image.inode =
         mismatched_persisted.metadata.image.inode.wrapping_add(1);
     mismatched_persisted.save(&path).unwrap();
     let saved_mismatched = fs::read(&path).unwrap();
-    assert!(drifted.verify_images(dir.path()).is_err());
+    let err = drifted.verify_images(dir.path()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("persisted storage manifest belongs to a different volume pair"),
+        "unexpected error: {err}"
+    );
     assert_eq!(fs::read(&path).unwrap(), saved_mismatched);
 }

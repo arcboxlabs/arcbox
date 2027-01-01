@@ -79,6 +79,7 @@ Worker-specific coupling not in the shared doc:
 
 ## HVC block fast path is disabled (`ARCBOX_HVC_PROBE` returns `0`)
 
+Per [ADR 0012](../../docs/adr/0012-hv-block-io-runs-off-vcpu-threads.md),
 `vcpu_loop.rs` answers `ARCBOX_HVC_PROBE` (`0xC200_0000`) with `0` and
 `setup.rs` leaves `hvc_blk_fds` empty (`-ENODEV` on unsolicited `0xC200_0001..=5`
 calls), keeping the guest kernel's `drivers/arcbox_hvc_blk.c` inert so no
