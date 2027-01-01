@@ -24,8 +24,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::boot_proto::NetReconfigCommand;
-use crate::error::Result;
-use crate::file_proto::{FileStatDto, FsEventDto};
+use crate::error::{ComputerError, Result};
+use crate::file_proto::{FILE_STREAM_CHUNK_SIZE, FileStatDto, FsEventDto, MAX_FILE_SIZE};
 
 pub mod vm_proto;
 
@@ -180,10 +180,44 @@ pub trait GuestAgent: Send + Sync {
 /// File operations inside one running Computer.
 #[async_trait]
 pub trait GuestFiles: Send + Sync {
-    /// Read a whole file.
-    async fn read(&self, path: &str) -> Result<Vec<u8>>;
-    /// Write a whole file, creating it with `mode`.
-    async fn write(&self, path: &str, mode: u32, data: &[u8]) -> Result<()>;
+    /// Open a streaming file reader yielding at most `FILE_STREAM_CHUNK_SIZE`
+    /// (64 KiB) per chunk (`V-09`).
+    async fn open_read(&self, path: &str) -> Result<FileReader>;
+
+    /// Open a streaming file writer forwarding `FILE_STREAM_CHUNK_SIZE`
+    /// (64 KiB) frames (`V-09`). `mode == 0` preserves existing file mode on
+    /// overwrite and defaults new files to `0o644` in `vm-agent`.
+    async fn open_write(&self, path: &str, mode: u32) -> Result<FileWriter>;
+
+    /// Read a whole file into memory on top of [`Self::open_read`].
+    async fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let mut reader = self.open_read(path).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = reader.next_chunk().await? {
+            if out.len().saturating_add(chunk.len()) > MAX_FILE_SIZE {
+                return Err(ComputerError::Config(format!(
+                    "file exceeds the {MAX_FILE_SIZE}-byte read limit"
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    /// Write a whole file on top of [`Self::open_write`].
+    async fn write(&self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_FILE_SIZE {
+            return Err(ComputerError::Config(format!(
+                "file exceeds the {MAX_FILE_SIZE}-byte write limit"
+            )));
+        }
+        let mut writer = self.open_write(path, mode).await?;
+        for chunk in data.chunks(FILE_STREAM_CHUNK_SIZE) {
+            writer.write_chunk(chunk).await?;
+        }
+        writer.finish().await
+    }
+
     /// Stat one path; symlinks are reported, not followed.
     async fn stat(&self, path: &str) -> Result<FileStatDto>;
     /// List a directory, non-recursively, with full per-entry metadata.
@@ -198,6 +232,63 @@ pub trait GuestFiles: Send + Sync {
     /// Open a directory watch. The stream ends cleanly when the Computer
     /// stops; dropping it cancels the watch.
     async fn watch(&self, path: &str, recursive: bool) -> Result<DirWatch>;
+}
+
+/// Streaming file reader over the guest file channel (`V-09`).
+pub struct FileReader(Box<dyn FileReadStream>);
+
+impl FileReader {
+    /// Wrap a transport-specific read stream.
+    #[must_use]
+    pub fn new(inner: Box<dyn FileReadStream>) -> Self {
+        Self(inner)
+    }
+
+    /// Read the next chunk (at most `FILE_STREAM_CHUNK_SIZE` bytes), or
+    /// `Ok(None)` when the guest reaches EOF.
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        self.0.next_chunk().await
+    }
+}
+
+/// Transport-specific streaming file-read implementation.
+#[async_trait]
+pub trait FileReadStream: Send {
+    /// Next file chunk, or `Ok(None)` on clean `FILE_DONE`.
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>>;
+}
+
+/// Streaming file writer over the guest file channel (`V-09`).
+///
+/// Dropping a `FileWriter` without calling [`Self::finish`] aborts the upload
+/// without sending `FILE_DONE`, causing `vm-agent` to unlink its staging file.
+pub struct FileWriter(Box<dyn FileWriteStream>);
+
+impl FileWriter {
+    /// Wrap a transport-specific write stream.
+    #[must_use]
+    pub fn new(inner: Box<dyn FileWriteStream>) -> Self {
+        Self(inner)
+    }
+
+    /// Stream bytes to the guest in `FILE_STREAM_CHUNK_SIZE` frames.
+    pub async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        self.0.write_chunk(data).await
+    }
+
+    /// Commit the streamed file and await the guest's acknowledgement.
+    pub async fn finish(self) -> Result<()> {
+        self.0.finish().await
+    }
+}
+
+/// Transport-specific streaming file-write implementation.
+#[async_trait]
+pub trait FileWriteStream: Send {
+    /// Write bytes into the open guest file stream.
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()>;
+    /// Finalize the file (`FILE_DONE`) and await `FILE_ACK`.
+    async fn finish(self: Box<Self>) -> Result<()>;
 }
 
 /// A live directory watch inside one Computer.

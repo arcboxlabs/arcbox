@@ -16,8 +16,9 @@ use tokio::sync::mpsc;
 use super::files;
 use super::{HandleVsock, READY_PORT, clock, connect_to_port, exec, net, wait_port, wait_ready};
 use crate::agent::{
-    ClockSync, DirWatch, ExecInput, GuestAgent, GuestAgentFactory, GuestFiles, OutputChunk,
-    PortWait, ProbeGate, Readiness, ReadyGate, StartCommand,
+    ClockSync, DirWatch, ExecInput, FileReadStream, FileReader, FileWriteStream, FileWriter,
+    GuestAgent, GuestAgentFactory, GuestFiles, OutputChunk, PortWait, ProbeGate, Readiness,
+    ReadyGate, StartCommand,
 };
 use crate::boot_proto::NetReconfigCommand;
 use crate::error::Result;
@@ -78,12 +79,18 @@ impl GuestAgent for VmProtoAgent {
 
 #[async_trait]
 impl GuestFiles for VmProtoAgent {
-    async fn read(&self, path: &str) -> Result<Vec<u8>> {
-        files::read_file(self.vsock.as_ref(), path).await
+    async fn open_read(&self, path: &str) -> Result<FileReader> {
+        let data = files::read_file(self.vsock.as_ref(), path).await?;
+        Ok(FileReader::new(Box::new(OnceReader(Some(data)))))
     }
 
-    async fn write(&self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
-        files::write_file(self.vsock.as_ref(), path, mode, data).await
+    async fn open_write(&self, path: &str, mode: u32) -> Result<FileWriter> {
+        Ok(FileWriter::new(Box::new(BufferedWriter {
+            vsock: Arc::clone(&self.vsock),
+            path: path.to_owned(),
+            mode,
+            buf: Vec::new(),
+        })))
     }
 
     async fn stat(&self, path: &str) -> Result<FileStatDto> {
@@ -108,6 +115,34 @@ impl GuestFiles for VmProtoAgent {
 
     async fn watch(&self, path: &str, recursive: bool) -> Result<DirWatch> {
         files::watch_dir(self.vsock.as_ref(), path, recursive).await
+    }
+}
+
+struct OnceReader(Option<Vec<u8>>);
+
+#[async_trait]
+impl FileReadStream for OnceReader {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.take())
+    }
+}
+
+struct BufferedWriter {
+    vsock: Arc<dyn Vsock>,
+    path: String,
+    mode: u32,
+    buf: Vec<u8>,
+}
+
+#[async_trait]
+impl FileWriteStream for BufferedWriter {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<()> {
+        files::write_file(self.vsock.as_ref(), &self.path, self.mode, &self.buf).await
     }
 }
 

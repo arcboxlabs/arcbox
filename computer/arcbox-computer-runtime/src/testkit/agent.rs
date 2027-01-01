@@ -22,13 +22,15 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::agent::{
-    ClockSync, DirWatch, ExecInput, ExecInputMsg, ExitStatus, FsEvents, GuestAgent,
-    GuestAgentFactory, GuestFiles, OutputChunk, PortWait, ProbeGate, Readiness, ReadyGate,
-    StartCommand,
+    ClockSync, DirWatch, ExecInput, ExecInputMsg, ExitStatus, FileReadStream, FileReader,
+    FileWriteStream, FileWriter, FsEvents, GuestAgent, GuestAgentFactory, GuestFiles, OutputChunk,
+    PortWait, ProbeGate, Readiness, ReadyGate, StartCommand,
 };
 use crate::boot_proto::NetReconfigCommand;
 use crate::error::{ComputerError, Result};
-use crate::file_proto::{FileStatDto, FsEventDto, KIND_DIR, KIND_FILE};
+use crate::file_proto::{
+    FILE_STREAM_CHUNK_SIZE, FileStatDto, FsEventDto, KIND_DIR, KIND_FILE, MAX_FILE_SIZE,
+};
 
 /// What the guest does when it is asked to start a command.
 #[derive(Debug, Clone)]
@@ -369,23 +371,34 @@ fn stat_of(path: &str, entry: &Entry) -> FileStatDto {
 
 #[async_trait]
 impl GuestFiles for FakeAgent {
-    async fn read(&self, path: &str) -> Result<Vec<u8>> {
+    async fn open_read(&self, path: &str) -> Result<FileReader> {
         match lock(&self.shared.files).get(path) {
-            Some(Entry::File { data, .. }) => Ok(data.clone()),
-            Some(Entry::Dir { .. }) => Err(ComputerError::Vsock(format!("{path} is a directory"))),
+            Some(Entry::File { data, .. }) => {
+                if data.len() > MAX_FILE_SIZE {
+                    return Err(ComputerError::Config(format!(
+                        "file exceeds the {MAX_FILE_SIZE}-byte read limit"
+                    )));
+                }
+                Ok(FileReader::new(Box::new(FakeFileReader {
+                    data: data.clone(),
+                    offset: 0,
+                })))
+            }
+            Some(Entry::Dir { .. }) => Err(ComputerError::Config(format!("{path} is a directory"))),
             None => Err(ComputerError::PathNotFound(path.to_owned())),
         }
     }
 
-    async fn write(&self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
-        lock(&self.shared.files).insert(
-            path.to_owned(),
-            Entry::File {
-                data: data.to_vec(),
-                mode,
-            },
-        );
-        Ok(())
+    async fn open_write(&self, path: &str, mode: u32) -> Result<FileWriter> {
+        if matches!(lock(&self.shared.files).get(path), Some(Entry::Dir { .. })) {
+            return Err(ComputerError::Config(format!("{path} is a directory")));
+        }
+        Ok(FileWriter::new(Box::new(FakeFileWriter {
+            shared: Arc::clone(&self.shared),
+            path: path.to_owned(),
+            mode,
+            buf: Vec::new(),
+        })))
     }
 
     async fn stat(&self, path: &str) -> Result<FileStatDto> {
@@ -463,6 +476,70 @@ impl GuestFiles for FakeAgent {
         let (tx, events) = mpsc::unbounded_channel();
         lock(&self.shared.watchers).push(tx);
         Ok(DirWatch::new(Box::new(FakeWatch { events })))
+    }
+}
+
+struct FakeFileReader {
+    data: Vec<u8>,
+    offset: usize,
+}
+
+#[async_trait]
+impl FileReadStream for FakeFileReader {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.offset >= self.data.len() {
+            return Ok(None);
+        }
+        let end = (self.offset + FILE_STREAM_CHUNK_SIZE).min(self.data.len());
+        let chunk = self.data[self.offset..end].to_vec();
+        self.offset = end;
+        Ok(Some(chunk))
+    }
+}
+
+struct FakeFileWriter {
+    shared: Arc<Shared>,
+    path: String,
+    mode: u32,
+    buf: Vec<u8>,
+}
+
+#[async_trait]
+impl FileWriteStream for FakeFileWriter {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        if self.buf.len().saturating_add(data.len()) > MAX_FILE_SIZE {
+            return Err(ComputerError::Config(format!(
+                "file exceeds the {MAX_FILE_SIZE}-byte write limit"
+            )));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<()> {
+        let mut files = lock(&self.shared.files);
+        let effective_mode = if self.mode == 0 {
+            match files.get(&self.path) {
+                Some(Entry::File { mode, .. }) => *mode,
+                Some(Entry::Dir { .. }) => {
+                    return Err(ComputerError::Config(format!(
+                        "{} is a directory",
+                        self.path
+                    )));
+                }
+                None => 0o644,
+            }
+        } else {
+            self.mode & 0o7777
+        };
+        files.insert(
+            self.path,
+            Entry::File {
+                data: self.buf,
+                mode: effective_mode,
+            },
+        );
+        Ok(())
     }
 }
 
