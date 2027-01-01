@@ -94,6 +94,7 @@ async fn drive(channel: Channel, metrics: &mut RunMetrics, params: Params) -> Re
                     }),
                     network: Some(NetworkSpec {
                         mode: NetworkMode::Enabled.into(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }))

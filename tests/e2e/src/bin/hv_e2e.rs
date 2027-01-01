@@ -92,11 +92,16 @@ fn run() -> Result<(), String> {
         .and_then(|s| s.parse::<u64>().ok())
         .map_or_else(|| Duration::from_secs(30), Duration::from_secs);
 
-    // Share the host data dir (default: ~/.arcbox) under the "arcbox"
-    // tag. This is what the production daemon does — the guest's init
-    // finds `bin/arcbox-agent` on the mount and execs it. Without this,
-    // no agent is running and all RPCs time out.
-    let share_dir = resolve_data_dir()?;
+    // Prefer the isolated SystemVm share root (`<data_dir>/share/system`) when
+    // staged by the daemon, falling back to `<data_dir>` when a developer
+    // manually placed a cross-compiled `bin/arcbox-agent` there.
+    let data_dir = resolve_data_dir()?;
+    let system_share = arcbox_constants::paths::share_system_dir(&data_dir);
+    let share_dir = if system_share.join("bin/arcbox-agent").exists() {
+        system_share
+    } else {
+        data_dir
+    };
     if !share_dir.join("bin/arcbox-agent").exists() {
         return Err(format!(
             "bin/arcbox-agent not found under {}; cross-compile with `cargo build -p arcbox-agent --target aarch64-unknown-linux-musl --release` and copy the output there",

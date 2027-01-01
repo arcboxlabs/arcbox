@@ -1,9 +1,11 @@
 //! VirtioFS file-I/O baseline (perf-target table: File I/O > 90% of native).
 //!
-//! Boots an isolated VZ daemon, copies the musl bench binary into the
-//! daemon's data dir (guest-visible under the `/arcbox` VirtioFS share),
-//! runs the suite inside the guest against that share, then runs the same
-//! suite natively on the host against a directory on the same volume.
+//! Boots an isolated VZ daemon, stages the musl bench binary into an isolated
+//! host `TempDir` outside `<data_dir>` (shared into the System VM via VirtioFS
+//! while `<data_dir>/share/system/` at `/arcbox` and `<data_dir>` remain
+//! blocked from ordinary container bind mounts under V-02), runs the suite
+//! inside a container against that VirtioFS share, then runs the same suite
+//! natively on the host against a directory on the same volume.
 //! Both JSON reports land in `target/bench-virtiofs/` for comparison —
 //! this test measures and records; it does not assert a ratio (there is
 //! no baseline yet to regress against).
@@ -95,14 +97,27 @@ fn scenario(
     let image = std::env::var("ARCBOX_E2E_IMAGE").unwrap_or_else(|_| "alpine:latest".to_owned());
     metrics.time("docker_pull", || ensure_image(data_dir, &image))?;
 
-    // Stage the guest binary inside the share so the guest sees it at
-    // /arcbox/bench without any image plumbing.
-    let stage = data_dir.join("bench");
+    // Stage the guest binary in an isolated host TempDir outside `data_dir`
+    // (`data_dir` and `/arcbox` `<data_dir>/share/system/` are blocked from
+    // container bind mounts under V-02, while host temp directories are shared
+    // into the System VM via `private-var-folders` / `private-tmp` VirtioFS).
+    let stage_dir = tempfile::Builder::new()
+        .prefix("arcbox-bench-virtiofs-stage-")
+        .tempdir()
+        .context("creating isolated VirtioFS bench directory")?;
+    let stage = stage_dir.path();
     // The bench refuses a missing --target; both scratch dirs are created
     // host-side (the guest sees them through the share).
     std::fs::create_dir_all(stage.join("scratch"))?;
-    std::fs::copy(guest_bin, stage.join("arcbox-bench-virtiofs"))
-        .context("staging guest bench binary into the share")?;
+    let staged_bin = stage.join("arcbox-bench-virtiofs");
+    std::fs::copy(guest_bin, &staged_bin).context("staging guest bench binary into the share")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))
+            .context("setting executable permission on staged guest bench binary")?;
+    }
+    let mount = format!("{}:/b", stage.display());
 
     // In-guest run against the VirtioFS share (scratch inside the share).
     let guest_output = metrics.time("guest_bench", || {
@@ -112,7 +127,7 @@ fn scenario(
                 "run",
                 "--rm",
                 "-v",
-                "/arcbox/bench:/b",
+                &mount,
                 &image,
                 "/b/arcbox-bench-virtiofs",
                 "--all",
@@ -134,8 +149,8 @@ fn scenario(
         .context("running guest bench suite")
     })?;
 
-    // Native baseline on the host, same volume as the data dir.
-    let native_scratch = data_dir.join("bench/native-scratch");
+    // Native baseline on the host, same volume as the VirtioFS scratch dir.
+    let native_scratch = stage.join("native-scratch");
     std::fs::create_dir_all(&native_scratch)?;
     let native_output = metrics.time("native_bench", || -> Result<String> {
         let mut command = std::process::Command::new(host_bin);
