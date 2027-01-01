@@ -1,11 +1,10 @@
 /** `e2b`'s `Sandbox`, backed by `@arcbox/sandbox`. */
 
-import type {
-  ConnectionOptions,
-  Sandbox as ArcBoxSandbox,
-  SandboxState,
-} from "../index";
-import { ArcBox, NotFoundError } from "../index";
+import { isObjectEmpty } from "foxts/is-object-empty";
+
+import type { ConnectionOptions, SandboxState } from "../index";
+import { ArcBox, NotFoundError, Sandbox as ArcBoxSandbox } from "../index";
+import { createClientContext } from "../transport";
 
 import { Commands, Pty } from "./commands";
 import { unsupported } from "./errors";
@@ -18,10 +17,9 @@ export const DEFAULT_SANDBOX_TIMEOUT_MS = 300000;
 /**
  * Connection options.
  *
- * The E2B cloud knobs (`apiKey`, `domain`, `accessToken`, …) are
- * accepted and ignored — a local daemon authenticates by socket
- * permissions — so an app that reads `E2B_API_KEY` from its environment
- * keeps working unchanged. `connection` is the ArcBox escape hatch.
+ * Caller options (`apiUrl`, `domain`, `debug`, `apiKey`, `accessToken`,
+ * `requestTimeoutMs`, `headers`) are forwarded into the underlying ArcBox
+ * connection unless explicitly overridden by `connection`.
  */
 export interface ConnectionOpts {
   apiKey?: string;
@@ -131,17 +129,38 @@ export class Sandbox {
 
   readonly #client: ArcBox;
   readonly #sandbox: ArcBoxSandbox;
+  readonly #connection: ConnectionOptions;
   /** Host ports resolved by {@link exposePort}, keyed by sandbox port. */
   readonly #hosts = new Map<number, string>();
 
-  constructor(client: ArcBox, sandbox: ArcBoxSandbox) {
+  constructor(
+    client: ArcBox,
+    sandbox: ArcBoxSandbox,
+    connection: ConnectionOptions = {},
+  ) {
     this.#client = client;
     this.#sandbox = sandbox;
+    this.#connection = connection;
     this.sandboxId = sandbox.id;
     this.files = new Filesystem(sandbox.files);
     this.commands = new Commands(sandbox.commands);
     this.pty = new Pty(sandbox.commands);
     this.git = new Git(this.commands);
+  }
+
+  #sandboxFor(opts?: ConnectionOpts): ArcBoxSandbox {
+    if (opts === undefined) {
+      return this.#sandbox;
+    }
+    const merged = resolveE2BConnection(opts, this.#connection);
+    return new ArcBoxSandbox(createClientContext(merged), this.sandboxId);
+  }
+
+  #clientFor(opts?: ConnectionOpts): ArcBox {
+    if (opts === undefined) {
+      return this.#client;
+    }
+    return new ArcBox(resolveE2BConnection(opts, this.#connection));
   }
 
   /** Create a sandbox from a template. */
@@ -160,7 +179,8 @@ export class Sandbox {
       (typeof templateOrOpts === "string" ? maybeOpts : templateOrOpts) ?? {};
     const template =
       typeof templateOrOpts === "string" ? templateOrOpts : opts.template;
-    const client = new ArcBox(opts.connection);
+    const connection = resolveE2BConnection(opts);
+    const client = new ArcBox(connection);
     const sandbox = await client.create(normalizeTemplate(template), {
       ttlMs: opts.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
       ...(opts.metadata !== undefined && { labels: opts.metadata }),
@@ -169,7 +189,7 @@ export class Sandbox {
         network: opts.allowInternetAccess,
       }),
     });
-    return new Sandbox(client, sandbox);
+    return new Sandbox(client, sandbox, connection);
   }
 
   /** Attach to an existing sandbox, resuming it when paused. */
@@ -178,9 +198,10 @@ export class Sandbox {
     sandboxId: string,
     opts: SandboxConnectOpts = {},
   ): Promise<Sandbox> {
-    const client = new ArcBox(opts.connection);
+    const connection = resolveE2BConnection(opts);
+    const client = new ArcBox(connection);
     const sandbox = await client.connect(sandboxId);
-    const handle = new Sandbox(client, sandbox);
+    const handle = new Sandbox(client, sandbox, connection);
     if (opts.timeoutMs !== undefined) {
       await handle.setTimeout(opts.timeoutMs);
     }
@@ -196,7 +217,7 @@ export class Sandbox {
    */
   static list(this: void, opts: SandboxListOpts = {}): SandboxPaginator {
     const collect = async (): Promise<SandboxInfo[]> => {
-      const client = new ArcBox(opts.connection);
+      const client = new ArcBox(resolveE2BConnection(opts));
       const wanted = opts.query?.state;
       const rows: SandboxInfo[] = [];
       for await (const summary of client.list({
@@ -230,7 +251,9 @@ export class Sandbox {
     opts: ConnectionOpts = {},
   ): Promise<boolean> {
     try {
-      await (await new ArcBox(opts.connection).connect(sandboxId)).kill();
+      await (
+        await new ArcBox(resolveE2BConnection(opts)).connect(sandboxId)
+      ).kill();
       return true;
     } catch (error) {
       if (error instanceof NotFoundError) {
@@ -247,7 +270,9 @@ export class Sandbox {
     timeoutMs: number,
     opts: ConnectionOpts = {},
   ): Promise<void> {
-    const sandbox = await new ArcBox(opts.connection).connect(sandboxId);
+    const sandbox = await new ArcBox(resolveE2BConnection(opts)).connect(
+      sandboxId,
+    );
     await sandbox.setLifecycle({ ttlMs: timeoutMs });
   }
 
@@ -257,9 +282,9 @@ export class Sandbox {
    * `false` covers a missing sandbox too, matching `e2b`, where a killed
    * sandbox reports not-running rather than raising.
    */
-  async isRunning(): Promise<boolean> {
+  async isRunning(opts?: ConnectionOpts): Promise<boolean> {
     try {
-      const info = await this.#sandbox.info();
+      const info = await this.#sandboxFor(opts).info();
       return info.state === "ready" || info.state === "running";
     } catch (error) {
       if (error instanceof NotFoundError) {
@@ -275,14 +300,14 @@ export class Sandbox {
    * `e2b` only ever extends; ArcBox replaces, so a shorter value here
    * genuinely shortens the sandbox's life.
    */
-  async setTimeout(timeoutMs: number): Promise<void> {
-    await this.#sandbox.setLifecycle({ ttlMs: timeoutMs });
+  async setTimeout(timeoutMs: number, opts?: ConnectionOpts): Promise<void> {
+    await this.#sandboxFor(opts).setLifecycle({ ttlMs: timeoutMs });
   }
 
   /** Kill the sandbox. Resolves `false` when it was already gone. */
-  async kill(): Promise<boolean> {
+  async kill(opts?: ConnectionOpts): Promise<boolean> {
     try {
-      await this.#sandbox.kill();
+      await this.#sandboxFor(opts).kill();
       return true;
     } catch (error) {
       if (error instanceof NotFoundError) {
@@ -293,14 +318,14 @@ export class Sandbox {
   }
 
   /** Pause the sandbox, checkpointing it under the same id. */
-  async pause(): Promise<boolean> {
-    await this.#sandbox.pause();
+  async pause(opts?: ConnectionOpts): Promise<boolean> {
+    await this.#sandboxFor(opts).pause();
     return true;
   }
 
   /** Deprecated `e2b` alias for {@link pause}. */
-  async betaPause(): Promise<boolean> {
-    return this.pause();
+  async betaPause(opts?: ConnectionOpts): Promise<boolean> {
+    return this.pause(opts);
   }
 
   /**
@@ -309,14 +334,17 @@ export class Sandbox {
    * Routed through the entry point's connect, which settles a pausing
    * checkpoint, resumes a paused one, and waits out a starting boot.
    */
-  async connect(): Promise<this> {
-    await this.#client.connect(this.sandboxId);
+  async connect(opts?: SandboxConnectOpts): Promise<this> {
+    await this.#clientFor(opts).connect(this.sandboxId);
+    if (opts?.timeoutMs !== undefined) {
+      await this.setTimeout(opts.timeoutMs, opts);
+    }
     return this;
   }
 
   /** Current state of the sandbox, in `e2b`'s shape. */
-  async getInfo(): Promise<SandboxInfo> {
-    const info = await this.#sandbox.info();
+  async getInfo(opts?: ConnectionOpts): Promise<SandboxInfo> {
+    const info = await this.#sandboxFor(opts).info();
     const out: SandboxInfo = {
       sandboxId: info.id,
       templateId: info.template,
@@ -412,4 +440,67 @@ export class Sandbox {
  */
 function normalizeTemplate(template: string | undefined): string {
   return template === undefined || template === "base" ? "" : template;
+}
+
+/**
+ * Translate E2B connection options into ArcBox {@link ConnectionOptions},
+ * merging over `base` when an instance method supplies per-call overrides.
+ *
+ * Precedence: `opts.connection` > top-level `opts` > `base`.
+ */
+export function resolveE2BConnection(
+  opts: ConnectionOpts = {},
+  base?: ConnectionOptions,
+): ConnectionOptions {
+  const explicit = opts.connection;
+  const debug = explicit?.debug ?? opts.debug ?? base?.debug;
+
+  let derivedApiUrl: string | undefined;
+  if (opts.apiUrl !== undefined) {
+    derivedApiUrl = opts.apiUrl;
+  } else if (opts.domain !== undefined) {
+    const trimmed = opts.domain.trim();
+    if (trimmed !== "") {
+      derivedApiUrl =
+        trimmed.startsWith("http://") || trimmed.startsWith("https://")
+          ? trimmed
+          : `${debug === true ? "http" : "https"}://${trimmed}`;
+    }
+  }
+
+  const socketPath =
+    explicit?.socketPath ??
+    (derivedApiUrl === undefined && explicit?.apiUrl === undefined
+      ? base?.socketPath
+      : undefined);
+  const apiUrl =
+    explicit?.apiUrl ??
+    (explicit?.socketPath === undefined
+      ? (derivedApiUrl ?? base?.apiUrl)
+      : undefined);
+
+  const apiKey =
+    explicit?.apiKey ?? opts.apiKey ?? opts.accessToken ?? base?.apiKey;
+  const requestTimeoutMs =
+    explicit?.requestTimeoutMs ??
+    opts.requestTimeoutMs ??
+    base?.requestTimeoutMs;
+  const transport = explicit?.transport ?? base?.transport;
+
+  const mergedHeaders: Record<string, string> = {
+    ...base?.headers,
+    ...opts.headers,
+    ...explicit?.headers,
+  };
+  const hasHeaders = !isObjectEmpty(mergedHeaders);
+
+  return {
+    ...(socketPath !== undefined && { socketPath }),
+    ...(apiUrl !== undefined && { apiUrl }),
+    ...(apiKey !== undefined && { apiKey }),
+    ...(requestTimeoutMs !== undefined && { requestTimeoutMs }),
+    ...(debug !== undefined && { debug }),
+    ...(hasHeaders && { headers: mergedHeaders }),
+    ...(transport !== undefined && { transport }),
+  };
 }
