@@ -19,6 +19,16 @@ const APB_PCLK_PHANDLE: u32 = 2;
 
 use super::*;
 
+/// Builds the host FUSE [`arcbox_fs::FsConfig`] for a guest `VirtioFS` share.
+fn hv_fs_server_config(dir: &crate::vmm::SharedDirConfig) -> arcbox_fs::FsConfig {
+    arcbox_fs::FsConfig {
+        tag: dir.tag.clone(),
+        source: dir.host_path.to_string_lossy().into_owned(),
+        read_only: dir.read_only,
+        ..arcbox_fs::FsConfig::default()
+    }
+}
+
 /// Fills `buf` with fresh entropy from the host CSPRNG for the FDT boot seeds
 /// (`rng-seed`, `kaslr-seed`). Fails fast: a weak or absent boot seed is a real
 /// security regression, so we propagate the error rather than seed with a
@@ -316,11 +326,7 @@ impl HvMachine {
                 shared_dir: dir.host_path.to_string_lossy().into_owned(),
             };
 
-            let server_config = arcbox_fs::FsConfig {
-                tag: dir.tag.clone(),
-                source: dir.host_path.to_string_lossy().into_owned(),
-                ..arcbox_fs::FsConfig::default()
-            };
+            let server_config = hv_fs_server_config(dir);
             let mut server = arcbox_fs::FsServer::new(server_config);
             server
                 .start()
@@ -825,5 +831,83 @@ impl HvMachine {
         );
 
         Ok((kernel_entry, fdt_addr.raw_value()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::vmm::SharedDirConfig;
+
+    #[test]
+    fn shared_dir_read_only_propagates_to_hv_fs_server() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let rw_cfg = hv_fs_server_config(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "rw".into(),
+            read_only: false,
+        });
+        assert!(!rw_cfg.read_only);
+
+        let ro_cfg = hv_fs_server_config(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "ro".into(),
+            read_only: true,
+        });
+        assert!(ro_cfg.read_only);
+        assert_eq!(ro_cfg.tag, "ro");
+
+        let mut server = arcbox_fs::FsServer::new(ro_cfg);
+        server.start().unwrap();
+        let handler: Arc<dyn arcbox_virtio::fs::FuseRequestHandler> = Arc::new(server);
+        let mut fs = arcbox_virtio::fs::VirtioFs::with_handler(
+            arcbox_virtio::fs::FsConfig {
+                tag: "ro".into(),
+                num_queues: 1,
+                queue_size: 1024,
+                shared_dir: dir.path().to_string_lossy().into_owned(),
+            },
+            handler,
+        );
+
+        // FUSE_INIT (opcode 26)
+        let mut init = Vec::new();
+        for v in [56u32, 26] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        init.extend_from_slice(&1u64.to_le_bytes());
+        init.resize(40, 0);
+        for v in [7u32, 31, 128 << 10, 0] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        let init_reply = fs.process_request(&init).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(init_reply[4..8].try_into().unwrap()),
+            0,
+            "FUSE_INIT must succeed on read-only HV share"
+        );
+
+        // FUSE_MKDIR (opcode 9) must be rejected with -EROFS.
+        let name = b"denied\0";
+        let len = (40 + 8 + name.len()) as u32;
+        let mut mkdir = Vec::new();
+        mkdir.extend_from_slice(&len.to_le_bytes());
+        mkdir.extend_from_slice(&9u32.to_le_bytes());
+        mkdir.extend_from_slice(&2u64.to_le_bytes());
+        mkdir.extend_from_slice(&1u64.to_le_bytes());
+        mkdir.resize(40, 0);
+        mkdir.extend_from_slice(&0o755u32.to_le_bytes());
+        mkdir.extend_from_slice(&0u32.to_le_bytes());
+        mkdir.extend_from_slice(name);
+        let mkdir_reply = fs.process_request(&mkdir).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(mkdir_reply[4..8].try_into().unwrap()),
+            -libc::EROFS,
+            "read-only HV VirtioFS share must reject mutations with EROFS"
+        );
+        assert!(!dir.path().join("denied").exists());
     }
 }

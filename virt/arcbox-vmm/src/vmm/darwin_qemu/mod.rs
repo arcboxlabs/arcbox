@@ -178,11 +178,12 @@ impl QemuMachine {
         };
 
         // Each back-end serves before QEMU starts, which blocks in device
-        // realize until it answers. Like HV, a share has no read-only mode.
+        // realize until it answers. Read-only shares enforce EROFS in the host
+        // FUSE dispatcher, matching HV.
         let mut shares = Vec::with_capacity(self.config.shared_dirs.len());
         for dir in &self.config.shared_dirs {
             let (ours, theirs) = stream_pair()?;
-            let backend = FsShare::new(&dir.tag, &dir.host_path)
+            let backend = qemu_fs_share(dir)
                 .spawn(ours)
                 .map_err(|e| VmmError::Device(format!("virtio-fs share {}: {e}", dir.tag)))?;
             self.shares.push(backend);
@@ -510,6 +511,11 @@ fn stream_pair() -> Result<(UnixStream, OwnedFd)> {
     Ok((ours, OwnedFd::from(theirs)))
 }
 
+/// Builds the vhost-user [`FsShare`] for a guest `VirtioFS` directory.
+fn qemu_fs_share(dir: &crate::vmm::SharedDirConfig) -> FsShare {
+    FsShare::new(&dir.tag, &dir.host_path).with_read_only(dir.read_only)
+}
+
 fn set_nonblocking(fd: RawFd) -> Result<()> {
     // SAFETY: F_GETFL/F_SETFL on a descriptor the caller owns.
     unsafe {
@@ -519,4 +525,33 @@ fn set_nonblocking(fd: RawFd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vmm::SharedDirConfig;
+
+    #[test]
+    fn shared_dir_read_only_propagates_to_qemu_fs_share() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let rw_share = qemu_fs_share(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "rw".into(),
+            read_only: false,
+        });
+        assert!(!rw_share.read_only);
+        assert_eq!(rw_share.tag, "rw");
+        assert_eq!(rw_share.source, dir.path());
+
+        let ro_share = qemu_fs_share(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "ro".into(),
+            read_only: true,
+        });
+        assert!(ro_share.read_only);
+        assert_eq!(ro_share.tag, "ro");
+        assert_eq!(ro_share.source, dir.path());
+    }
 }
