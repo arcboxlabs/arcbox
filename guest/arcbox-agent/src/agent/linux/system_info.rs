@@ -31,7 +31,14 @@ pub(super) async fn handle_get_system_info() -> RpcResponse {
 /// the bridge NIC's IPv4 address on its own, when the guest has one.
 struct Addresses {
     all: Vec<String>,
+    bridge_if: Option<String>,
     bridge_v4: Option<Ipv4Addr>,
+}
+
+/// The bridge NIC's interface name and IPv4 address, when the guest has both.
+pub(super) fn bridge_interface_and_ipv4() -> Option<(String, Ipv4Addr)> {
+    let addresses = interface_addresses();
+    addresses.bridge_if.zip(addresses.bridge_v4)
 }
 
 /// The bridge NIC's IPv4 address, when the guest has one: the address the
@@ -48,6 +55,7 @@ pub(super) fn bridge_ipv4() -> Option<Ipv4Addr> {
 fn interface_addresses() -> Addresses {
     let mut addresses = Addresses {
         all: Vec::new(),
+        bridge_if: None,
         bridge_v4: None,
     };
     let interfaces = match nix::ifaddrs::getifaddrs() {
@@ -77,6 +85,7 @@ fn interface_addresses() -> Addresses {
             && addresses.bridge_v4.is_none()
             && bridge.as_deref() == Some(interface.interface_name.as_str())
         {
+            addresses.bridge_if = Some(interface.interface_name);
             addresses.bridge_v4 = Some(v4);
         }
         let ip = ip.to_string();

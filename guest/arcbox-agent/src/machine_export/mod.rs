@@ -19,9 +19,10 @@
 //! idempotently: the endpoint lives as long as the machine does.
 
 mod attr;
+mod firewall;
 mod ids;
 // The listeners have one caller, the Linux RPC handler; the filesystem
-// below them is unit-tested on a host build.
+// and firewall rule builders below them are unit-tested on a host build.
 #[cfg(target_os = "linux")]
 mod server;
 mod vfs;
@@ -64,24 +65,36 @@ impl ExportConfig {
     }
 }
 
-/// Serves `root` on `bridge` for the peers in `config`, once: a later call
-/// returns the endpoint the first one started, whatever it asked for.
+/// Serves `root` on `bridge` (`bridge_if`) for the peers in `config`, once:
+/// a later call returns the endpoint the first one started.
 #[cfg(target_os = "linux")]
 pub async fn ensure(
     root: std::path::PathBuf,
+    bridge_if: &str,
     bridge: std::net::Ipv4Addr,
     config: ExportConfig,
 ) -> Result<Endpoint, String> {
     static ENDPOINT: tokio::sync::OnceCell<Endpoint> = tokio::sync::OnceCell::const_new();
+    let bridge_if = bridge_if.to_owned();
     ENDPOINT
         .get_or_try_init(|| async move {
-            server::serve(root, bridge, config)
+            server::serve(root, &bridge_if, bridge, config)
                 .await
                 .map_err(|e| format!("start the machine export on {bridge}: {e}"))
         })
         .await
         .copied()
 }
+
+/// Removes active `INPUT` rules installed for the machine export, if any.
+#[cfg(target_os = "linux")]
+pub fn cleanup_firewall() {
+    server::cleanup_firewall();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn cleanup_firewall() {}
 
 #[cfg(test)]
 mod tests {

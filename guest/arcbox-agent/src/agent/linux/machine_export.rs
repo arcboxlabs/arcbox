@@ -27,13 +27,13 @@ pub(super) async fn handle_ensure_machine_export(
         Ok(config) => config,
         Err(e) => return RpcResponse::Error(ErrorResponse::new(libc::EINVAL, e)),
     };
-    let Some(bridge) = super::system_info::bridge_ipv4() else {
+    let Some((bridge_if, bridge)) = super::system_info::bridge_interface_and_ipv4() else {
         return RpcResponse::Error(ErrorResponse::new(
             libc::EAGAIN,
             "the machine's bridge NIC has no address yet",
         ));
     };
-    match crate::machine_export::ensure(PathBuf::from("/"), bridge, config).await {
+    match crate::machine_export::ensure(PathBuf::from("/"), &bridge_if, bridge, config).await {
         Ok(endpoint) => RpcResponse::EnsureMachineExport(EnsureMachineExportResponse {
             address: endpoint.address.to_string(),
             port: u32::from(endpoint.port),

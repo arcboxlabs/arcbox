@@ -76,6 +76,9 @@ mod platform {
     ///
     /// This function does not return on success.
     pub fn poweroff(grace: Duration, guest: Guest) {
+        if guest == Guest::DistroMachine {
+            crate::machine_export::cleanup_firewall();
+        }
         match shutdown_strategy(std::process::id(), guest) {
             ShutdownStrategy::DirectReboot => direct_reboot(grace),
             ShutdownStrategy::SignalInit => {
