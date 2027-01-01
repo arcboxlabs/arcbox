@@ -54,7 +54,9 @@ pub(super) fn installed(root: &Path, artifact: &QemuArtifact) -> Option<PathBuf>
 /// Fails unless `archive` hashes to the pinned SHA-256.
 pub(super) fn check_sha256(archive: &Path, artifact: &QemuArtifact) -> Result<()> {
     let mut hasher = sha2::Sha256::new();
-    std::io::copy(&mut File::open(archive)?, &mut hasher)?;
+    let mut reader =
+        BufReader::with_capacity(crate::remote_image::STREAM_CHUNK_SIZE, File::open(archive)?);
+    std::io::copy(&mut reader, &mut hasher)?;
     let actual = format!("{:x}", hasher.finalize());
     if actual == artifact.sha256 {
         return Ok(());

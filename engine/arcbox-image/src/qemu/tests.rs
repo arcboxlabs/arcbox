@@ -261,7 +261,7 @@ async fn an_archive_that_does_not_match_the_pin_is_not_installed() {
         "{error}"
     );
     assert_eq!(names(&root), [".lock"]);
-    assert!(recorder.calls.lock().unwrap().is_empty());
+    assert_eq!(recorder.calls.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]

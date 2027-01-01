@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ImageError, Result};
-use crate::remote_image::{ImageReference, RemoteLocation, StagingGuard, validate_name};
+use crate::remote_image::{
+    ImageReference, RemoteLocation, STREAM_CHUNK_SIZE, StagingGuard, sha256_file,
+    shared_http_client, validate_name,
+};
 
 /// Default base location of the published image index (the `linux/` namespace
 /// at the CDN root). Overridable with the `ARCBOX_MACHINE_IMAGE_BASE`
@@ -180,6 +183,12 @@ impl MachineImage {
     #[must_use]
     pub fn rootfs_path(&self) -> PathBuf {
         self.dir.join(&self.manifest.rootfs.path)
+    }
+
+    /// Verifies the local rootfs file's byte length and SHA-256 digest
+    /// incrementally without loading the entire image into memory.
+    pub async fn verify_rootfs(&self) -> Result<()> {
+        self.manifest.rootfs.verify_file(&self.rootfs_path()).await
     }
 }
 
@@ -461,6 +470,26 @@ impl MachineImageManager {
 }
 
 impl RootfsFile {
+    /// Verifies that `path` matches this manifest entry's byte size and
+    /// SHA-256 digest via incremental chunked hashing.
+    pub async fn verify_file(&self, path: &Path) -> Result<()> {
+        let len = tokio::fs::metadata(path).await?.len();
+        if len != self.size {
+            return Err(ImageError::image(format!(
+                "{}: expected {} bytes, got {len} bytes",
+                self.path, self.size
+            )));
+        }
+        let digest = sha256_file(path).await?;
+        if digest != self.sha256 {
+            return Err(ImageError::image(format!(
+                "{}: expected sha256:{}, got sha256:{digest}",
+                self.path, self.sha256
+            )));
+        }
+        Ok(())
+    }
+
     /// Flush pending writes before the caller's staging guard removes a failed download.
     async fn fetch(
         &self,
@@ -469,7 +498,7 @@ impl RootfsFile {
         cancelled: &CancellationToken,
         on_progress: &mut impl FnMut(u64, u64),
     ) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut hasher = Sha256::new();
         let mut written: u64 = 0;
@@ -477,8 +506,9 @@ impl RootfsFile {
         let downloaded: Result<()> = async {
             match location {
                 RemoteLocation::Http(url) => {
+                    let client = shared_http_client()?;
                     let mut resp = cancelled
-                        .run_until_cancelled(reqwest::get(url.clone()))
+                        .run_until_cancelled(client.get(url.clone()).send())
                         .await
                         .ok_or(ImageError::Cancelled)?
                         .and_then(reqwest::Response::error_for_status)
@@ -503,11 +533,28 @@ impl RootfsFile {
                     }
                 }
                 RemoteLocation::File(path) => {
-                    let bytes = tokio::fs::read(path).await?;
-                    written = bytes.len() as u64;
-                    hasher.update(&bytes);
-                    file.write_all(&bytes).await?;
-                    on_progress(written, self.size);
+                    let mut src = tokio::fs::File::open(path).await?;
+                    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+                    on_progress(0, self.size);
+                    loop {
+                        let n = cancelled
+                            .run_until_cancelled(src.read(&mut buf))
+                            .await
+                            .ok_or(ImageError::Cancelled)??;
+                        if n == 0 {
+                            break;
+                        }
+                        written += n as u64;
+                        if written > self.size {
+                            return Err(ImageError::image(format!(
+                                "{}: file exceeds manifest size {}",
+                                self.path, self.size
+                            )));
+                        }
+                        hasher.update(&buf[..n]);
+                        file.write_all(&buf[..n]).await?;
+                        on_progress(written, self.size);
+                    }
                 }
             }
             Ok(())
@@ -713,7 +760,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("sha256"), "{err}");
         assert!(manager.get("alpine-3.24-arm64", "20260716_1300").is_err());
-        assert!(manager.list().is_empty());
+        assert_eq!(manager.list().len(), 0);
     }
 
     #[test]
@@ -824,7 +871,7 @@ mod tests {
             assert!(matches!(error, ImageError::Cancelled));
             blocker.unwrap().await.unwrap();
             assert_eq!(std::fs::read_dir(&manager.images_dir).unwrap().count(), 0);
-            assert!(manager.list().is_empty());
+            assert_eq!(manager.list().len(), 0);
 
             let image = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -847,5 +894,110 @@ mod tests {
         assert_eq!(image_arch("x86_64"), "amd64");
         assert_eq!(image_arch("arm64"), "arm64");
         assert_eq!(image_arch("amd64"), "amd64");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_file_pull_streams_multiple_chunks_and_verifies_rootfs() {
+        let publish_dir = tempdir().unwrap();
+        let data_dir = tempdir().unwrap();
+        // 400 KiB > 3 * STREAM_CHUNK_SIZE (128 KiB), exercising multi-chunk streaming.
+        let payload: Vec<u8> = (0..(400 * 1024 + 19)).map(|i| (i % 241) as u8).collect();
+        let expected = publish(
+            publish_dir.path(),
+            "ubuntu-noble-arm64",
+            "20260716_0947",
+            &payload,
+        );
+
+        let manager = test_manager(publish_dir.path(), data_dir.path());
+        let selector = ImageSelector::Reference("ubuntu-noble-arm64".parse().unwrap());
+        let mut progress_steps = Vec::new();
+        let image = manager
+            .pull(&selector, &CancellationToken::new(), |done, total| {
+                progress_steps.push((done, total));
+            })
+            .await
+            .unwrap();
+
+        // Must observe initial 0 progress plus at least 4 incremental chunk updates.
+        assert!(
+            progress_steps.len() >= 5,
+            "expected multi-chunk progress updates, got {progress_steps:?}"
+        );
+        assert_eq!(progress_steps.first(), Some(&(0, expected.len() as u64)));
+        assert_eq!(
+            progress_steps.last(),
+            Some(&(expected.len() as u64, expected.len() as u64))
+        );
+        image.verify_rootfs().await.unwrap();
+
+        // Corrupt one byte in the stored rootfs and ensure streaming verify rejects it.
+        let mut tampered = std::fs::read(image.rootfs_path()).unwrap();
+        tampered[250 * 1024] ^= 0xff;
+        std::fs::write(image.rootfs_path(), tampered).unwrap();
+        assert!(image.verify_rootfs().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn http_pull_reuses_single_keep_alive_connection_across_index_manifest_and_rootfs() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let publish_dir = tempdir().unwrap();
+        let data_dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..(300 * 1024 + 11)).map(|i| (i % 239) as u8).collect();
+        let expected = publish(
+            publish_dir.path(),
+            "ubuntu-noble-arm64",
+            "20260716_0947",
+            &payload,
+        );
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let source = publish_dir.path().to_path_buf();
+
+        // Accept ONE TCP connection and serve index.json, manifest.json, and
+        // rootfs.squashfs sequentially over that single keep-alive socket.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            for _ in 0..3 {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert_ne!(
+                        n, 0,
+                        "client closed keep-alive socket instead of reusing it"
+                    );
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request_str = std::str::from_utf8(&request).unwrap();
+                let path = request_str.split_whitespace().nth(1).unwrap();
+                let content = std::fs::read(source.join(path.trim_start_matches('/'))).unwrap();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    content.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&content).await.unwrap();
+            }
+        });
+
+        let manager = MachineImageManager::with_base(
+            data_dir.path(),
+            RemoteLocation::parse(&format!("http://{address}")),
+        );
+        let selector = ImageSelector::Reference("ubuntu-noble-arm64".parse().unwrap());
+        let image = manager
+            .pull(&selector, &CancellationToken::new(), |_, _| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(std::fs::read(image.rootfs_path()).unwrap(), expected);
+        image.verify_rootfs().await.unwrap();
     }
 }

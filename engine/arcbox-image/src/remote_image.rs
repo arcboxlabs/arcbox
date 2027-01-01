@@ -13,10 +13,66 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use crate::error::{ImageError, Result};
+
+/// Chunk size (128 KiB) used for incremental file hashing and local streaming copies.
+pub const STREAM_CHUNK_SIZE: usize = 128 * 1024;
+
+/// TCP/TLS connect timeout for image registry requests.
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 30;
+
+/// Per-read stall timeout for image registry requests.
+const HTTP_READ_TIMEOUT_SECS: u64 = 60;
+
+/// Whole-request timeout applied to small metadata requests (index, manifest).
+pub(crate) const METADATA_REQUEST_TIMEOUT_SECS: u64 = 60;
+
+/// Idle connection pool retention window.
+const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// User-Agent sent on image registry requests.
+const HTTP_USER_AGENT: &str = "arcbox-image/0.1";
+
+/// Returns a process-wide shared [`reqwest::Client`] so TLS state and keep-alive
+/// connections are reused across index, manifest, and image blob fetches.
+pub fn shared_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .read_timeout(Duration::from_secs(HTTP_READ_TIMEOUT_SECS))
+        .pool_idle_timeout(Duration::from_secs(HTTP_POOL_IDLE_TIMEOUT_SECS))
+        .user_agent(HTTP_USER_AGENT)
+        .build()
+        .map_err(|e| ImageError::image(format!("build HTTP client: {e}")))?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().expect("shared HTTP client initialized"))
+}
+
+/// Computes the lowercase hex SHA-256 of `path` incrementally in
+/// [`STREAM_CHUNK_SIZE`] chunks without loading the whole file into memory.
+pub async fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
 
 /// A parsed image reference: `stream` or `stream@version`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,7 +237,11 @@ impl RemoteLocation {
     pub async fn fetch_bytes(&self) -> Result<Vec<u8>> {
         match self {
             Self::Http(url) => {
-                let resp = reqwest::get(url.clone())
+                let client = shared_http_client()?;
+                let resp = client
+                    .get(url.clone())
+                    .timeout(Duration::from_secs(METADATA_REQUEST_TIMEOUT_SECS))
+                    .send()
                     .await
                     .and_then(reqwest::Response::error_for_status)
                     .map_err(|e| ImageError::image(format!("fetch {url}: {e}")))?;
@@ -191,7 +251,7 @@ impl RemoteLocation {
                     .map_err(|e| ImageError::image(format!("fetch {url}: {e}")))?;
                 Ok(bytes.to_vec())
             }
-            Self::File(path) => Ok(std::fs::read(path)?),
+            Self::File(path) => Ok(tokio::fs::read(path).await?),
         }
     }
 
@@ -361,5 +421,16 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "/abs", "a/../b", "a\0b", "sub/dir"] {
             assert!(validate_name(bad).is_err(), "should reject {bad:?}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sha256_file_streams_multi_chunk_payload_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blob.img");
+        let payload: Vec<u8> = (0..(512 * 1024 + 73)).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&file, &payload).unwrap();
+
+        let expected = format!("{:x}", Sha256::digest(&payload));
+        assert_eq!(sha256_file(&file).await.unwrap(), expected);
     }
 }
