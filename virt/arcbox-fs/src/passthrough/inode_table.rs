@@ -131,34 +131,37 @@ impl InodeTable {
                 self.detach_path(&p);
             }
         }
-        let affected: Vec<(PathBuf, u64)> = self
+
+        let mut affected_inodes = std::collections::HashSet::new();
+        let removed_paths: Vec<PathBuf> = self
             .path_index
             .iter()
             .filter(|(p, _)| {
                 !p.as_os_str().is_empty()
                     && (p.starts_with(old_rel) || (exchange && p.starts_with(new_rel)))
             })
-            .map(|(p, &ino)| (p.clone(), ino))
+            .map(|(p, &ino)| {
+                affected_inodes.insert(ino);
+                p.clone()
+            })
             .collect();
-        for (old_p, _) in &affected {
-            self.path_index.remove(old_p);
+
+        for p in &removed_paths {
+            self.path_index.remove(p);
         }
-        for (old_p, ino) in affected {
-            let Some(updated) = rewrite_prefix(&old_p, old_rel, new_rel).or_else(|| {
-                exchange
-                    .then(|| rewrite_prefix(&old_p, new_rel, old_rel))
-                    .flatten()
-            }) else {
+
+        for ino in affected_inodes {
+            let Some(data) = self.entries.get_mut(&ino) else {
                 continue;
             };
-            if let Some(data) = self.entries.get_mut(&ino) {
-                for slot in &mut data.paths {
-                    if *slot == old_p {
-                        slot.clone_from(&updated);
-                    }
+            for slot in &mut data.paths {
+                if let Some(updated) = rewrite_prefix(slot, old_rel, new_rel) {
+                    *slot = updated;
+                } else if exchange && let Some(updated) = rewrite_prefix(slot, new_rel, old_rel) {
+                    *slot = updated;
                 }
+                self.path_index.insert(slot.clone(), ino);
             }
-            self.path_index.insert(updated, ino);
         }
     }
 

@@ -18,6 +18,7 @@
     // the production code. The suppression is intentional for binary compat.
     clippy::ref_as_ptr,
     clippy::unnecessary_cast,
+    clippy::useless_conversion,
     clippy::significant_drop_tightening,
     clippy::needless_pass_by_ref_mut
 )]

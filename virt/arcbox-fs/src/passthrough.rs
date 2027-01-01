@@ -3,11 +3,13 @@
 //! Maps guest filesystem operations directly to host filesystem.
 //! This is the core filesystem backend that provides actual file I/O.
 
-// Allow casts that are necessary for system calls (libc interop)
+// Allow casts and cross-platform mode_t/dev_t widening necessary for libc interop
 #![allow(
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::unnecessary_cast,
+    clippy::useless_conversion
 )]
 
 mod directories;
@@ -187,6 +189,14 @@ impl PassthroughFs {
         }
     }
 
+    /// Invalidates negative cache for `prefix` and any cached descendants.
+    fn invalidate_negative_cache_prefix(&self, prefix: &Path) {
+        if let Some(ref cache) = self.negative_cache {
+            tracing::trace!(prefix = %prefix.display(), "invalidating negative cache prefix");
+            cache.invalidate_prefix(prefix);
+        }
+    }
+
     /// Records whether the FUSE session negotiated `FUSE_WRITEBACK_CACHE`,
     /// which changes how guest open flags map onto host files.
     pub fn set_writeback_cache(&self, enabled: bool) {
@@ -214,6 +224,9 @@ impl PassthroughFs {
             .write()
             .map_err(poisoned)?
             .retain_only_root(Self::ROOT_INODE);
+        if let Some(ref cache) = self.negative_cache {
+            cache.clear();
+        }
         Ok(())
     }
 

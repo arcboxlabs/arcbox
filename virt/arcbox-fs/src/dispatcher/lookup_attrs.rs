@@ -139,9 +139,11 @@ impl FuseDispatcher {
             None
         };
 
+        let fh = (setattr_in.valid & crate::fuse::FATTR_FH != 0).then_some(setattr_in.fh);
+
         match self
             .fs
-            .setattr(ctx.nodeid, mode, uid, gid, size, atime, mtime)
+            .setattr_with_handle(ctx.nodeid, fh, mode, uid, gid, size, atime, mtime)
         {
             Ok(attr) => {
                 let attr_out = FuseAttrOut {

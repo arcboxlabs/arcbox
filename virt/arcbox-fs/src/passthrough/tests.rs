@@ -594,9 +594,7 @@ fn lookup_rejects_path_traversal_names() {
 
 #[test]
 fn fallocate_never_truncates_honors_keep_size_and_checks_bounds() {
-    use crate::fuse::falloc_flags::{
-        FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE,
-    };
+    use crate::fuse::falloc_flags::FALLOC_FL_KEEP_SIZE;
     use crate::fuse::open_flags::O_RDWR;
 
     let (temp, fs) = setup_test_fs();
@@ -653,6 +651,7 @@ fn fallocate_never_truncates_honors_keep_size_and_checks_bounds() {
 
     #[cfg(target_os = "macos")]
     {
+        use crate::fuse::falloc_flags::{FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_PUNCH_HOLE};
         assert_eq!(
             fs.fallocate(fh, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 512)
                 .unwrap_err()

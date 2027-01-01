@@ -244,10 +244,28 @@ impl PassthroughFs {
 
     /// Finds an open `Arc<File>` handle referencing `inode` (for unlinked-but-open fds).
     pub(super) fn find_open_handle_file(&self, inode: u64) -> Option<Arc<File>> {
+        self.find_handle_file(inode, None, false)
+    }
+
+    /// Finds an open `Arc<File>` handle for `inode`, preferring `preferred_fh` when provided
+    /// and filtering to writable handles when `require_writable` is set.
+    pub(super) fn find_handle_file(
+        &self,
+        inode: u64,
+        preferred_fh: Option<u64>,
+        require_writable: bool,
+    ) -> Option<Arc<File>> {
         let handles = self.handles.read().ok()?;
+        if let Some(fh) = preferred_fh
+            && let Some(h) = handles.get(&fh)
+            && h.inode == inode
+            && (!require_writable || h.writable)
+        {
+            return Some(Arc::clone(&h.file));
+        }
         handles
             .values()
-            .find(|h| h.inode == inode)
+            .find(|h| h.inode == inode && (!require_writable || h.writable))
             .map(|h| Arc::clone(&h.file))
     }
 }

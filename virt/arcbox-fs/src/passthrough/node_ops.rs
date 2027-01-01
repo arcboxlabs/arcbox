@@ -262,6 +262,16 @@ impl PassthroughFs {
         let (old_fd, old_parent_rel) = self.open_dir_inode(parent)?;
         let (new_fd, new_parent_rel) = self.open_dir_inode(new_parent)?;
 
+        let exchange = (flags & RENAME_EXCHANGE) != 0;
+        let same_hardlink = !exchange
+            && match (
+                fstatat_nofollow(old_fd.as_raw_fd(), &old_cstr),
+                fstatat_nofollow(new_fd.as_raw_fd(), &new_cstr),
+            ) {
+                (Ok(old_st), Ok(new_st)) => stat_key(&old_st) == stat_key(&new_st),
+                _ => false,
+            };
+
         let ret = if flags == 0 {
             // SAFETY: both directory fds are live and names are NUL-terminated.
             unsafe {
@@ -293,16 +303,18 @@ impl PassthroughFs {
             }
             #[cfg(target_os = "linux")]
             {
-                // SAFETY: both directory fds are live and names are NUL-terminated.
-                unsafe {
-                    libc::renameat2(
+                // SAFETY: both directory fds are live, names are NUL-terminated, and `SYS_renameat2` works on both glibc and musl.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
                         old_fd.as_raw_fd(),
                         old_cstr.as_ptr(),
                         new_fd.as_raw_fd(),
                         new_cstr.as_ptr(),
-                        flags,
+                        libc::c_uint::from(flags),
                     )
-                }
+                };
+                if rc == 0 { 0 } else { -1 }
             }
         };
         if ret != 0 {
@@ -311,12 +323,14 @@ impl PassthroughFs {
 
         let old_rel = join_rel(&old_parent_rel, name);
         let new_rel = join_rel(&new_parent_rel, new_name);
-        self.invalidate_negative_cache(&self.root.join(&old_rel));
-        self.invalidate_negative_cache(&self.root.join(&new_rel));
-        self.inodes
-            .write()
-            .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?
-            .cascade_rename(&old_rel, &new_rel, (flags & RENAME_EXCHANGE) != 0);
+        self.invalidate_negative_cache_prefix(&self.root.join(&old_rel));
+        self.invalidate_negative_cache_prefix(&self.root.join(&new_rel));
+        if !same_hardlink {
+            self.inodes
+                .write()
+                .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?
+                .cascade_rename(&old_rel, &new_rel, exchange);
+        }
         Ok(())
     }
 }
