@@ -110,10 +110,18 @@ Without a `ConnSink`, host→guest bytes are drained by
 the caller must keep polling while fast-path connections are active.
 
 Each poll reads at most once per connection, up to 128 KiB within the guest's
-available receive window. The bridge segments these bytes by the peer MSS and
-configured MTU. Large-frame mode retains a 32 KiB read limit so each read fits
-one IPv4 frame when the peer accepts GSO segments; retransmissions split the
-in-flight range into frames of the same 32 KiB bound. IPv6 downloads always use normal segmentation with 20 fewer payload bytes than the IPv4 link budget and the peer MSS as an upper bound.
+available receive window. When multiple standard-MTU polled flows are open,
+each poll shares a 256 KiB aggregate burst budget (floor 4 KiB/flow) and shares
+the 2 MiB `HONORED_WINDOW_CAP` in-flight budget across active flows (floor
+32 KiB/flow) so concurrent bursts stay within batch and guest veth backlogs.
+The bridge segments these bytes by the peer MSS and configured MTU. Large-frame
+mode retains a 32 KiB read limit so each read fits one IPv4 frame when the peer
+accepts GSO segments; RTO retransmissions split the in-flight range into frames
+of the same 32 KiB bound (capped at 64 KiB per standard-MTU RTO), while fast
+retransmit uses RFC 6582 NewReno bounded recovery (2 MSS on standard MTU, one
+32 KiB frame in large-frame mode) with partial-ACK continuation and no RTO
+backoff. IPv6 downloads always use normal segmentation with 20 fewer payload
+bytes than the IPv4 link budget and the peer MSS as an upper bound.
 
 `TcpBridge::set_fast_path_mtu` also sets the MSS advertised in new guest-facing
 handshakes. An MTU of 4000 advertises MSS 3960 for IPv4 and 3940 for IPv6, so uploads can use the link's full

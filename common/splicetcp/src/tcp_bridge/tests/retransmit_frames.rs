@@ -334,3 +334,81 @@ async fn standard_mtu_stale_fast_retransmit_cleared_by_advancing_ack_and_rto_cap
     assert_eq!(tcp_seq_of(&next_frames[1]), base + rto_bytes as u32 + 1460);
     assert_eq!(tcp_payload_len(&next_frames[1]), 1460);
 }
+
+#[tokio::test]
+async fn standard_mtu_64_flow_burst_bounds_per_poll_and_inflight_fairly() {
+    const FLOWS: usize = 64;
+    const BLOB: usize = 256 * 1024;
+    let mut bridge = TcpBridge::new(GW_IP);
+    bridge.set_fast_path_macs(GW_MAC, GUEST_MAC);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut servers = Vec::with_capacity(FLOWS);
+    let mut keys = Vec::with_capacity(FLOWS);
+
+    for i in 0..FLOWS {
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (mut server, _) = accepted.unwrap();
+        let key = SynFlowKey {
+            src_ip: GUEST_IP,
+            src_port: 41000 + i as u16,
+            dst_ip: Ipv4Addr::new(198, 18, 32, 1).into(),
+            dst_port: 443,
+        };
+        bridge.promote_to_fast_path(
+            key,
+            client.unwrap().into_std().unwrap(),
+            FastPathInit {
+                our_seq: 1,
+                last_ack: 1,
+                peer_mss: 1460,
+                peer_wscale: Some(7),
+                guest_window: super::super::HONORED_WINDOW_CAP,
+            },
+        );
+        server.write_all(&vec![0x3C; BLOB]).await.unwrap();
+        servers.push(server);
+        keys.push(key);
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let first_poll = bridge.poll_fast_path();
+    let first_bytes: usize = first_poll.iter().map(|f| tcp_payload_len(f)).sum();
+    assert!(
+        first_bytes <= super::super::POLLED_POLL_BURST_BYTES,
+        "single 64-flow poll emitted {first_bytes} bytes (> {})",
+        super::super::POLLED_POLL_BURST_BYTES
+    );
+    assert!(
+        first_poll.len() <= 256,
+        "single 64-flow poll emitted {} frames (must fit one sendmsg_x batch)",
+        first_poll.len()
+    );
+
+    for _ in 0..32 {
+        let _ = bridge.poll_fast_path();
+    }
+    let mut total_in_flight = 0u64;
+    for key in &keys {
+        let conn = &bridge.fast_path_conns[key];
+        let in_flight = conn
+            .our_seq
+            .load(Ordering::Relaxed)
+            .wrapping_sub(conn.guest_acked.load(Ordering::Relaxed));
+        assert!(
+            in_flight <= super::super::MIN_POLLED_WINDOW_CAP,
+            "per-flow in-flight {in_flight} exceeded fair-share cap {}",
+            super::super::MIN_POLLED_WINDOW_CAP
+        );
+        assert!(in_flight > 0, "every flow must make forward progress");
+        total_in_flight += u64::from(in_flight);
+    }
+    assert!(
+        total_in_flight <= u64::from(super::super::HONORED_WINDOW_CAP),
+        "aggregate 64-flow in-flight {total_in_flight} exceeded 2 MiB budget"
+    );
+    drop(servers);
+}

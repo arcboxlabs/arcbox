@@ -433,11 +433,23 @@ impl TcpBridge {
         };
         let now = std::time::Instant::now();
         let dead_flow_timeout = self.dead_flow_timeout;
+        let polled_open = self
+            .fast_path_conns
+            .values()
+            .filter(|c| !c.inline_owned && !c.host_eof)
+            .count();
         let read_buf = &mut self.fast_path_read_buf;
-        let read_cap = if ctx.large_frames {
-            super::LARGE_FRAME_MAX_PAYLOAD
+        let (read_cap, effective_window_cap) = if ctx.large_frames {
+            (super::LARGE_FRAME_MAX_PAYLOAD, super::HONORED_WINDOW_CAP)
         } else {
-            read_buf.len()
+            let n = polled_open.max(1);
+            let per_flow_read = (super::POLLED_POLL_BURST_BYTES / n)
+                .max(super::MIN_POLLED_READ_CAP)
+                .min(read_buf.len());
+            let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+            let per_flow_window = (super::HONORED_WINDOW_CAP / n_u32)
+                .clamp(super::MIN_POLLED_WINDOW_CAP, super::HONORED_WINDOW_CAP);
+            (per_flow_read, per_flow_window)
         };
 
         for (key, conn) in &mut self.fast_path_conns {
@@ -793,14 +805,14 @@ impl TcpBridge {
             }
 
             // Never read (hence send) beyond the guest's advertised receive
-            // window (capped: the cap bounds both the retransmission buffer
-            // and the burst a flow can throw at the guest's bridge/veth
-            // backlog). Unread bytes stay in the host socket buffer —
-            // kernel-level backpressure toward the upstream.
+            // window, bounded by the fair-share cap so concurrent flows do not
+            // collectively overrun the guest's bridge/veth backlog. Unread
+            // bytes stay in the host socket buffer — kernel-level backpressure
+            // toward the upstream.
             let window = conn
                 .guest_window
                 .load(std::sync::atomic::Ordering::Relaxed)
-                .min(super::HONORED_WINDOW_CAP);
+                .min(effective_window_cap);
             let budget = super::send_budget(sent, acked, window) as usize;
             let cap = if budget == 0 {
                 if !conn.window_stalled {

@@ -157,6 +157,21 @@ pub(crate) const TCP_MIN_MSS: u16 = 536;
 /// >50 Gbps single-stream throughput across virtio/utun links.
 pub const HONORED_WINDOW_CAP: u32 = 2 * 1024 * 1024;
 
+/// Target aggregate bytes read per `poll_fast_path()` call across all open
+/// standard-MTU (non-large-frame) polled flows. Fits within a single
+/// `sendmsg_x` batch (256 frames) and stays well below Linux's default
+/// 1000-packet `netdev_max_backlog`, while leaving 1–2 flows at 128 KiB.
+pub(crate) const POLLED_POLL_BURST_BYTES: usize = 256 * 1024;
+
+/// Minimum bytes read per open polled flow per poll pass (~3 MSS frames) so
+/// every flow advances fairly even under hundreds of concurrent flows.
+pub(crate) const MIN_POLLED_READ_CAP: usize = 4 * 1024;
+
+/// Minimum per-flow in-flight window cap when sharing [`HONORED_WINDOW_CAP`]
+/// across concurrent standard-MTU polled flows (64 flows → 32 KiB/flow,
+/// 2 MiB aggregate instead of 128 MiB).
+pub(crate) const MIN_POLLED_WINDOW_CAP: u32 = 32 * 1024;
+
 /// Maximum payload bytes re-emitted in one standard-MTU RTO retransmission.
 /// Remaining unACKed bytes continue via NewReno partial-ACK recovery.
 pub(crate) const RTO_RETRANSMIT_MAX_BYTES: usize = 64 * 1024;
