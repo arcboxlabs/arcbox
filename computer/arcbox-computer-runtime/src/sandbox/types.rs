@@ -127,7 +127,7 @@ pub struct ComputerNetworkSpec {
 }
 
 impl ComputerNetworkSpec {
-    /// Validate network mode and port bounds (`1..=65535`).
+    /// Validate network mode, port bounds (`1..=65535`), and mode/egress flag compatibility.
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.mode.as_str(), "" | "tap" | "enabled" | "none") {
             return Err(ComputerError::Config(format!(
@@ -138,6 +138,13 @@ impl ComputerNetworkSpec {
         if self.allow_host_ports.contains(&0) {
             return Err(ComputerError::Config(
                 "allow_host_ports entry 0 is out of range (1-65535)".into(),
+            ));
+        }
+        if self.mode == "none"
+            && (self.allow_host || !self.allow_host_ports.is_empty() || self.allow_local_network)
+        {
+            return Err(ComputerError::Config(
+                "network mode \"none\" cannot be combined with allow_host, allow_host_ports, or allow_local_network".into(),
             ));
         }
         Ok(())

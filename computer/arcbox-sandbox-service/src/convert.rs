@@ -322,6 +322,11 @@ pub fn network_spec_from_proto(
         sandbox_v1::NetworkMode::None => "none",
         sandbox_v1::NetworkMode::Enabled | sandbox_v1::NetworkMode::Unspecified => "tap",
     };
+    if mode == "none" && (pb.allow_host || !allow_host_ports.is_empty() || pb.allow_local_network) {
+        return Err(SandboxError::InvalidArgument(
+            "network mode NONE cannot be combined with allow_host, allow_host_ports, or allow_local_network".into(),
+        ));
+    }
     Ok(ComputerNetworkSpec {
         mode: mode.to_owned(),
         allow_host_ports,
@@ -626,5 +631,59 @@ mod tests {
             none_spec.egress_policy(),
             arcbox_computer_runtime::SandboxEgressPolicy::Disabled
         );
+
+        for contradictory in [
+            sandbox_v1::NetworkSpec {
+                mode: sandbox_v1::NetworkMode::None.into(),
+                allow_host: true,
+                ..Default::default()
+            },
+            sandbox_v1::NetworkSpec {
+                mode: sandbox_v1::NetworkMode::None.into(),
+                allow_host_ports: vec![8080],
+                ..Default::default()
+            },
+            sandbox_v1::NetworkSpec {
+                mode: sandbox_v1::NetworkMode::None.into(),
+                allow_local_network: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                network_spec_from_proto(&contradictory),
+                Err(crate::error::SandboxError::InvalidArgument(_))
+            ));
+            let defaults_pb = sandbox_v1::TemplateDefaults {
+                network: Some(contradictory).into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                template_defaults_with_network_from_proto(&defaults_pb),
+                Err(crate::error::SandboxError::InvalidArgument(_))
+            ));
+        }
+
+        for contradictory_domain in [
+            ComputerNetworkSpec {
+                mode: "none".into(),
+                allow_host: true,
+                ..Default::default()
+            },
+            ComputerNetworkSpec {
+                mode: "none".into(),
+                allow_host_ports: std::collections::BTreeSet::from([8080]),
+                ..Default::default()
+            },
+            ComputerNetworkSpec {
+                mode: "none".into(),
+                allow_local_network: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                contradictory_domain.validate(),
+                Err(arcbox_computer_runtime::ComputerError::Config(_))
+            ));
+        }
     }
 }
