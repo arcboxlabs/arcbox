@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use arcbox_connect::v1::InjectContainerCaRequest;
+use arcbox_engine::{EngineError, agent_client::AgentClient};
+use arcbox_error::CommonError;
 use arcbox_local_ca::PublicAuthority;
 use axum::{
     body::{Body, to_bytes},
@@ -26,6 +29,7 @@ use axum::{
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     api::AppState,
@@ -291,6 +295,38 @@ async fn reconcile_active_ca(
     generation: u64,
     active: ActiveCa,
 ) -> Result<Vec<String>> {
+    if let Some(agent) = connect_system_agent_if_wired(state).await? {
+        let ca_pem = String::from_utf8(active.pem)
+            .map_err(|e| DockerError::Server(format!("invalid published ArcBox CA UTF-8: {e}")))?;
+        let cancelled = CancellationToken::new();
+        let response = agent
+            .inject_container_ca(
+                InjectContainerCaRequest {
+                    container_id: canonical_id.to_owned(),
+                    ca_pem,
+                    ca_fingerprint: active.fingerprint.clone(),
+                    ..Default::default()
+                },
+                &cancelled,
+            )
+            .await
+            .map_err(map_agent_ca_error)?;
+        if response.injected {
+            let applied = if response.applied_fingerprint.is_empty() {
+                active.fingerprint
+            } else {
+                response.applied_fingerprint
+            };
+            state.ca_cache.record_injected(
+                generation,
+                canonical_id,
+                applied,
+                response.warnings.clone(),
+            );
+        }
+        return Ok(response.warnings);
+    }
+
     let container = Container {
         state,
         id: request_id,
@@ -333,6 +369,30 @@ async fn reconcile_active_ca(
         );
     }
     Ok(warnings)
+}
+
+async fn connect_system_agent_if_wired(state: &AppState) -> Result<Option<AgentClient>> {
+    match state.runtime.connect_system_agent().await {
+        Ok(agent) => Ok(Some(agent)),
+        // Offline `skip_vm_check` test runtimes have no hypervisor VM registered
+        // for `"default"`, so fall back to the HTTP `/archive` adapter path.
+        Err(arcbox_core::CoreError::Common(CommonError::NotFound(_))) => Ok(None),
+        Err(err) => Err(DockerError::GuestUnavailable(format!(
+            "failed to connect system agent for container CA injection: {err}"
+        ))),
+    }
+}
+
+fn map_agent_ca_error(err: EngineError) -> DockerError {
+    match err {
+        EngineError::Transport { .. }
+        | EngineError::Common(CommonError::Timeout(_) | CommonError::Io(_)) => {
+            DockerError::GuestUnavailable(format!(
+                "guest agent CA injection transport error: {err}"
+            ))
+        }
+        other => DockerError::Server(format!("guest agent CA injection failed: {other}")),
+    }
 }
 
 #[cfg(target_os = "macos")]
