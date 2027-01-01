@@ -37,10 +37,33 @@ pub mod open_flags {
     pub const O_WRONLY: u32 = 0o1;
     /// Open for reading and writing.
     pub const O_RDWR: u32 = 0o2;
+    /// Create file if it does not exist.
+    pub const O_CREAT: u32 = 0o100;
+    /// Exclusive creation flag.
+    pub const O_EXCL: u32 = 0o200;
     /// Truncate to zero length.
     pub const O_TRUNC: u32 = 0o1000;
     /// Append on each write.
     pub const O_APPEND: u32 = 0o2000;
+    /// Create an unnamed temporary regular file.
+    pub const O_TMPFILE: u32 = 0o20_000_000;
+
+    /// Returns `true` when `flags` requests write access, creation, truncation,
+    /// or append.
+    ///
+    /// Evaluates the guest's Linux `O_*` flags. On macOS, bit `0x8`
+    /// (`libc::O_APPEND`, which is unassigned in Linux UAPI `open` flags) is
+    /// also matched so direct host callers passing Darwin constants cannot
+    /// bypass read-only enforcement.
+    #[must_use]
+    pub const fn is_write_or_mutate(flags: u32) -> bool {
+        let linux_mask = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_TMPFILE;
+        #[cfg(target_os = "macos")]
+        let mask = linux_mask | (libc::O_APPEND as u32);
+        #[cfg(not(target_os = "macos"))]
+        let mask = linux_mask;
+        (flags & mask) != 0
+    }
 }
 
 // FUSE init flags

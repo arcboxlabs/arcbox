@@ -95,6 +95,33 @@ impl FuseDispatcher {
         self.dax_mapper = Some(mapper);
     }
 
+    /// Returns whether this dispatcher enforces host-side read-only mode.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.config.read_only
+    }
+
+    const fn is_mutating_opcode(opcode: FuseOpcode) -> bool {
+        matches!(
+            opcode,
+            FuseOpcode::Setattr
+                | FuseOpcode::Symlink
+                | FuseOpcode::Mknod
+                | FuseOpcode::Mkdir
+                | FuseOpcode::Unlink
+                | FuseOpcode::Rmdir
+                | FuseOpcode::Rename
+                | FuseOpcode::Rename2
+                | FuseOpcode::Link
+                | FuseOpcode::Write
+                | FuseOpcode::Setxattr
+                | FuseOpcode::Removexattr
+                | FuseOpcode::Create
+                | FuseOpcode::Fallocate
+                | FuseOpcode::CopyFileRange
+        )
+    }
+
     /// Dispatches a FUSE request and returns the response.
     ///
     /// # Errors
@@ -128,6 +155,11 @@ impl FuseDispatcher {
             ctx.nodeid,
             ctx.unique
         );
+
+        if self.config.read_only && Self::is_mutating_opcode(opcode) {
+            response.write_error(ctx.unique, libc::EROFS);
+            return Ok(response.finish());
+        }
 
         // Dispatch to handler
         match opcode {

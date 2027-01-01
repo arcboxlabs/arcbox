@@ -133,7 +133,7 @@ pub fn report(args: &Args, work: &Path, outcome: &Outcome) -> usize {
     let mount = |m: &str| {
         field(
             &console,
-            &format!("mount {} {m} virtiofs ", &m[1..].to_lowercase()),
+            &format!("mount {} {m} virtiofs ", m[1..].to_lowercase()),
         )
     };
     for m in ["/arcbox", "/Users", "/private"] {

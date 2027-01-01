@@ -9,19 +9,24 @@ impl FuseDispatcher {
     ) {
         use crate::fuse::FuseSetupMappingIn;
 
-        let Some(ref mapper) = self.dax_mapper else {
-            response.write_error(ctx.unique, libc::ENOSYS);
-            return;
-        };
-
         if body.len() < std::mem::size_of::<FuseSetupMappingIn>() {
             response.write_error(ctx.unique, libc::EINVAL);
             return;
         }
 
+        // SAFETY: FuseSetupMappingIn may sit at an unaligned offset in the VirtIO buffer.
         let req = unsafe { std::ptr::read_unaligned(body.as_ptr().cast::<FuseSetupMappingIn>()) };
 
         let writable = req.flags & crate::fuse::FUSE_SETUPMAPPING_FLAG_WRITE != 0;
+        if self.config.read_only && writable {
+            response.write_error(ctx.unique, libc::EROFS);
+            return;
+        }
+
+        let Some(ref mapper) = self.dax_mapper else {
+            response.write_error(ctx.unique, libc::ENOSYS);
+            return;
+        };
 
         // The Linux virtiofs DAX client sends `fh = FUSE_NO_FH` (u64::MAX) when
         // it wants to map a file for which it has no open file handle — typically
@@ -259,6 +264,11 @@ impl FuseDispatcher {
 
         // SAFETY: FuseAccessIn may sit at an unaligned offset in the VirtIO buffer.
         let access_in = unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseAccessIn) };
+
+        if self.config.read_only && (access_in.mask & (libc::W_OK as u32) != 0) {
+            response.write_error(ctx.unique, libc::EROFS);
+            return;
+        }
 
         match self.fs.access(ctx.nodeid, access_in.mask) {
             Ok(()) => response.write_empty(ctx.unique),

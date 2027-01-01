@@ -9,6 +9,8 @@ pub struct DispatcherConfig {
     pub entry_timeout: u64,
     /// Attribute cache timeout in seconds.
     pub attr_timeout: u64,
+    /// Enforce host-side read-only access (`EROFS` on writes and mutations).
+    pub read_only: bool,
 }
 
 impl Default for DispatcherConfig {
@@ -16,6 +18,7 @@ impl Default for DispatcherConfig {
         Self {
             entry_timeout: 10,
             attr_timeout: 10,
+            read_only: false,
         }
     }
 }

@@ -355,9 +355,10 @@ pub fn decode_mem_table(payload: &[u8]) -> Result<Vec<MemoryRegion>> {
         )));
     }
     expect_len(payload, 8 + count * MemoryRegion::SIZE, "memory table")?;
-    Ok(payload[8..]
-        .chunks_exact(MemoryRegion::SIZE)
-        .map(MemoryRegion::decode)
+    let (regions, _) = payload[8..].as_chunks::<{ MemoryRegion::SIZE }>();
+    Ok(regions
+        .iter()
+        .map(|chunk| MemoryRegion::decode(chunk))
         .collect())
 }
 

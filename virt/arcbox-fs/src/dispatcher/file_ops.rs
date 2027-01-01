@@ -15,6 +15,11 @@ impl FuseDispatcher {
         // SAFETY: FuseOpenIn may sit at an unaligned offset in the VirtIO buffer.
         let open_in = unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseOpenIn) };
 
+        if self.config.read_only && crate::fuse::open_flags::is_write_or_mutate(open_in.flags) {
+            response.write_error(ctx.unique, libc::EROFS);
+            return;
+        }
+
         match self.fs.open(ctx.nodeid, open_in.flags) {
             Ok(handle) => {
                 let open_out = FuseOpenOut {
