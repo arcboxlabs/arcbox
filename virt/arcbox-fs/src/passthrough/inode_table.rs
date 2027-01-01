@@ -37,10 +37,6 @@ impl InodeData {
     pub(super) fn inc_ref(&self) {
         self.refcount.fetch_add(1, Ordering::AcqRel);
     }
-
-    pub(super) fn primary_path(&self) -> Option<&Path> {
-        self.paths.first().map(PathBuf::as_path)
-    }
 }
 
 /// Synchronized inode table with `O(1)` reverse indexes by `(st_dev, st_ino)` and relative path.
