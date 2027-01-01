@@ -5,8 +5,11 @@ fn test_vmm_creation() {
         guest_cid: Some(3),
         ..Default::default()
     };
-    let vmm = Vmm::new(config).unwrap();
+    let mut vmm = Vmm::new(config).unwrap();
     assert_eq!(vmm.state(), VmmState::Created);
+    assert!(!vmm.compact_network_pool());
+    vmm.set_compact_network_pool(true);
+    assert!(vmm.compact_network_pool());
 }
 
 #[test]

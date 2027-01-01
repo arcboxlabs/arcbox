@@ -139,6 +139,7 @@ impl VmDriver for HvMachineDriver {
 /// An unstarted machine for `spec`.
 fn new_vmm(spec: &VmSpec, env: &Env) -> Result<Vmm> {
     let mut vmm = Vmm::new(render::vmm_config(spec)?).map_err(|e| driver_error("create", e))?;
+    vmm.set_compact_network_pool(true);
     if let Some(dns) = &env.dns {
         vmm.set_shared_dns(dns.clone());
     }
@@ -197,4 +198,41 @@ fn driver_error(
 /// A spec this driver cannot run.
 fn unsupported(what: &str) -> Error {
     Error::InvalidSpec(format!("{NAME}: {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use arcbox_vm_driver::{BootSpec, ConsoleSpec, IsolationSpec, VmId};
+
+    use super::*;
+
+    #[test]
+    fn hv_machine_driver_enables_compact_network_pool() {
+        let kernel = tempfile::NamedTempFile::new().unwrap();
+        let spec = VmSpec {
+            id: VmId::new("hv-compact-pool").unwrap(),
+            cpus: 2,
+            memory_mib: 512,
+            boot: BootSpec::Kernel {
+                image: kernel.path().to_path_buf(),
+                cmdline: "console=hvc0".into(),
+                initrd: None,
+            },
+            disks: Vec::new(),
+            nics: Vec::new(),
+            vsock: None,
+            shares: Vec::new(),
+            console: ConsoleSpec::Off,
+            balloon: false,
+            entropy: false,
+            dirty_tracking: false,
+            isolation: IsolationSpec::None,
+            rosetta: false,
+            nested_virt: false,
+            debug_console: None,
+        };
+
+        let vmm = new_vmm(&spec, &Env::default()).unwrap();
+        assert!(vmm.compact_network_pool());
+    }
 }

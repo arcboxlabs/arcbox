@@ -50,6 +50,8 @@ pub struct HvMachine {
     pub(super) shared_dns: Option<arcbox_net::dns::SharedDns>,
     /// Proxy the guest's egress is tunnelled through; `None` is direct.
     pub(super) proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+    /// Selects the compact per-VM NAT packet pool when true.
+    pub(super) compact_network_pool: bool,
     /// Kernel entry address for the custom HV VMM path (stored during
     /// `initialize_darwin_hv`, consumed by `start_darwin_hv`).
     pub(super) hv_kernel_entry: Option<u64>,
@@ -212,6 +214,7 @@ impl HvMachine {
             inbound_listener_manager: None,
             shared_dns: None,
             proxy_env: None,
+            compact_network_pool: false,
             hv_kernel_entry: None,
             hv_fdt_addr: None,
             hv_vcpu_threads: Vec::new(),
@@ -264,6 +267,17 @@ impl HvMachine {
         env: arcbox_fakeip::proxy_detect::ProxyEnvironment,
     ) {
         self.proxy_env = Some(env);
+    }
+
+    /// Selects the compact per-VM NAT packet pool. Must be called before [`Self::initialize`].
+    pub(in crate::vmm) fn set_compact_network_pool(&mut self, compact: bool) {
+        self.compact_network_pool = compact;
+    }
+
+    /// Returns whether the compact per-VM NAT packet pool is enabled.
+    #[allow(dead_code)]
+    pub(in crate::vmm) const fn compact_network_pool(&self) -> bool {
+        self.compact_network_pool
     }
 
     /// Builds the VM, guest memory, devices and the boot image.

@@ -46,6 +46,7 @@ pub struct QemuMachine {
     reset_requested: Arc<AtomicBool>,
     shared_dns: Option<arcbox_net::dns::SharedDns>,
     proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+    compact_network_pool: bool,
     /// This run's pidfile, under [`QemuHost::run_dir`].
     pidfile: PathBuf,
     /// Built by `initialize`, spent by `start`.
@@ -96,6 +97,7 @@ impl QemuMachine {
             reset_requested: Arc::new(AtomicBool::new(false)),
             shared_dns: None,
             proxy_env: None,
+            compact_network_pool: false,
             pidfile,
             launch: None,
             consoles: None,
@@ -120,6 +122,18 @@ impl QemuMachine {
     /// Sets the egress proxy. Must be called before [`Self::initialize`].
     pub fn set_proxy_env(&mut self, env: arcbox_fakeip::proxy_detect::ProxyEnvironment) {
         self.proxy_env = Some(env);
+    }
+
+    /// Selects the compact per-VM NAT packet pool. Must be called before [`Self::initialize`].
+    pub fn set_compact_network_pool(&mut self, compact: bool) {
+        self.compact_network_pool = compact;
+    }
+
+    /// Returns whether the compact per-VM NAT packet pool is enabled.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn compact_network_pool(&self) -> bool {
+        self.compact_network_pool
     }
 
     /// Creates every channel into the guest and renders the command line.

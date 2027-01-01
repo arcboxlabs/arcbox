@@ -413,7 +413,7 @@ impl HvMachine {
 
 /// Duplicates `fd` with `FD_CLOEXEC` and `O_NONBLOCK` so async RX polling owns
 /// an independent file descriptor alongside synchronous TX writes.
-#[cfg(feature = "vmnet")]
+#[cfg(any(feature = "vmnet", test))]
 fn dup_nonblock_cloexec(fd: libc::c_int) -> Result<OwnedFd> {
     // SAFETY: `fd` is a live file descriptor owned by the caller;
     // `F_DUPFD_CLOEXEC` returns a new descriptor >= 0 on success.
@@ -443,7 +443,7 @@ fn dup_nonblock_cloexec(fd: libc::c_int) -> Result<OwnedFd> {
 
 /// Event-driven bridge RX forwarder: parks on `AsyncFd::readable()` (0 Hz idle)
 /// and drains incoming L2 Ethernet frames into `RxInjectThread` (`rx-inject-bridge`).
-#[cfg(feature = "vmnet")]
+#[cfg(any(feature = "vmnet", test))]
 async fn pump_bridge_rx_to_inject(
     bridge_rx_fd: OwnedFd,
     frame_tx: arcbox_net_inject::wake::WakeSender<Vec<u8>>,
@@ -504,5 +504,186 @@ async fn pump_bridge_rx_to_inject(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use arcbox_virtio::DeviceStatus;
+
+    use super::*;
+    use crate::device::{DeviceManager, DeviceType, virtio_mmio};
+    use crate::irq::IrqChip;
+    use crate::memory::MemoryManager;
+
+    #[tokio::test]
+    async fn bridge_rx_pump_injects_frames_via_rx_inject_thread() {
+        const GPA_BASE: u64 = 0x8000_0000;
+        let mut ram = vec![0u8; 0x10_000];
+
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `socketpair`.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: Fresh fds from `socketpair` with sole ownership.
+        let hv_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: Peer fd from `socketpair` with sole ownership.
+        let relay_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let mut mm = MemoryManager::with_mmio_base(0x0900_0000, 0x10_000);
+        mm.initialize(ram.len() as u64).unwrap();
+        let irq_chip = IrqChip::new().unwrap();
+        let mut dm = DeviceManager::new();
+        // SAFETY: `ram` outlives the worker and is cleared before `ram` drops.
+        unsafe { dm.set_guest_memory(ram.as_mut_ptr(), ram.len(), GPA_BASE) };
+
+        let irqs = Arc::new(AtomicUsize::new(0));
+        let irqs_cb = Arc::clone(&irqs);
+        let irq_cb: crate::device::DeviceIrqCallback = Arc::new(move |_irq, level| {
+            if level {
+                irqs_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        dm.set_irq_callback(Arc::clone(&irq_cb));
+        dm.set_net_rx_hooks(irq_cb);
+
+        let running = Arc::new(AtomicBool::new(true));
+        dm.set_running(Arc::clone(&running));
+
+        let mut bridge_dev =
+            arcbox_virtio::net::VirtioNet::new(arcbox_virtio::net::NetConfig::default());
+        bridge_dev.enable_tso_features();
+        bridge_dev.set_tx_gso_segment_mtu(Some(1500));
+        let (bridge_id, bridge_arc) = dm
+            .register_virtio_device(
+                DeviceType::VirtioNet,
+                "virtio-net-bridge",
+                bridge_dev,
+                &mut mm,
+                &irq_chip,
+            )
+            .unwrap();
+        dm.set_bridge_net(bridge_id, bridge_arc);
+        dm.set_bridge_host_fd(hv_fd.as_raw_fd(), bridge_id);
+
+        let bridge_rx_fd = dup_nonblock_cloexec(hv_fd.as_raw_fd()).unwrap();
+        let (waker, waiter) = arcbox_net_inject::wake::pair().unwrap();
+        let (frame_tx, frame_rx) = arcbox_net_inject::wake::WakeSender::bounded(64, waker.clone());
+        dm.set_bridge_rx_inject_channel(frame_rx);
+        dm.set_bridge_rx_inject_wake(waker.clone(), waiter);
+
+        // Program RX queue 0 with one 2048-byte device-writable descriptor at 0x4000.
+        let desc_off = 0x1000usize;
+        let avail_off = 0x2000usize;
+        let used_off = 0x3000usize;
+        let buf_off = 0x4000usize;
+        ram[desc_off..desc_off + 8].copy_from_slice(&(GPA_BASE + buf_off as u64).to_le_bytes());
+        ram[desc_off + 8..desc_off + 12].copy_from_slice(&2048u32.to_le_bytes());
+        ram[desc_off + 12..desc_off + 14].copy_from_slice(&2u16.to_le_bytes()); // VIRTQ_DESC_F_WRITE
+        ram[avail_off + 2..avail_off + 4].copy_from_slice(&1u16.to_le_bytes()); // avail.idx = 1
+        ram[avail_off + 4..avail_off + 6].copy_from_slice(&0u16.to_le_bytes()); // ring[0] = 0
+
+        let base = dm.get(bridge_id).unwrap().mmio_base.unwrap();
+        dm.handle_mmio_write(base + virtio_mmio::regs::QUEUE_SEL, 4, 0)
+            .unwrap();
+        dm.handle_mmio_write(base + virtio_mmio::regs::QUEUE_NUM, 4, 8)
+            .unwrap();
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::QUEUE_DESC_LOW,
+            4,
+            (GPA_BASE + desc_off as u64) & 0xFFFF_FFFF,
+        )
+        .unwrap();
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::QUEUE_DESC_HIGH,
+            4,
+            (GPA_BASE + desc_off as u64) >> 32,
+        )
+        .unwrap();
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::QUEUE_DRIVER_LOW,
+            4,
+            (GPA_BASE + avail_off as u64) & 0xFFFF_FFFF,
+        )
+        .unwrap();
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::QUEUE_DRIVER_HIGH,
+            4,
+            (GPA_BASE + avail_off as u64) >> 32,
+        )
+        .unwrap();
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::QUEUE_DEVICE_LOW,
+            4,
+            (GPA_BASE + used_off as u64) & 0xFFFF_FFFF,
+        )
+        .unwrap();
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::QUEUE_DEVICE_HIGH,
+            4,
+            (GPA_BASE + used_off as u64) >> 32,
+        )
+        .unwrap();
+        dm.handle_mmio_write(base + virtio_mmio::regs::QUEUE_READY, 4, 1)
+            .unwrap();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let pump = tokio::spawn(pump_bridge_rx_to_inject(
+            bridge_rx_fd,
+            frame_tx,
+            cancel.clone(),
+        ));
+
+        // Transition bridge NIC to DRIVER_OK, spawning `rx-inject-bridge`.
+        dm.handle_mmio_write(
+            base + virtio_mmio::regs::STATUS,
+            4,
+            u64::from(
+                DeviceStatus::ACKNOWLEDGE
+                    | DeviceStatus::DRIVER
+                    | DeviceStatus::FEATURES_OK
+                    | DeviceStatus::DRIVER_OK,
+            ),
+        )
+        .unwrap();
+
+        let payload = [0xABu8; 64];
+        // SAFETY: `relay_fd` is valid and `payload` is a live 64-byte slice.
+        let sent = unsafe {
+            libc::send(
+                relay_fd.as_raw_fd(),
+                payload.as_ptr().cast::<libc::c_void>(),
+                payload.len(),
+                0,
+            )
+        };
+        assert_eq!(sent, 64);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while irqs.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(irqs.load(Ordering::SeqCst) >= 1);
+
+        cancel.cancel();
+        let _ = pump.await;
+        running.store(false, Ordering::Release);
+        waker.wake();
+        if let Some(handle) = dm.take_bridge_rx_worker_handle() {
+            let _ = handle.join();
+        }
+        dm.clear_guest_memory();
+
+        let used_idx = u16::from_le_bytes([ram[used_off + 2], ram[used_off + 3]]);
+        assert_eq!(used_idx, 1);
+        let hdr_sz = arcbox_virtio::net::VirtioNetHeader::SIZE;
+        assert_eq!(&ram[buf_off + hdr_sz..buf_off + hdr_sz + 64], &payload[..]);
     }
 }

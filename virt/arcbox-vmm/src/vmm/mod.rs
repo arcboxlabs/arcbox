@@ -90,6 +90,8 @@ pub struct Vmm {
     /// Used when the guest has already halted (e.g. ACPI shutdown) and the
     /// hypervisor teardown would crash. FDs and other resources are still freed.
     skip_hypervisor_stop: bool,
+    /// Selects the compact per-VM NAT packet pool instead of the daemon-sized pool.
+    compact_network_pool: bool,
     /// Typed VM handle — Virtualization.framework managed VM.
     #[cfg(target_os = "macos")]
     darwin_vm: Option<arcbox_hypervisor::darwin::DarwinVm>,
@@ -193,6 +195,7 @@ impl Vmm {
             irq_chip: None,
             event_loop: None,
             skip_hypervisor_stop: false,
+            compact_network_pool: false,
             #[cfg(target_os = "macos")]
             darwin_vm: None,
             #[cfg(target_os = "linux")]
@@ -232,6 +235,24 @@ impl Vmm {
     #[must_use]
     pub fn running_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.running)
+    }
+
+    /// Selects whether the VM's user-mode NAT datapath uses the compact packet
+    /// pool (`true` for per-VM sandbox processes, `false` by default).
+    pub fn set_compact_network_pool(&mut self, compact: bool) {
+        self.compact_network_pool = compact;
+        #[cfg(target_os = "macos")]
+        match self.machine {
+            Machine::Vz => {}
+            Machine::Hv(ref mut hv) => hv.set_compact_network_pool(compact),
+            Machine::Qemu(ref mut qemu) => qemu.set_compact_network_pool(compact),
+        }
+    }
+
+    /// Returns whether the compact NAT packet pool is enabled for this VM.
+    #[must_use]
+    pub const fn compact_network_pool(&self) -> bool {
+        self.compact_network_pool
     }
 
     /// Sets the shared DNS context from the host-side `NetworkManager`.
