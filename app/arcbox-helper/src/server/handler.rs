@@ -45,6 +45,7 @@ impl HelperServer {
     }
 }
 
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl HelperService for HelperServer {
     async fn resolver_watch(
         self,

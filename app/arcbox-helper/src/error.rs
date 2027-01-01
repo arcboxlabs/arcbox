@@ -139,6 +139,17 @@ impl From<arcbox_local_ca::Error> for HelperError {
     }
 }
 
+impl From<arcbox_atomic_file::AtomicWriteError> for HelperError {
+    fn from(error: arcbox_atomic_file::AtomicWriteError) -> Self {
+        match error {
+            arcbox_atomic_file::AtomicWriteError::NotCommitted { path, source }
+            | arcbox_atomic_file::AtomicWriteError::DurabilityUncertain { path, source } => {
+                Self::io("write", path, source)
+            }
+        }
+    }
+}
+
 /// Stable machine-readable code for metrics / Desktop branching.
 impl HelperError {
     #[must_use]

@@ -17,6 +17,7 @@ pub struct MockHelperServer {
     version: String,
 }
 
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl HelperService for MockHelperServer {
     async fn resolver_watch(
         self,
