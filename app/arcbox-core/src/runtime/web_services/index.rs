@@ -13,10 +13,35 @@ impl Runtime {
     /// # Errors
     /// Returns an error for an unavailable VM, cancelled request, or invalid guest endpoint.
     pub async fn refresh_web_index(&self, cancelled: &CancellationToken) -> Result<()> {
+        let _ = self.refresh_web_index_keepalive(None, cancelled).await?;
+        Ok(())
+    }
+
+    /// Refreshes the index address over a reusable `(VmIncarnation, AgentClient)`
+    /// connection (`P-05`), returning the admitted client and whether the
+    /// validated built-in apex route is currently published (`settled`).
+    ///
+    /// Reuses `cached` only when its [`VmIncarnation`] matches the current
+    /// physical System VM run; otherwise opens a fresh connection for that run.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable VM, cancelled request, or invalid guest endpoint.
+    pub async fn refresh_web_index_keepalive(
+        &self,
+        cached: Option<(VmIncarnation, arcbox_engine::agent_client::AgentClient)>,
+        cancelled: &CancellationToken,
+    ) -> Result<(
+        VmIncarnation,
+        arcbox_engine::agent_client::AgentClient,
+        bool,
+    )> {
         let expected = self.container_network_incarnation()?;
-        let agent = self.connect_system_agent_expected(expected.clone()).await?;
-        let response = agent
-            .list_guest_web_services(
+        let agent = match cached {
+            Some((incarnation, agent)) if incarnation == expected => agent,
+            _ => self.connect_system_agent_expected(expected.clone()).await?,
+        };
+        let (agent, response) = agent
+            .list_guest_web_services_keepalive(
                 ListGuestWebServicesRequest {
                     hostname: self.config.network.dns_domain.to_string(),
                     ..Default::default()
@@ -24,8 +49,10 @@ impl Runtime {
                 cancelled,
             )
             .await?;
-        self.apply_web_index(&expected, response.services, cancelled)
-            .await
+        let settled = self
+            .apply_web_index(&expected, response.services, cancelled)
+            .await?;
+        Ok((expected, agent, settled))
     }
 
     async fn apply_web_index(
@@ -33,7 +60,7 @@ impl Runtime {
         expected: &VmIncarnation,
         services: Vec<GuestWebService>,
         cancelled: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let apex = &self.config.network.dns_domain;
         let gateway = self.config.container.cidr.docker_bridge_gateway();
         let address = match services.as_slice() {
@@ -52,6 +79,7 @@ impl Runtime {
                 ));
             }
         };
+        let settled = address.is_some();
         let mut state = self.host_network.commit.lock().await;
         if cancelled.is_cancelled() {
             return Err(CoreError::Vm("index publication cancelled".into()));
@@ -72,7 +100,7 @@ impl Runtime {
                 )],
                 address,
             );
-            Ok(())
+            Ok(settled)
         })?
     }
 
@@ -290,5 +318,115 @@ mod tests {
                 .address,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn keepalive_refresh_reuses_one_agent_connection_and_drops_on_vm_restart() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        use arcbox_connect::v1::{AgentPingResponse, ListGuestWebServicesResponse};
+        use arcbox_constants::wire::{AGENT_PROTOCOL_VERSION, MessageType};
+        use arcbox_engine::agent_client::AgentClient;
+        use buffa::Message as _;
+
+        fn recv_frame(peer: &mut UnixStream, expected: MessageType) -> Vec<u8> {
+            let mut len = [0u8; 4];
+            peer.read_exact(&mut len).unwrap();
+            let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+            peer.read_exact(&mut frame).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(frame[..4].try_into().unwrap()),
+                expected as u32
+            );
+            let trace_len = u16::from_be_bytes(frame[4..6].try_into().unwrap()) as usize;
+            frame[6 + trace_len..].to_vec()
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = NetworkFixture::default();
+        let runtime = Runtime::new(crate::Config {
+            data_dir: directory.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_network_fixture(fixture.clone());
+        let expected = runtime.container_network_incarnation().unwrap();
+        let routes = endpoint(&runtime);
+
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = std::thread::spawn(move || {
+            // Exactly ONE Ping handshake across three consecutive keepalive refreshes.
+            let _ = recv_frame(&mut guest, MessageType::PingRequest);
+            guest
+                .write_all(&AgentClient::build_message(
+                    MessageType::PingResponse,
+                    "",
+                    &AgentPingResponse {
+                        protocol_version: AGENT_PROTOCOL_VERSION,
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ))
+                .unwrap();
+
+            for reply in [Vec::new(), routes.clone(), routes] {
+                let payload = recv_frame(&mut guest, MessageType::ListGuestWebServicesRequest);
+                let req = ListGuestWebServicesRequest::decode_from_slice(&payload).unwrap();
+                assert_eq!(req.hostname, "arcbox.local");
+                guest
+                    .write_all(&AgentClient::build_message(
+                        MessageType::ListGuestWebServicesResponse,
+                        "",
+                        &ListGuestWebServicesResponse {
+                            services: reply,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap();
+            }
+            // When the VM incarnation restarts, the stale connection is dropped cleanly (EOF).
+            assert_eq!(guest.read(&mut [0u8; 1]).unwrap(), 0);
+        });
+
+        let client = AgentClient::from_fd_async(3, host.into_raw_fd()).unwrap();
+        let cancelled = CancellationToken::new();
+
+        let (inc1, client, settled1) = runtime
+            .refresh_web_index_keepalive(Some((expected.clone(), client)), &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(inc1, expected);
+        assert!(!settled1);
+
+        let (inc2, client, settled2) = runtime
+            .refresh_web_index_keepalive(Some((inc1, client)), &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(inc2, expected);
+        assert!(settled2);
+
+        let (inc3, client, settled3) = runtime
+            .refresh_web_index_keepalive(Some((inc2, client)), &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(inc3, expected);
+        assert!(settled3);
+
+        // Restarting the VM invalidates `inc3`, dropping the cached socket before reconnecting.
+        fixture.restart();
+        assert!(
+            runtime
+                .refresh_web_index_keepalive(Some((inc3, client)), &cancelled)
+                .await
+                .is_err()
+        );
+        peer.join().unwrap();
     }
 }
