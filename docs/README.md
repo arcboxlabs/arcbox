@@ -70,6 +70,7 @@ from memory. Every new file is added to the index below.
 
 ### Decisions
 
+- [0012 — HV block I/O runs off vCPU execution threads](adr/0012-hv-block-io-runs-off-vcpu-threads.md) (proposed, 2027-01-01)
 - [0011 — Sandboxes run on the host, one VM each, with checkpoints in v1](adr/0011-sandboxes-run-on-the-host.md) (2026-11-01; supersedes the sandbox rows of `architecture/vm-stack-redesign.md`)
 - [0010 — vhost-user back-ends use ArcBox's own protocol layer, kqueue loop and `SplitQueue`](adr/0010-vhost-user-protocol-layer-is-arcbox-own.md) (2026-11-02)
 - [0009 — Host work must drain before machine teardown](adr/0009-host-work-drains-before-machine-teardown.md) (2026-10-09; supersedes ADR 0003 decision 5)
