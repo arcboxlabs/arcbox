@@ -10,22 +10,45 @@ impl PassthroughFs {
         Ok((Arc::clone(&data.file), data.writable, data.host_append))
     }
 
-    /// Opens a file.
+    /// Opens a regular file using directory-FD anchored `openat(..., O_NOFOLLOW)`.
     ///
     /// # Errors
     ///
     /// - An I/O error wrapped in [`FsError::Common`] if the file cannot be opened
     /// - [`FsError::InvalidHandle`] if the inode is invalid
     pub fn open(&self, inode: u64, flags: u32) -> Result<u64> {
-        let path = self.inode_path(inode)?;
+        if inode == Self::ROOT_INODE {
+            return Err(FsError::io(std::io::Error::from_raw_os_error(libc::EISDIR)));
+        }
+        let (parent_fd, leaf_cstr, expected_key, expected_type) =
+            self.resolve_parent_and_leaf(inode)?;
+        match expected_type {
+            FileType::Directory => {
+                return Err(FsError::io(std::io::Error::from_raw_os_error(libc::EISDIR)));
+            }
+            FileType::Symlink => {
+                return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ELOOP)));
+            }
+            _ => {}
+        }
 
-        let mut opts = OpenOptions::new();
-        self.apply_flags(&mut opts, flags);
+        let host_flags = self.host_open_flags(flags, false);
+        // SAFETY: `parent_fd` is a live directory fd, `leaf_cstr` is NUL-terminated, and `O_NOFOLLOW` blocks symlink traversal.
+        let raw_fd = unsafe { libc::openat(parent_fd.as_raw_fd(), leaf_cstr.as_ptr(), host_flags) };
+        if raw_fd < 0 {
+            return Err(FsError::io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `raw_fd` is a freshly opened descriptor owned solely by `file`.
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        let st = fstat_fd(file.as_raw_fd()).map_err(FsError::io)?;
+        if stat_key(&st) != expected_key
+            || matches!(stat_file_type(&st), FileType::Directory | FileType::Symlink)
+        {
+            return Err(FsError::io(std::io::Error::from_raw_os_error(libc::ESTALE)));
+        }
 
-        let file = opts.open(&path).map_err(FsError::io)?;
         let handle = self.alloc_handle();
         let handle_data = self.make_handle_data(file, inode, flags);
-
         {
             let mut handles = self
                 .handles
@@ -35,6 +58,90 @@ impl PassthroughFs {
         }
 
         Ok(handle)
+    }
+
+    /// Opens a short-lived regular-file `File` for DAX `FUSE_NO_FH` mappings,
+    /// using `openat(..., O_NOFOLLOW)` and verifying `(st_dev, st_ino)` and `S_ISREG`.
+    pub(crate) fn open_regular_inode_for_dax(
+        &self,
+        inode: u64,
+        writable: bool,
+    ) -> std::io::Result<File> {
+        let (expected_key, expected_type) = self.inode_identity(inode).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("inode {inode} not found in passthrough table"),
+            )
+        })?;
+        if inode == Self::ROOT_INODE || expected_type != FileType::Regular {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
+        let (parent_fd, leaf_cstr, _, _) = self
+            .resolve_parent_and_leaf(inode)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.to_errno()))?;
+
+        let access = if writable {
+            libc::O_RDWR
+        } else {
+            libc::O_RDONLY
+        };
+        // SAFETY: `parent_fd` is a live directory fd and `O_NOFOLLOW` prevents following leaf symlinks.
+        let raw_fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                access | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a freshly opened descriptor owned solely by `file`.
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        let st = fstat_fd(file.as_raw_fd())?;
+        if stat_file_type(&st) != FileType::Regular || stat_key(&st) != expected_key {
+            tracing::warn!(
+                inode,
+                fd_dev = st.st_dev,
+                fd_ino = st.st_ino,
+                expected_dev = expected_key.dev,
+                expected_ino = expected_key.ino,
+                "TOCTOU mismatch or non-regular target: rejecting DAX mapping"
+            );
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(file)
+    }
+
+    /// Clones and verifies an open handle's `Arc<File>` for DAX mapping,
+    /// pinning the fd alive across `DaxMapper::setup_mapping`.
+    pub(crate) fn verified_handle_for_dax(
+        &self,
+        inode: u64,
+        handle: u64,
+        writable: bool,
+    ) -> std::result::Result<Arc<File>, i32> {
+        let (file, handle_ino, handle_writable) = {
+            let handles = self.handles.read().map_err(|_| libc::EIO)?;
+            let data = handles.get(&handle).ok_or(libc::EBADF)?;
+            (Arc::clone(&data.file), data.inode, data.writable)
+        };
+        if handle_ino != inode {
+            return Err(libc::EBADF);
+        }
+        if writable && !handle_writable {
+            return Err(libc::EACCES);
+        }
+        let (expected_key, expected_type) = self.inode_identity(inode).ok_or(libc::EBADF)?;
+        if inode == Self::ROOT_INODE || expected_type != FileType::Regular {
+            return Err(libc::EINVAL);
+        }
+        let st = fstat_fd(file.as_raw_fd()).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        if stat_file_type(&st) != FileType::Regular || stat_key(&st) != expected_key {
+            return Err(libc::EIO);
+        }
+        Ok(file)
     }
 
     /// Reads from a file at `offset` concurrently via `pread`.

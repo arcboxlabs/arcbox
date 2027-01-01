@@ -343,6 +343,29 @@ impl PassthroughFs {
         Ok(table.register_or_inc(|| self.alloc_inode(), rel_path, file_type, key))
     }
 
+    pub(super) fn host_open_flags(&self, flags: u32, creating: bool) -> libc::c_int {
+        use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_EXCL, O_RDWR, O_TRUNC, O_WRONLY};
+        let writeback = self.writeback_cache.load(Ordering::Relaxed);
+        let mut out = match flags & O_ACCMODE {
+            O_WRONLY if !writeback => libc::O_WRONLY,
+            O_WRONLY | O_RDWR => libc::O_RDWR,
+            _ => libc::O_RDONLY,
+        };
+        if (flags & O_APPEND) != 0 && !writeback {
+            out |= libc::O_APPEND;
+        }
+        if (flags & O_TRUNC) != 0 {
+            out |= libc::O_TRUNC;
+        }
+        if creating {
+            out |= libc::O_CREAT;
+            if (flags & O_EXCL) != 0 {
+                out |= libc::O_EXCL;
+            }
+        }
+        out | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    }
+
     fn make_handle_data(&self, file: File, inode: u64, flags: u32) -> HandleData {
         use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY};
         let writeback = self.writeback_cache.load(Ordering::Relaxed);

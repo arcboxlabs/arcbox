@@ -65,8 +65,13 @@ impl FuseDispatcher {
                 }
             }
         } else {
-            match self.fs.get_file_raw_fd(req.fh) {
-                Some(host_fd) => {
+            match self
+                .fs
+                .verified_handle_for_dax(ctx.nodeid, req.fh, writable)
+            {
+                Ok(file) => {
+                    use std::os::unix::io::AsRawFd;
+                    let host_fd = file.as_raw_fd();
                     tracing::debug!(
                         "FUSE SETUPMAPPING: fh={:#x} host_fd={} foffset={:#x} moffset={:#x} len={:#x} writable={}",
                         req.fh,
@@ -78,16 +83,18 @@ impl FuseDispatcher {
                     );
                     mapper.setup_mapping(host_fd, req.foffset, req.moffset, req.len, writable)
                 }
-                None => {
+                Err(errno) => {
                     tracing::warn!(
-                        "FUSE SETUPMAPPING: unknown fh={:#x} (foffset={:#x} moffset={:#x} len={:#x} flags={:#x})",
+                        "FUSE SETUPMAPPING: rejected fh={:#x} nodeid={} errno={} (foffset={:#x} moffset={:#x} len={:#x} flags={:#x})",
                         req.fh,
+                        ctx.nodeid,
+                        errno,
                         req.foffset,
                         req.moffset,
                         req.len,
                         req.flags,
                     );
-                    Err(libc::EBADF)
+                    Err(errno)
                 }
             }
         };
