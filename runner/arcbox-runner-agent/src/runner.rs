@@ -34,7 +34,7 @@ use crate::backends::Backends;
 use crate::docker::RunSpec;
 use crate::handover::Handover;
 use crate::host;
-use crate::joblog::{JobLog, JobLogs};
+use crate::joblog::{InvalidJobId, JobLog, JobLogs, validate_job_id};
 use crate::state::AgentState;
 
 /// Watchdog on a VM job's runtime: GitHub concludes jobs at 6 h, so a
@@ -322,7 +322,14 @@ impl RunnerSupervisor {
                     // Opened here, not in the spawned task, so the path
                     // published below is one that exists: a client is told
                     // where the output is, or told there is none.
-                    let log = self.open_job_log(&job_id);
+                    let log = match self.open_job_log(&job_id) {
+                        Ok(log) => log,
+                        Err(err) => {
+                            self.inner.in_flight.remove(&job_id);
+                            self.reject(&job_id, &token, &err.to_string());
+                            return;
+                        }
+                    };
                     self.inner.state.add_in_flight(control_proto::InFlightJob {
                         job_id,
                         os: order.os.clone(),
@@ -354,6 +361,9 @@ impl RunnerSupervisor {
     /// in [`Self::handle_provision`] is safe: dispatch is synchronous and the
     /// attach loop delivers offers one at a time.
     fn admit(&self, job_id: &str, os: &str, arch: &str, telemetry: &HostTelemetry) -> Admission {
+        if let Err(err) = validate_job_id(job_id) {
+            return Admission::Reject(err.to_string());
+        }
         // Started here and still settling counts as a duplicate too: a runner
         // can finish (releasing `in_flight`) while its accept is still unacked,
         // and a re-offer of that job must replay "started here" — not admit a
@@ -411,6 +421,10 @@ impl RunnerSupervisor {
     /// entry stays until that release: cancellation is a state the job observes,
     /// not an event that can race past it.
     pub fn handle_cancel(&self, job_id: &str) {
+        if validate_job_id(job_id).is_err() {
+            warn!(job_id, "ignoring cancel request with invalid job id");
+            return;
+        }
         if let Some(mut slot) = self.inner.in_flight.get_mut(job_id) {
             slot.cancel();
             warn!(job_id, "runner cancel requested");
@@ -563,17 +577,23 @@ impl RunnerSupervisor {
         self.inner.job_logs.sweep();
     }
 
-    /// Open this job's log, or run without one. A log that cannot be opened
-    /// (a full or read-only disk) is worth a warning, never a failed job.
-    fn open_job_log(&self, job_id: &str) -> Option<JobLog> {
+    /// Open this job's log, or run without one when disk I/O fails.
+    ///
+    /// Validation errors (`InvalidJobId`) are never swallowed: an invalid
+    /// `job_id` is propagated to the caller so the offer is rejected cleanly.
+    fn open_job_log(&self, job_id: &str) -> Result<Option<JobLog>, InvalidJobId> {
+        validate_job_id(job_id)?;
         match self.inner.job_logs.open(job_id) {
             Ok(log) => {
                 debug!(job_id, path = %log.path().display(), "capturing runner output");
-                Some(log)
+                Ok(Some(log))
             }
             Err(e) => {
+                if let Some(invalid) = e.downcast_ref::<InvalidJobId>() {
+                    return Err(invalid.clone());
+                }
                 warn!(job_id, error = %e, "cannot open a job log; runner output will not be kept");
-                None
+                Ok(None)
             }
         }
     }
@@ -1960,5 +1980,68 @@ mod tests {
             !torn_down.current().draining,
             "teardown must not flip the observable flag",
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_job_id_is_propagated_and_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, mut rx) = mpsc::channel(16);
+        let state = AgentState::new(&crate::settings::PersistedSettings {
+            load_ceiling: f64::MAX,
+            mem_floor_mib: 0,
+            ..seed()
+        });
+        let sup = RunnerSupervisor::new(
+            events,
+            Some(PathBuf::from("/nonexistent")),
+            JobLogs::new(dir.path()),
+            Backends::fixed(
+                vec![capability("darwin", "arm64", Backend::HostRunner)],
+                state.clone(),
+            ),
+            state.clone(),
+            Handover::new(state),
+        );
+
+        for (idx, bad_id) in ["", "../escape", "-flag", "job/slash", "job.dot"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                sup.open_job_log(bad_id).err(),
+                Some(InvalidJobId {
+                    job_id: bad_id.to_owned(),
+                }),
+                "open_job_log must not swallow invalid job_id {bad_id:?}"
+            );
+
+            let token = format!("tok_{idx}");
+            sup.handle_provision(ProvisionRunner {
+                job_id: bad_id.to_owned(),
+                os: "darwin".to_owned(),
+                arch: "arm64".to_owned(),
+                encoded_jit_config: String::new(),
+                offer_token: token.clone(),
+            });
+
+            let verdict = rx.try_recv().expect("rejection verdict must be emitted");
+            match verdict.msg {
+                Some(attach_request::Msg::RunnerRejected(rejected)) => {
+                    assert_eq!(rejected.offer_token, token);
+                    assert!(
+                        rejected.reason.contains("not a valid identifier"),
+                        "unexpected rejection reason: {}",
+                        rejected.reason
+                    );
+                }
+                other => panic!("expected RunnerRejected for {bad_id:?}, got {other:?}"),
+            }
+            assert!(!sup.inner.in_flight.contains_key(bad_id));
+        }
+
+        // Valid job_id against an unwritable/nonexistent log root still degrades
+        // gracefully to Ok(None) rather than failing on disk I/O.
+        let (io_sup, _io_rx) = supervisor_with_rx(4);
+        assert!(io_sup.open_job_log("rjob_valid_1").unwrap().is_none());
     }
 }
