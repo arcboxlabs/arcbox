@@ -14,12 +14,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use arcbox_connect::sandbox_v1::SandboxServiceClient;
 use arcbox_connect::sandbox_v1::{
-    CreateSandboxRequest, InspectSandboxRequest, RemoveSandboxRequest, ResourceLimits, SandboxInfo,
-    SandboxState, StartExecutionRequest,
+    CreateSandboxRequest, InspectSandboxRequest, NetworkSpec, RemoveSandboxRequest, ResourceLimits,
+    SandboxInfo, SandboxState, StartExecutionRequest,
 };
 use clap::Args;
 
-use super::sandbox::{current_tty_size, exec_session, sandbox_channel};
+use super::sandbox::{SandboxNetworkArgs, current_tty_size, exec_session, sandbox_channel};
 
 /// How long to wait for a freshly created sandbox to become ready.
 ///
@@ -98,6 +98,8 @@ pub struct AgentArgs {
     /// Memory in MiB
     #[arg(long, default_value = "2048")]
     pub memory: u64,
+    #[command(flatten)]
+    pub egress: SandboxNetworkArgs,
     /// Keep the agent's permission prompts instead of skipping them
     #[arg(long)]
     pub no_bypass: bool,
@@ -181,6 +183,7 @@ where
 
 /// Run an agent session, creating or reusing its sandbox as needed.
 pub async fn execute(def: &AgentDef, args: AgentArgs) -> Result<()> {
+    let network = args.egress.to_proto()?;
     let id = args.id.unwrap_or_else(|| def.sandbox_id.to_string());
     // Fail before any image work if the credentials are not there.
     let env = collect_env(def, std::env::vars())?;
@@ -204,11 +207,11 @@ pub async fn execute(def: &AgentDef, args: AgentArgs) -> Result<()> {
         }
         Action::Recreate => {
             remove(&client, &id).await?;
-            create(&client, def, &id, args.cpus, args.memory).await?;
+            create(&client, def, &id, args.cpus, args.memory, network).await?;
             wait_ready(&client, &id).await?;
         }
         Action::Create => {
-            create(&client, def, &id, args.cpus, args.memory).await?;
+            create(&client, def, &id, args.cpus, args.memory, network).await?;
             wait_ready(&client, &id).await?;
         }
     }
@@ -278,6 +281,31 @@ async fn remove(
     Ok(())
 }
 
+fn agent_create_request(
+    def: &AgentDef,
+    id: &str,
+    vcpus: u32,
+    memory_mib: u64,
+    template: String,
+    network: Option<NetworkSpec>,
+) -> CreateSandboxRequest {
+    CreateSandboxRequest {
+        id: id.to_string(),
+        labels: std::iter::once(("arcbox.agent".to_string(), def.name.to_string())).collect(),
+        template,
+        limits: ResourceLimits {
+            vcpus,
+            memory_mib,
+            ..Default::default()
+        }
+        .into(),
+        network: network.into(),
+        // No TTL: expiry would take /workspace with it mid-session.
+        ttl_seconds: 0,
+        ..Default::default()
+    }
+}
+
 /// Build the agent image if needed and create the sandbox.
 async fn create(
     client: &SandboxServiceClient<connectrpc::client::SharedHttp2Connection>,
@@ -285,24 +313,14 @@ async fn create(
     id: &str,
     vcpus: u32,
     memory_mib: u64,
+    network: Option<NetworkSpec>,
 ) -> Result<()> {
     let template = super::sandbox::resolve_template(def.template).await?;
 
     client
-        .create(CreateSandboxRequest {
-            id: id.to_string(),
-            labels: std::iter::once(("arcbox.agent".to_string(), def.name.to_string())).collect(),
-            template,
-            limits: ResourceLimits {
-                vcpus,
-                memory_mib,
-                ..Default::default()
-            }
-            .into(),
-            // No TTL: expiry would take /workspace with it mid-session.
-            ttl_seconds: 0,
-            ..Default::default()
-        })
+        .create(agent_create_request(
+            def, id, vcpus, memory_mib, template, network,
+        ))
         .await
         .context("Failed to create the agent sandbox")?;
     Ok(())
@@ -406,5 +424,75 @@ mod tests {
         assert_eq!(plan_action(Some(SandboxState::Running)), Action::Refuse);
         assert_eq!(plan_action(Some(SandboxState::Stopping)), Action::Refuse);
         assert_eq!(plan_action(Some(SandboxState::Unspecified)), Action::Refuse);
+    }
+
+    #[test]
+    fn claude_cli_parses_egress_flags_and_wires_create_request() {
+        use arcbox_connect::sandbox_v1::NetworkMode;
+        use clap::Parser as _;
+
+        let cli = crate::commands::Cli::try_parse_from([
+            "abctl",
+            "claude",
+            "--id",
+            "claude-dev",
+            "--network",
+            "enabled",
+            "--allow-host-port",
+            "11434",
+            "--allow-host-port",
+            "8080",
+            "--allow-local-network",
+            "--",
+            "--resume",
+        ])
+        .unwrap();
+        let crate::commands::Commands::Claude(args) = cli.command else {
+            panic!("expected claude command");
+        };
+        assert_eq!(args.args, vec!["--resume"]);
+        let net = args.egress.to_proto().unwrap();
+        let req = agent_create_request(
+            &CLAUDE,
+            "claude-dev",
+            args.cpus,
+            args.memory,
+            "t".into(),
+            net,
+        );
+        let wire_net = req.network.as_option().expect("network present");
+        assert_eq!(wire_net.mode.as_known(), Some(NetworkMode::Enabled));
+        assert_eq!(wire_net.allow_host_ports, vec![11434, 8080]);
+        assert!(!wire_net.allow_host);
+        assert!(wire_net.allow_local_network);
+
+        // Default `abctl claude` leaves `network` unset on CreateSandboxRequest.
+        let cli_default = crate::commands::Cli::try_parse_from(["abctl", "claude"]).unwrap();
+        let crate::commands::Commands::Claude(args_default) = cli_default.command else {
+            panic!("expected claude command");
+        };
+        let req_default = agent_create_request(
+            &CLAUDE,
+            "agent-claude",
+            args_default.cpus,
+            args_default.memory,
+            "t".into(),
+            args_default.egress.to_proto().unwrap(),
+        );
+        assert!(req_default.network.as_option().is_none());
+
+        // Conflicting `--network none --allow-host` is rejected.
+        let cli_conflict = crate::commands::Cli::try_parse_from([
+            "abctl",
+            "claude",
+            "--network",
+            "none",
+            "--allow-host",
+        ])
+        .unwrap();
+        let crate::commands::Commands::Claude(args_conflict) = cli_conflict.command else {
+            panic!("expected claude command");
+        };
+        assert!(args_conflict.egress.to_proto().is_err());
     }
 }
