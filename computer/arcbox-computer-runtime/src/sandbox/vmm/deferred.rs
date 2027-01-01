@@ -225,7 +225,7 @@ impl VmHandle for SharedVm {
 #[cfg(test)]
 mod tests {
     use arcbox_vm_driver::testkit::FakeDriver;
-    use arcbox_vm_driver::{BootSpec, ConsoleSpec, DriverCapabilities, VmDriver as _};
+    use arcbox_vm_driver::{BootSpec, ConsoleSpec, DriverCapabilities};
 
     use super::*;
 

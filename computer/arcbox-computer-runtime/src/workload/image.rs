@@ -70,9 +70,7 @@ impl ImageRef {
             (None, None) => ":latest".to_owned(),
             (None, Some(_)) => String::new(),
         };
-        let digest = digest
-            .map(|digest| format!("@{digest}"))
-            .unwrap_or_default();
+        let digest = digest.map_or_default(|digest| format!("@{digest}"));
         let qualified = format!("{registry}/{repository}{tag}{digest}");
         Ok(Self(qualified))
     }

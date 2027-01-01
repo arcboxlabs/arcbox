@@ -361,10 +361,7 @@ impl ComputerManager {
                         .await?,
                 );
             }
-            let ip_address = lease
-                .as_ref()
-                .map(|lease| lease.ip.to_string())
-                .unwrap_or_default();
+            let ip_address = lease.as_ref().map_or_default(|lease| lease.ip.to_string());
 
             super::reconcile::create_runtime_dir(&vm_dir)?;
             let cleanup_record = super::reconcile::ComputerStateRecord::new(
@@ -719,8 +716,7 @@ impl ComputerManager {
     fn checkpoint_paths(&self, snapshot_id: &str) -> Vec<PathBuf> {
         self.snapshots
             .find_by_id(snapshot_id)
-            .map(|meta| image_files_beside(&meta.vmstate_path))
-            .unwrap_or_default()
+            .map_or_default(|meta| image_files_beside(&meta.vmstate_path))
     }
 
     /// Return the current state and metadata of a sandbox.
@@ -779,8 +775,7 @@ impl ComputerManager {
                     ip_address: snapshot
                         .lease
                         .as_ref()
-                        .map(|lease| lease.ip.to_string())
-                        .unwrap_or_default(),
+                        .map_or_default(|lease| lease.ip.to_string()),
                     created_at: snapshot.created_at,
                     paused_at: snapshot.paused_at,
                     storage_bytes: 0,
@@ -803,8 +798,7 @@ impl ComputerManager {
                 catalog
                     .iter()
                     .find(|info| info.id == id)
-                    .map(snapshot_files)
-                    .unwrap_or_default()
+                    .map_or_default(snapshot_files)
             });
         }
         Ok(summaries.into_iter().map(|(summary, _)| summary).collect())

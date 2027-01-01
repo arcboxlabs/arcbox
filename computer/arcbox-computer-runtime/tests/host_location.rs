@@ -378,7 +378,7 @@ async fn an_hv_warm_create_restores_the_published_snapshot() {
         .build()
         .await;
     fixture.ready("first").await;
-    assert!(fixture.driver().restored_vms().is_empty());
+    assert_eq!(fixture.driver().restored_vms(), Vec::<VmId>::new());
     let second = fixture.ready("second").await;
     assert_eq!(
         fixture.driver().restored_vms(),

@@ -308,7 +308,11 @@ impl VmLifecycleManager {
     }
 
     /// Returns the current lifecycle state.
-    #[allow(clippy::unused_async, reason = "public API compatibility")]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn state(&self) -> VmLifecycleState {
         *self.state_rx.borrow()
     }
@@ -325,7 +329,11 @@ impl VmLifecycleManager {
     }
 
     /// Returns true if the VM is running and ready.
-    #[allow(clippy::unused_async, reason = "public API compatibility")]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn is_running(&self) -> bool {
         self.state_rx.borrow().is_ready()
     }
@@ -447,7 +455,11 @@ impl VmLifecycleManager {
     }
 
     /// Enables or disables the Kubernetes lifecycle hold.
-    #[allow(clippy::unused_async, reason = "public API compatibility")]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn set_kubernetes_hold(&self, active: bool) {
         // Only a change wakes subscribers; status polls re-assert the value.
         self.shared.kubernetes_hold.send_if_modified(|held| {

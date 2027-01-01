@@ -235,8 +235,7 @@ async fn capture(
     let snap_dir_path = meta
         .vmstate_path
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|p| p.to_string_lossy().into_owned());
 
     info!(sandbox_id, snapshot_id = %meta.id, "sandbox checkpointed");
     Ok(CheckpointInfo {

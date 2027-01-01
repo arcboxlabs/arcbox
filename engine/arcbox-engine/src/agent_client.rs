@@ -234,6 +234,11 @@ impl AgentClient {
     }
 
     /// Disconnects from the agent.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn disconnect(&mut self) -> Result<()> {
         self.protocol_admitted = false;
         self.transport.close();

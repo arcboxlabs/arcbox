@@ -170,8 +170,7 @@ impl ComputerManager {
             .borrow()
             .lease
             .as_ref()
-            .map(|lease| lease.ip.to_string())
-            .unwrap_or_default())
+            .map_or_default(|lease| lease.ip.to_string()))
     }
 }
 

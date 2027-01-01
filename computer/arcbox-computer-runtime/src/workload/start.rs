@@ -70,8 +70,7 @@ fn start_command(process: &Process) -> Result<StartCommand, WorkloadError> {
         user: process
             .user
             .as_ref()
-            .map(|user| format!("{}:{}", user.uid, user.gid))
-            .unwrap_or_default(),
+            .map_or_default(|user| format!("{}:{}", user.uid, user.gid)),
         tty: process.terminal,
         tty_width,
         tty_height,

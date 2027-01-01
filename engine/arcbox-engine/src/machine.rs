@@ -640,6 +640,11 @@ impl MachineManager {
     /// # Errors
     ///
     /// Returns an error if the machine cannot be created.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn create(&self, config: MachineConfig) -> Result<String> {
         self.create_machine(config, DataDisk::Sparse)
     }

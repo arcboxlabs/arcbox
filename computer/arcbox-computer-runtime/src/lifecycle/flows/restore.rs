@@ -44,10 +44,7 @@ impl ComputerFlows {
             started,
         } = *launch;
         let services = &self.services;
-        let ip_address = lease
-            .as_ref()
-            .map(|lease| lease.ip.to_string())
-            .unwrap_or_default();
+        let ip_address = lease.as_ref().map_or_default(|lease| lease.ip.to_string());
         let vm_dir = self.computer.lock().unwrap().vm_dir.clone();
         if !sandbox::relocatable_checkpoints(&services.config, &*services.driver) {
             return Err(TaskFailure::recoverable(ComputerError::Config(

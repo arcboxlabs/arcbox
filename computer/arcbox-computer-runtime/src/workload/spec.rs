@@ -48,8 +48,7 @@ impl ImageAccounts {
         let mut read = |path: &str| {
             reader
                 .read_file(path, 0, None)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default()
+                .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         };
         Ok(Self {
             passwd: read("/etc/passwd"),

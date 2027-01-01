@@ -309,9 +309,8 @@ mod tests {
     fn publish_labeled(catalog: &SnapshotCatalog, vm_id: &str, key: Option<&str>) -> String {
         let pending = catalog.begin(vm_id).unwrap();
         std::fs::write(pending.dir().join("vmstate"), b"vmstate").unwrap();
-        let labels = key
-            .map(|key| HashMap::from([(WARM_KEY_LABEL.to_owned(), key.to_owned())]))
-            .unwrap_or_default();
+        let labels =
+            key.map_or_default(|key| HashMap::from([(WARM_KEY_LABEL.to_owned(), key.to_owned())]));
         pending
             .commit(SnapshotDraft {
                 name: None,

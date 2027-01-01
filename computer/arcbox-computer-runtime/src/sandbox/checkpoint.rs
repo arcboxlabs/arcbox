@@ -297,10 +297,7 @@ impl ComputerManager {
         } else {
             None
         };
-        let ip_address = lease
-            .as_ref()
-            .map(|lease| lease.ip.to_string())
-            .unwrap_or_default();
+        let ip_address = lease.as_ref().map_or_default(|lease| lease.ip.to_string());
         // Every journal this restore writes records the lease the way the
         // `activate` below attaches it: from the snapshot's own flag, never
         // from a constant. One binding so the two cannot drift.
@@ -427,8 +424,7 @@ impl ComputerManager {
                 snapshot_dir: s
                     .vmstate_path
                     .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|p| p.to_string_lossy().into_owned()),
                 created_at: s.created_at.to_rfc3339(),
             })
             .collect())
