@@ -12,6 +12,17 @@ fn validate_xattr_name(name: &OsStr) -> Result<CString> {
 }
 
 impl PassthroughFs {
+    fn dup_open_handle_fd(&self, inode: u64) -> Option<DirFd<'_>> {
+        let open_file = self.find_open_handle_file(inode)?;
+        // SAFETY: `open_file` holds a live fd; `F_DUPFD_CLOEXEC` duplicates it atomically with `FD_CLOEXEC`.
+        let dup = unsafe { libc::fcntl(open_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return None;
+        }
+        // SAFETY: `dup` is a freshly duplicated fd owned solely by `OwnedFd`.
+        Some(DirFd::Owned(unsafe { OwnedFd::from_raw_fd(dup) }))
+    }
+
     /// Opens a verified node descriptor without following symlinks (`O_SYMLINK` on macOS,
     /// `O_NOFOLLOW` on Linux) for `f*xattr` calls.
     fn open_xattr_fd(&self, inode: u64) -> Result<DirFd<'_>> {
@@ -41,29 +52,15 @@ impl PassthroughFs {
                 }
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::NotFound
-                    && let Some(open_file) = self.find_open_handle_file(inode)
+                    && let Some(fd) = self.dup_open_handle_fd(inode)
                 {
-                    let dup = unsafe {
-                        // SAFETY: `open_file` holds a live fd; `F_DUPFD_CLOEXEC` duplicates it safely.
-                        libc::fcntl(open_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
-                    };
-                    if dup >= 0 {
-                        // SAFETY: `dup` is a freshly duplicated fd owned solely by `OwnedFd`.
-                        return Ok(DirFd::Owned(unsafe { OwnedFd::from_raw_fd(dup) }));
-                    }
+                    return Ok(fd);
                 }
                 Err(FsError::io(err))
             }
             Err(e) => {
-                if let Some(open_file) = self.find_open_handle_file(inode) {
-                    let dup = unsafe {
-                        // SAFETY: `open_file` holds a live fd; `F_DUPFD_CLOEXEC` duplicates it safely.
-                        libc::fcntl(open_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
-                    };
-                    if dup >= 0 {
-                        // SAFETY: `dup` is a freshly duplicated fd owned solely by `OwnedFd`.
-                        return Ok(DirFd::Owned(unsafe { OwnedFd::from_raw_fd(dup) }));
-                    }
+                if let Some(fd) = self.dup_open_handle_fd(inode) {
+                    return Ok(fd);
                 }
                 Err(e)
             }
