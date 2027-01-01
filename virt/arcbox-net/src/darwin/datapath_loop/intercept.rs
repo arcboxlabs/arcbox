@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -9,7 +10,7 @@ use crate::darwin::egress::HostEgress;
 use crate::darwin::inbound_relay::InboundCommand;
 use crate::darwin::tcp_bridge::TcpBridge;
 use crate::dhcp::DhcpServer;
-use crate::dns::DnsForwarder;
+use crate::dns::{DnsFastPath, DnsForwarder};
 use crate::ethernet::{ETH_HEADER_LEN, build_udp_ip_ethernet};
 
 use super::guest_tx::{DeliveryClass, GuestTx};
@@ -21,7 +22,7 @@ pub(super) fn handle_intercepted_frame(
     guest_tx: &mut GuestTx,
     egress: &mut HostEgress,
     dhcp_server: &mut DhcpServer,
-    dns_forwarder: &DnsForwarder,
+    dns_forwarder: &Arc<DnsForwarder>,
     dns_reply_tx: &mpsc::Sender<Vec<u8>>,
     dns_log: &crate::darwin::dns_log::DnsResolutionLog,
     cancel: &CancellationToken,
@@ -46,6 +47,7 @@ pub(super) fn handle_intercepted_frame(
         InterceptedKind::Dns => {
             handle_dns(
                 frame,
+                guest_tx,
                 dns_forwarder,
                 dns_reply_tx,
                 dns_log,
@@ -200,19 +202,51 @@ fn handle_dhcp(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DnsReplyTarget {
+    gateway_ip: Ipv4Addr,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    gateway_mac: [u8; 6],
+    guest_mac: [u8; 6],
+    mtu: usize,
+}
+
+impl DnsReplyTarget {
+    fn build_frames(self, payload: &[u8]) -> Vec<Vec<u8>> {
+        build_udp_ip_ethernet(
+            self.gateway_ip,
+            self.src_ip,
+            53,
+            self.src_port,
+            payload,
+            self.gateway_mac,
+            self.guest_mac,
+            self.mtu,
+        )
+    }
+
+    async fn send_async(self, tx: &mpsc::Sender<Vec<u8>>, payload: &[u8]) {
+        for reply_frame in self.build_frames(payload) {
+            if tx.send(reply_frame).await.is_err() {
+                tracing::debug!("DNS reply channel closed");
+                return;
+            }
+        }
+    }
+}
+
 /// Handles a DNS query from the guest.
 ///
-/// Local host mappings are resolved synchronously (no I/O). All other
-/// queries are forwarded to upstream servers asynchronously via a spawned
-/// tokio task, keeping the datapath event loop unblocked.
-///
-/// When an upstream response is received, A record IPs are recorded in
-/// the [`DnsResolutionLog`] so that [`TcpBridge`] can map destination IPs
-/// back to domain names for proxy-aware connections.
+/// Local host mappings and [`DnsCache`] hits are resolved synchronously and
+/// enqueued inline via `try_send` without spawning a task. Cache/local misses
+/// are forwarded asynchronously via a spawned tokio task, keeping the
+/// datapath event loop unblocked.
 #[allow(clippy::too_many_arguments)] // all parameters are required context for DNS frame handling
 fn handle_dns(
     frame: &[u8],
-    dns_forwarder: &DnsForwarder,
+    guest_tx: &mut GuestTx,
+    dns_forwarder: &Arc<DnsForwarder>,
     dns_reply_tx: &mpsc::Sender<Vec<u8>>,
     dns_log: &crate::darwin::dns_log::DnsResolutionLog,
     cancel: &CancellationToken,
@@ -227,109 +261,112 @@ fn handle_dns(
     if udp.payload.is_empty() {
         return;
     }
-    let src_ip = udp.src_ip;
-    let src_port = udp.src_port;
+    let target = DnsReplyTarget {
+        gateway_ip,
+        src_ip: udp.src_ip,
+        src_port: udp.src_port,
+        gateway_mac,
+        guest_mac,
+        mtu,
+    };
     let dns_data = udp.payload;
 
-    // Fast path: resolve from local host mappings (no I/O).
-    if let Some(response) = dns_forwarder.try_resolve_locally(dns_data) {
-        let reply_frames = build_udp_ip_ethernet(
-            gateway_ip,
-            src_ip,
-            53,
-            src_port,
-            &response,
-            gateway_mac,
-            guest_mac,
-            mtu,
-        );
-        let tx = dns_reply_tx.clone();
-        tokio::spawn(async move {
-            for reply_frame in reply_frames {
-                if tx.send(reply_frame).await.is_err() {
-                    tracing::debug!("DNS reply channel closed");
-                    return;
-                }
-            }
-        });
-        tracing::debug!("Queued local DNS response to guest");
-        return;
-    }
-
-    // Slow path: forward to upstream asynchronously.
-    let upstream = dns_forwarder.upstream();
-    let data = dns_data.to_vec();
-    let tx = dns_reply_tx.clone();
-    let log = dns_log.clone();
-    let cancel = cancel.clone();
-
-    tokio::spawn(async move {
-        // Cancel promptly on shutdown instead of waiting for upstream
-        // DNS timeouts (up to 2 s × number of upstream servers).
-        let result = tokio::select! {
-            r = forward_dns_async(&data, &upstream) => r,
-            () = cancel.cancelled() => return,
-        };
-        match result {
-            Ok(response) => {
-                // Record IP → domain mapping for proxy-aware TCP connections.
-                if let Some((domain, ips)) =
+    match dns_forwarder.resolve_fast_path(dns_data) {
+        DnsFastPath::Immediate {
+            response,
+            from_cache,
+        } => {
+            if from_cache
+                && let Some((domain, ips)) =
                     crate::darwin::dns_log::parse_dns_response_a_records(&response)
-                {
-                    tracing::debug!(
-                        domain = %domain,
-                        ips = ?ips,
-                        "DNS resolution logged"
-                    );
-                    log.record(&domain, &ips);
-                }
-
-                let reply_frames = build_udp_ip_ethernet(
-                    gateway_ip,
-                    src_ip,
-                    53,
-                    src_port,
-                    &response,
-                    gateway_mac,
-                    guest_mac,
-                    mtu,
-                );
-                for reply_frame in reply_frames {
-                    if tx.send(reply_frame).await.is_err() {
+            {
+                dns_log.record(&domain, &ips);
+            }
+            for reply_frame in target.build_frames(&response) {
+                match dns_reply_tx.try_send(reply_frame) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(overflow)) => {
+                        guest_tx.send(overflow, DeliveryClass::Lossy);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
                         tracing::debug!("DNS reply channel closed");
-                        return;
+                        break;
                     }
                 }
-                tracing::debug!("Sent forwarded DNS response to guest");
             }
-            Err(e) => {
-                tracing::warn!("DNS forwarding failed: {e}");
-                if let Some(servfail) = build_dns_servfail_response(&data) {
-                    let reply_frames = build_udp_ip_ethernet(
-                        gateway_ip,
-                        src_ip,
-                        53,
-                        src_port,
-                        &servfail,
-                        gateway_mac,
-                        guest_mac,
-                        mtu,
-                    );
-                    for reply_frame in reply_frames {
-                        if tx.send(reply_frame).await.is_err() {
-                            tracing::debug!("DNS reply channel closed");
-                            return;
+            tracing::debug!(from_cache, "Sent inline DNS response to guest");
+        }
+        DnsFastPath::ForwardInstance { port, revision } => {
+            let data = dns_data.to_vec();
+            let forwarder = Arc::clone(dns_forwarder);
+            let tx = dns_reply_tx.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let instance_addr = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+                let result = tokio::select! {
+                    r = forward_dns_async(&data, &instance_addr) => r,
+                    () = cancel.cancelled() => return,
+                };
+                let payload = match result {
+                    Ok(resp) if forwarder.verify_instance_authority(&data, port, revision) => {
+                        Some(resp)
+                    }
+                    Ok(_) => {
+                        tracing::warn!("DNS instance authority changed during forwarding");
+                        build_dns_servfail_response(&data)
+                    }
+                    Err(e) => {
+                        tracing::warn!("DNS instance forwarding failed: {e}");
+                        build_dns_servfail_response(&data)
+                    }
+                };
+                if let Some(payload) = payload {
+                    target.send_async(&tx, &payload).await;
+                }
+            });
+        }
+        DnsFastPath::ForwardUpstream { upstreams } => {
+            let data = dns_data.to_vec();
+            let forwarder = Arc::clone(dns_forwarder);
+            let tx = dns_reply_tx.clone();
+            let log = dns_log.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let result = tokio::select! {
+                    r = forward_dns_async(&data, &upstreams) => r,
+                    () = cancel.cancelled() => return,
+                };
+                match result {
+                    Ok(response) => {
+                        forwarder.record_upstream_response(&data, &response);
+                        if let Some((domain, ips)) =
+                            crate::darwin::dns_log::parse_dns_response_a_records(&response)
+                        {
+                            tracing::debug!(
+                                domain = %domain,
+                                ips = ?ips,
+                                "DNS resolution logged"
+                            );
+                            log.record(&domain, &ips);
+                        }
+                        target.send_async(&tx, &response).await;
+                        tracing::debug!("Sent forwarded DNS response to guest");
+                    }
+                    Err(e) => {
+                        tracing::warn!("DNS forwarding failed: {e}");
+                        if let Some(servfail) = build_dns_servfail_response(&data) {
+                            target.send_async(&tx, &servfail).await;
                         }
                     }
                 }
-            }
+            });
         }
-    });
+    }
 }
 
 /// Forwards a raw DNS query to upstream servers using async I/O.
 async fn forward_dns_async(data: &[u8], upstream: &[SocketAddr]) -> Result<Vec<u8>, String> {
-    if data.len() < 2 {
+    if data.len() < 12 {
         return Err("query too short".to_string());
     }
     let query_id = [data[0], data[1]];
@@ -345,9 +382,14 @@ async fn forward_dns_async(data: &[u8], upstream: &[SocketAddr]) -> Result<Vec<u
             continue;
         }
 
-        let mut buf = [0u8; 4096];
+        let mut buf = vec![0u8; 65535];
         match tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf)).await {
-            Ok(Ok(len)) if len >= 2 && buf[0] == query_id[0] && buf[1] == query_id[1] => {
+            Ok(Ok(len))
+                if len >= 12
+                    && (buf[2] & 0x80) != 0
+                    && buf[0] == query_id[0]
+                    && buf[1] == query_id[1] =>
+            {
                 return Ok(buf[..len].to_vec());
             }
             _ => {}

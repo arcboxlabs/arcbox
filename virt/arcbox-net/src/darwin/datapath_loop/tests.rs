@@ -560,7 +560,9 @@ async fn dns_and_dhcp_intercept_reject_malformed_bounds_without_panicking() {
         GATEWAY_IP,
         Ipv4Addr::new(255, 255, 255, 0),
     ));
-    let dns = DnsForwarder::new(crate::dns::DnsConfig::default().with_upstream(vec![]));
+    let dns = std::sync::Arc::new(DnsForwarder::new(
+        crate::dns::DnsConfig::default().with_upstream(vec![]),
+    ));
     let dns_log = crate::darwin::dns_log::DnsResolutionLog::new();
 
     for bad in malformed_cases {
@@ -653,8 +655,9 @@ async fn dns_intercept_slices_payload_by_udp_len_stripping_ethernet_padding() {
         GATEWAY_IP,
         Ipv4Addr::new(255, 255, 255, 0),
     ));
-    let dns =
-        DnsForwarder::new(crate::dns::DnsConfig::default().with_upstream(vec![upstream_addr]));
+    let dns = std::sync::Arc::new(DnsForwarder::new(
+        crate::dns::DnsConfig::default().with_upstream(vec![upstream_addr]),
+    ));
     let dns_log = crate::darwin::dns_log::DnsResolutionLog::new();
 
     let intercepted = InterceptedFrame {
@@ -785,4 +788,143 @@ async fn idle_datapath_loop_sleeps_at_zero_hz_and_resumes_on_packet() {
 
     cancel.cancel();
     running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn local_and_cached_dns_replies_send_inline_without_spawning() {
+    use crate::darwin::classifier::{InterceptedFrame, InterceptedKind};
+    use crate::datapath::FrameBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let build_dns_query = |txid: u16, name: &str| {
+        let mut q = Vec::with_capacity(64);
+        q.extend_from_slice(&txid.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0x00);
+        q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let udp_len = (8 + q.len()) as u16;
+        let ip_len = 20 + udp_len;
+        InterceptedFrame {
+            frame: FrameBuf::from(build_raw_ipv4_udp_frame(
+                5, ip_len, 0, 53200, udp_len, &q, 0,
+            )),
+            kind: InterceptedKind::Dns,
+        }
+    };
+
+    let upstream_sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let upstream_addr = upstream_sock.local_addr().unwrap();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let _server = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = upstream_sock.recv_from(&mut buf).await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let reply =
+                arcbox_dns::build_response_a(&buf[..n], Ipv4Addr::new(93, 184, 216, 34), 60)
+                    .unwrap();
+            let _ = upstream_sock.send_to(&reply, peer).await;
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel(16);
+    let mut guest_tx = GuestTx::new(None);
+    let mut egress = HostEgress::new(
+        GATEWAY_IP,
+        GATEWAY_MAC,
+        GUEST_IP,
+        reply_tx.clone(),
+        cancel.clone(),
+        1500,
+    );
+    let mut dhcp = DhcpServer::new(crate::dhcp::DhcpConfig::new(
+        GATEWAY_IP,
+        Ipv4Addr::new(255, 255, 255, 0),
+    ));
+    let dns = Arc::new(DnsForwarder::new(
+        crate::dns::DnsConfig::default().with_upstream(vec![upstream_addr]),
+    ));
+    let claim = arcbox_dns::claims::Claim::generated(
+        "myvm.arcbox.local".parse().unwrap(),
+        "myvm".into(),
+        "test".into(),
+    );
+    dns.registry()
+        .write()
+        .unwrap()
+        .replace(
+            "myvm".into(),
+            claim.into(),
+            Some(Ipv4Addr::new(10, 0, 2, 55).into()),
+        )
+        .unwrap();
+    let dns_log = crate::darwin::dns_log::DnsResolutionLog::new();
+
+    // 1. Local hit MUST enqueue reply synchronously before returning (no await/yield).
+    let mut dispatch = |frame: &InterceptedFrame,
+                        log: &crate::darwin::dns_log::DnsResolutionLog| {
+        handle_intercepted_frame(
+            frame,
+            &mut guest_tx,
+            &mut egress,
+            &mut dhcp,
+            &dns,
+            &reply_tx,
+            log,
+            &cancel,
+            GATEWAY_IP,
+            GATEWAY_MAC,
+            GUEST_MAC,
+            1500,
+        );
+    };
+    dispatch(&build_dns_query(0x1111, "myvm.arcbox.local"), &dns_log);
+    let local_frame = reply_rx
+        .try_recv()
+        .expect("local DNS reply must be sent inline via try_send without spawning");
+    assert_eq!(
+        &parse_ipv4_udp_datagram(&local_frame).unwrap().payload[0..2],
+        &[0x11, 0x11]
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 2. First external query misses cache, queries upstream async, and populates DnsCache.
+    dispatch(&build_dns_query(0x2222, "cached.example.com"), &dns_log);
+    let ext_frame1 = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &parse_ipv4_udp_datagram(&ext_frame1).unwrap().payload[0..2],
+        &[0x22, 0x22]
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Second external query hits DnsCache inline (zero spawn, zero upstream UDP traffic).
+    let fresh_log = crate::darwin::dns_log::DnsResolutionLog::new();
+    dispatch(&build_dns_query(0x7788, "cached.example.com"), &fresh_log);
+    let ext_frame2 = reply_rx
+        .try_recv()
+        .expect("cached DNS reply must be sent inline via try_send without spawning");
+    assert_eq!(
+        &parse_ipv4_udp_datagram(&ext_frame2).unwrap().payload[0..2],
+        &[0x77, 0x88]
+    );
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        1,
+        "DnsCache hit must not contact upstream resolver"
+    );
+    assert_eq!(
+        fresh_log.lookup(Ipv4Addr::new(93, 184, 216, 34)).as_deref(),
+        Some("cached.example.com")
+    );
 }

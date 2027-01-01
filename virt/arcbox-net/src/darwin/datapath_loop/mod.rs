@@ -202,6 +202,7 @@ impl NetworkDatapath {
             mut control_rx,
             control_tx,
         } = self;
+        let dns_forwarder = std::sync::Arc::new(dns_forwarder);
         // Only external handles keep the control channel open.
         drop(control_tx);
         let mut control_open = true;
