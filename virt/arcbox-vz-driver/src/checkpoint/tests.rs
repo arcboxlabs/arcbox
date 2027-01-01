@@ -128,6 +128,66 @@ fn restore_spec_refuses_missing_extra_disks_other_nics_and_new_macs() {
     }
 }
 
+/// Multiple concurrent clones restored from the same checkpoint keep the saved
+/// MAC while each attaches its own isolated `FileHandle` socketpair and disk
+/// copy; a mismatched MAC is still refused.
+#[test]
+fn concurrent_clones_keep_saved_mac_with_distinct_file_handles() {
+    let invariant_mac = MacAddr::new([0x02, 0xab, 0x5b, 0x00, 0x00, 0x02]);
+    let mut origin = spec();
+    origin.nics = vec![NicSpec {
+        id: "eth0".into(),
+        mac: invariant_mac,
+        attachment: NicAttachment::FileHandle { fd: 10 },
+    }];
+    let m = Manifest::new(&origin, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+
+    let clone_disks = |name: &str| {
+        vec![
+            disk("rootfs", &format!("/{name}/rootfs.img"), false),
+            disk("base", &format!("/{name}/base.img"), true),
+        ]
+    };
+
+    for (name, fd) in [("clone-1", 21), ("clone-2", 22), ("clone-3", 23)] {
+        let restored = m
+            .restore_spec(RestoreSpec {
+                id: VmId::new(name).unwrap(),
+                nics: vec![NicSpec {
+                    id: "eth0".into(),
+                    mac: invariant_mac,
+                    attachment: NicAttachment::FileHandle { fd },
+                }],
+                disks: clone_disks(name),
+                isolation: IsolationSpec::None,
+            })
+            .unwrap();
+        assert_eq!(restored.id.as_str(), name);
+        assert_eq!(restored.nics.len(), 1);
+        assert_eq!(restored.nics[0].mac, invariant_mac);
+        assert_eq!(
+            restored.nics[0].attachment,
+            NicAttachment::FileHandle { fd }
+        );
+    }
+
+    // A genuinely mismatched MAC on a restore is still rejected.
+    let wrong_mac = RestoreSpec {
+        id: VmId::new("clone-bad").unwrap(),
+        nics: vec![NicSpec {
+            id: "eth0".into(),
+            mac: MacAddr::new([0x02, 0xab, 0x5b, 0x00, 0x00, 0x03]),
+            attachment: NicAttachment::FileHandle { fd: 24 },
+        }],
+        disks: clone_disks("clone-bad"),
+        isolation: IsolationSpec::None,
+    };
+    assert!(matches!(
+        m.restore_spec(wrong_mac),
+        Err(Error::InvalidSpec(msg)) if msg.contains("must keep the MAC")
+    ));
+}
+
 #[test]
 fn manifest_round_trips_through_its_image() {
     let dir = tempfile::tempdir().unwrap();

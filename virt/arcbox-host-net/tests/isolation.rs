@@ -21,7 +21,7 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arcbox_host_net::{DatapathPlacement, DatapathServices, HostNetwork, NoDns, Pool};
+use arcbox_host_net::{DatapathPlacement, DatapathServices, GUEST_MAC, HostNetwork, NoDns, Pool};
 use arcbox_net::dhcp::DhcpPacket;
 use arcbox_vm_driver::net::{
     AttachMode, GuestNetwork, NetworkIdentity, NetworkMode, NetworkPolicy,
@@ -100,6 +100,8 @@ async fn two_guests() -> (HostNetwork, Guest, Guest) {
             .await
             .unwrap();
         let nic = net.activate(&lease, AttachMode::Invariant).await.unwrap();
+        assert_eq!(lease.mac, GUEST_MAC);
+        assert_eq!(nic.mac, GUEST_MAC);
         let NicAttachment::FileHandle { fd } = nic.attachment else {
             panic!("expected a file handle, got {:?}", nic.attachment);
         };
@@ -122,6 +124,8 @@ async fn two_guests() -> (HostNetwork, Guest, Guest) {
     }
     let b = guests.pop().unwrap();
     let a = guests.pop().unwrap();
+    assert_eq!(a.mac, GUEST_MAC);
+    assert_eq!(b.mac, GUEST_MAC);
     (net, a, b)
 }
 

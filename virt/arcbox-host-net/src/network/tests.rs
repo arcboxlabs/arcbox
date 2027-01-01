@@ -78,7 +78,7 @@ async fn reserve_waits_for_the_owner_to_finish_replaying() {
         ip: "10.200.0.2".parse().unwrap(),
         prefix_len: 16,
         gateway: "10.200.0.1".parse().unwrap(),
-        mac: Pool::mac(2),
+        mac: GUEST_MAC,
         cleanup_token: "boot-1".into(),
     };
     net.adopt(&running, AttachMode::Invariant).await.unwrap();
@@ -182,7 +182,7 @@ async fn a_network_placed_lease_is_not_adoptable() {
         ip: "10.200.0.2".parse().unwrap(),
         prefix_len: 16,
         gateway: "10.200.0.1".parse().unwrap(),
-        mac: Pool::mac(2),
+        mac: GUEST_MAC,
         cleanup_token: "boot-1".into(),
     };
     assert!(matches!(
@@ -248,12 +248,14 @@ async fn the_dns_name_follows_the_live_lease() {
     assert_eq!(dns.calls(), ["+b=10.200.0.2", "+b=10.200.0.2"]);
 
     let hv = network_with(DatapathPlacement::Driver, dns.clone());
+    // Also verify adopting a pre-existing durable lease carrying a legacy
+    // per-slot MAC still succeeds and preserves the lease verbatim.
     let running = NetworkLease {
         vm: vm("c"),
         ip: "10.200.0.7".parse().unwrap(),
         prefix_len: 16,
         gateway: "10.200.0.1".parse().unwrap(),
-        mac: Pool::mac(7),
+        mac: MacAddr::new([0x02, 0xab, 0x5b, 0x00, 0x00, 0x07]),
         cleanup_token: "boot-1".into(),
     };
     dns.fail_register
@@ -325,4 +327,65 @@ async fn sandbox_restricted_and_compact_pool_default_with_per_vm_egress_lifecycl
         net.clear_vm_egress_policy(&vm("temp")),
         Some(EgressPolicy::Permissive)
     );
+}
+
+#[test]
+fn guest_mac_is_locally_administered_unicast_and_distinct_from_gateway() {
+    assert!(!GUEST_MAC.is_nil());
+    assert!(GUEST_MAC.is_unicast());
+    assert_ne!(
+        GUEST_MAC.octets()[0] & 0x02,
+        0,
+        "must be locally administered"
+    );
+    assert_ne!(GUEST_MAC.octets(), guest_nat::GATEWAY_MAC);
+}
+
+/// Concurrent leases across both placements (and across pool slot churn) receive
+/// distinct pool IPs and isolated datapath attachments while keeping the same
+/// invariant guest MAC so VZ and HV checkpoints restore cleanly into any lease.
+#[tokio::test]
+async fn concurrent_leases_preserve_invariant_mac_with_distinct_pool_ips_and_fds() {
+    let vz = network(DatapathPlacement::Network);
+    let hv = vz.with_placement(DatapathPlacement::Driver);
+
+    let orig = vz.reserve(&vm("orig"), nat()).await.unwrap();
+    let clone1 = vz.reserve(&vm("clone1"), nat()).await.unwrap();
+    let clone2 = hv.reserve(&vm("clone2"), nat()).await.unwrap();
+
+    // Distinct host-side pool identities and cleanup tokens.
+    assert_eq!(orig.ip, "10.200.0.2".parse::<IpAddr>().unwrap());
+    assert_eq!(clone1.ip, "10.200.0.3".parse::<IpAddr>().unwrap());
+    assert_eq!(clone2.ip, "10.200.0.4".parse::<IpAddr>().unwrap());
+    assert_ne!(orig.cleanup_token, clone1.cleanup_token);
+    assert_ne!(clone1.cleanup_token, clone2.cleanup_token);
+
+    // Identical invariant guest MAC on lease, activated NIC, and guest identity.
+    let nic_orig = vz.activate(&orig, AttachMode::Invariant).await.unwrap();
+    let nic_c1 = vz.activate(&clone1, AttachMode::Invariant).await.unwrap();
+    let nic_c2 = hv.activate(&clone2, AttachMode::Invariant).await.unwrap();
+
+    for (lease, nic) in [(&orig, &nic_orig), (&clone1, &nic_c1), (&clone2, &nic_c2)] {
+        assert_eq!(lease.mac, GUEST_MAC);
+        assert_eq!(nic.mac, GUEST_MAC);
+        assert_eq!(vz.identity(lease, AttachMode::Invariant).mac, GUEST_MAC);
+    }
+
+    // VZ clones get distinct socketpair descriptors (isolated datapaths).
+    let (NicAttachment::FileHandle { fd: fd_orig }, NicAttachment::FileHandle { fd: fd_c1 }) =
+        (&nic_orig.attachment, &nic_c1.attachment)
+    else {
+        panic!("expected FileHandle attachments for VZ placement");
+    };
+    assert_ne!(fd_orig, fd_c1);
+
+    // Releasing orig and allocating another lease keeps the same invariant MAC
+    // even when a later VM shifts onto a different pool slot.
+    vz.release(orig).await.unwrap();
+    let reused = vz.reserve(&vm("reused"), nat()).await.unwrap();
+    let shifted = vz.reserve(&vm("shifted"), nat()).await.unwrap();
+    assert_eq!(reused.ip, "10.200.0.2".parse::<IpAddr>().unwrap());
+    assert_eq!(shifted.ip, "10.200.0.5".parse::<IpAddr>().unwrap());
+    assert_eq!(reused.mac, GUEST_MAC);
+    assert_eq!(shifted.mac, GUEST_MAC);
 }

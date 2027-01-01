@@ -11,7 +11,7 @@ use arcbox_vm_driver::net::{
     AttachMode, GuestNetwork, HostIngress, NetworkIdentity, NetworkLease, NetworkMode,
     NetworkPolicy, NetworkReconcile,
 };
-use arcbox_vm_driver::{Error, NicAttachment, NicSpec, PortForward, Result, VmId};
+use arcbox_vm_driver::{Error, MacAddr, NicAttachment, NicSpec, PortForward, Result, VmId};
 use async_trait::async_trait;
 
 use crate::datapath::{DatapathServices, VmDatapath};
@@ -25,6 +25,18 @@ mod tests;
 
 /// The device name every guest sees its one NIC under.
 pub const NIC_ID: &str = "eth0";
+
+/// The fixed guest NIC MAC every host sandbox boots with.
+///
+/// Locally administered, unicast, and distinct from `guest_nat::GATEWAY_MAC`.
+/// Every host sandbox sits alone behind its own point-to-point userspace NAT
+/// datapath (`10.0.2.2/24` behind `10.0.2.1`, ADR 0011 D1), so guests never
+/// share an L2 domain. Keeping the guest MAC invariant alongside the guest IP
+/// ensures any checkpoint — including Virtualization.framework `vz/v1` images,
+/// which refuse a restore whose NIC MAC differs from the saved configuration —
+/// restores cleanly into any pool lease regardless of whether the origin or
+/// sibling clones are still running.
+pub const GUEST_MAC: MacAddr = MacAddr::new([0x02, 0xab, 0x5b, 0x00, 0x00, 0x02]);
 
 /// The prefix of the guest link: the datapath's DHCP hands out a /24.
 const GUEST_PREFIX_LEN: u8 = 24;
@@ -52,10 +64,10 @@ pub enum DatapathPlacement {
 
 /// The macOS guest network for host sandboxes.
 ///
-/// Every guest boots on the same fixed link — `10.0.2.2/24` behind
-/// `10.0.2.1`, which is also its resolver — alone behind its own datapath,
-/// so there is no host bridge between guests and no guest can address
-/// another (ADR 0011, D1), and a checkpoint restores into any lease. The
+/// Every guest boots on the same fixed link — `10.0.2.2/24` and [`GUEST_MAC`]
+/// behind `10.0.2.1`, which is also its resolver — alone behind its own
+/// datapath, so there is no host bridge between guests and no guest can
+/// address another (ADR 0011, D1), and a checkpoint restores into any lease. The
 /// lease's pool address is the VM's identity on the host: it is what the
 /// [`DnsPublisher`] publishes and what the sandbox API reports, and it is
 /// never routed.
@@ -226,7 +238,7 @@ impl HostNetwork {
             ip: IpAddr::V4(pool.address(host)),
             prefix_len: pool.prefix_len(),
             gateway: IpAddr::V4(pool.gateway()),
-            mac: Pool::mac(host),
+            mac: GUEST_MAC,
             cleanup_token: uuid::Uuid::new_v4().to_string(),
         };
         state.live.insert(
