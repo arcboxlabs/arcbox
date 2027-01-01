@@ -337,6 +337,17 @@ pub mod host {
     pub const SSH: &str = "ssh";
     /// Generated OpenSSH client config (inside `SSH`).
     pub const SSH_CONFIG: &str = "config";
+    /// Isolated VirtioFS share roots exposed to guest VMs (`<data_dir>/share`).
+    pub const SHARE: &str = "share";
+    /// Read-only agent share leaf directory under [`SHARE`] (`share/agent`)
+    /// for `DistroMachine` and `StorageRecovery` guests.
+    pub const SHARE_AGENT_SUBDIR: &str = "agent";
+    /// Relative path from `<data_dir>` to the read-only agent share (`share/agent`).
+    pub const SHARE_AGENT: &str = "share/agent";
+    /// Isolated `SystemVm` share leaf directory under [`SHARE`] (`share/system`).
+    pub const SHARE_SYSTEM_SUBDIR: &str = "system";
+    /// Relative path from `<data_dir>` to the isolated `SystemVm` share (`share/system`).
+    pub const SHARE_SYSTEM: &str = "share/system";
 
     /// Log file names (written by each component's tracing-appender).
     pub const DAEMON_LOG: &str = "daemon.log";
@@ -373,6 +384,12 @@ pub struct HostLayout {
     pub ssh_dir: std::path::PathBuf,
     /// `<ssh_dir>/config` — the OpenSSH client config `ssh` includes.
     pub ssh_config: std::path::PathBuf,
+    /// `<data_dir>/share` — parent directory of isolated guest VirtioFS shares.
+    pub share_dir: std::path::PathBuf,
+    /// `<data_dir>/share/agent` — read-only agent share for `DistroMachine` / `StorageRecovery`.
+    pub share_agent_dir: std::path::PathBuf,
+    /// `<data_dir>/share/system` — isolated `SystemVm` share root.
+    pub share_system_dir: std::path::PathBuf,
     /// `<run_dir>/docker.sock`
     pub docker_socket: std::path::PathBuf,
     /// `<run_dir>/arcbox.sock`
@@ -393,6 +410,9 @@ impl HostLayout {
         let data_subdir = data_dir.join(host::DATA);
         let ssh_dir = data_dir.join(host::SSH);
         let ssh_config = ssh_dir.join(host::SSH_CONFIG);
+        let share_dir = data_dir.join(host::SHARE);
+        let share_agent_dir = share_dir.join(host::SHARE_AGENT_SUBDIR);
+        let share_system_dir = share_dir.join(host::SHARE_SYSTEM_SUBDIR);
         let docker_socket = run_dir.join(host::DOCKER_SOCKET);
         let grpc_socket = run_dir.join(host::GRPC_SOCKET);
         let lock_file = run_dir.join(host::DAEMON_LOCK);
@@ -404,6 +424,9 @@ impl HostLayout {
             data_subdir,
             ssh_dir,
             ssh_config,
+            share_dir,
+            share_agent_dir,
+            share_system_dir,
             docker_socket,
             grpc_socket,
             lock_file,
@@ -471,6 +494,22 @@ impl HostLayout {
 #[must_use]
 pub fn default_data_dir() -> std::path::PathBuf {
     ArcboxProfile::Production.default_data_dir()
+}
+
+/// Returns `<data_dir>/share/agent`, the read-only VirtioFS share root for
+/// `DistroMachine` and `StorageRecovery` guests.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn share_agent_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(host::SHARE).join(host::SHARE_AGENT_SUBDIR)
+}
+
+/// Returns `<data_dir>/share/system`, the isolated VirtioFS share root for
+/// `SystemVm`.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn share_system_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(host::SHARE).join(host::SHARE_SYSTEM_SUBDIR)
 }
 
 /// Names under the host mount root, the one folder in which the daemon
@@ -622,6 +661,31 @@ mod tests {
         assert_eq!(layout.log_dir, PathBuf::from("/tmp/arcbox/log"));
         assert_eq!(layout.data_subdir, PathBuf::from("/tmp/arcbox/data"));
         assert_eq!(layout.ssh_config, PathBuf::from("/tmp/arcbox/ssh/config"));
+        assert_eq!(layout.share_dir, PathBuf::from("/tmp/arcbox/share"));
+        assert_eq!(
+            layout.share_agent_dir,
+            PathBuf::from("/tmp/arcbox/share/agent")
+        );
+        assert_eq!(
+            layout.share_system_dir,
+            PathBuf::from("/tmp/arcbox/share/system")
+        );
+        assert_eq!(
+            share_agent_dir(std::path::Path::new("/tmp/arcbox")),
+            layout.share_agent_dir
+        );
+        assert_eq!(
+            share_system_dir(std::path::Path::new("/tmp/arcbox")),
+            layout.share_system_dir
+        );
+        assert_eq!(
+            PathBuf::from("/tmp/arcbox").join(host::SHARE_AGENT),
+            layout.share_agent_dir
+        );
+        assert_eq!(
+            PathBuf::from("/tmp/arcbox").join(host::SHARE_SYSTEM),
+            layout.share_system_dir
+        );
         assert_eq!(
             layout.docker_socket,
             PathBuf::from("/tmp/arcbox/run/docker.sock")
