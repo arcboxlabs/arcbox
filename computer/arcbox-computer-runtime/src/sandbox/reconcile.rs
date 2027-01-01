@@ -78,7 +78,7 @@ const AGENT_RESTART_ERROR: &str = "sandbox runtime was cleaned after agent resta
 /// dm/CoW names, and runtime dir are keyed by `pool-<uuid>`, so the
 /// startup sweep recognizes and reclaims orphaned slots like any other
 /// journaled sandbox.
-pub(super) const POOL_SLOT_PREFIX: &str = "pool-";
+pub const POOL_SLOT_PREFIX: &str = "pool-";
 
 /// Plain serializable mirror of [`CowHandle`].
 ///

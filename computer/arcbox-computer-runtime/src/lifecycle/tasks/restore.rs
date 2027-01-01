@@ -189,6 +189,11 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
                     // confirmed would open the opposite window: a crash
                     // with NEITHER journal, leaving the slot-keyed FC,
                     // chroot, and CoW invisible to reconciliation.
+                    // Use non-recursive `remove_dir` rather than `remove_dir_all`:
+                    // jailed Firecracker slot dirs are empty once `state.json` is
+                    // cleared and are removed here, whereas HV keeps its live
+                    // `vmm.sock`, `vmm.log`, and host-staged disk in `slot_vm_dir`
+                    // for the VM's entire lifetime (cleaned up on release).
                     if let Err(error) = sandbox::reconcile::clear_state_record(&slot_vm_dir) {
                         warn!(
                             sandbox_id = %new_id,
@@ -196,8 +201,11 @@ pub async fn restore_vm(inputs: RestoreVm<'_>) -> std::result::Result<RestoredVm
                             error = %error,
                             "claimed slot journal not cleared; the startup sweep will reconcile it"
                         );
-                    } else if let Err(error) = tokio::fs::remove_dir_all(&slot_vm_dir).await
-                        && error.kind() != std::io::ErrorKind::NotFound
+                    } else if let Err(error) = tokio::fs::remove_dir(&slot_vm_dir).await
+                        && !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        )
                     {
                         warn!(
                             sandbox_id = %new_id,
