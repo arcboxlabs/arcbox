@@ -8,6 +8,8 @@ mod egress;
 mod handshake_cancel;
 mod handshake_payload;
 mod host_first_close;
+#[cfg(feature = "tokio-frame-sink")]
+mod inline_half_close;
 mod ipv6_download;
 mod ipv6_fast_path;
 mod ipv6_handshake;

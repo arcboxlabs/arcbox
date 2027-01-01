@@ -227,16 +227,26 @@ The L3 adapter accepts IPv4 and ordinary IPv6 packets, validates IP structure, t
 
 ## Memory and performance notes
 
-- `FrameClassifier::new` uses a large packet pool suitable for the VM datapath.
-  Memory-constrained consumers should use `with_pool_capacity`.
+- `FrameClassifier::new` uses a two-tier OS lazy zero-page packet pool (`2 KiB`
+  standard MTU tier and `64 KiB` TSO/jumbo tier) suitable for the VM datapath.
+  Memory-constrained sandbox consumers should use `FrameClassifier::compact` or
+  `with_pool_capacity`.
+- Host→guest receive window tracking honors up to `HONORED_WINDOW_CAP` (`2 MiB`),
+  and `TokioFrameConnSink` parks zero-window readers on `PromotedConn::window_wake`
+  signaled when guest ACKs advance or widen the window.
+- Both polled and inline-owned flows preserve TCP half-close: an in-order guest
+  FIN shuts only the upstream write half (`Shutdown::Write`) and returns an ACK,
+  keeping downstream reads alive until upstream EOF emits the host FIN and the
+  guest ACKs it.
 - `TcpBridge::enable_large_frames()` disables MSS segmentation for callers whose
   guest-facing transport can carry large frames. Do not enable it on standard
   MTU `utun`/packet-tunnel paths unless the entire write path is sized for those
   frames.
-- For idle event-driven loops, rely on explicit wakes: dial completion from an
-  `EgressResolver` wrapper, UDP/DNS handler wakes from the consumer, and
-  `TokioFrameConnSink` for host→guest TCP readiness. A long backstop timer is
-  fine as a missed-wake guard, but should not be the steady-state driver.
+- For idle event-driven loops, gate periodic timers with
+  `TcpBridge::{is_idle, needs_fast_poll, has_pending_timers}` and rely on
+  explicit wakes: dial completion from an `EgressResolver` wrapper, UDP/DNS
+  handler wakes from the consumer, and `TokioFrameConnSink` for host→guest TCP
+  readiness.
 
 ## Feature flags
 
