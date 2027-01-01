@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 mod staging;
 mod storage_manifest;
+#[cfg(test)]
+mod tests;
 
 pub use staging::prepare_guest_shares;
 pub(crate) use storage_manifest::reconcile_system_storage_manifests_to_host;
