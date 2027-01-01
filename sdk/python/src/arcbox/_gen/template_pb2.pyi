@@ -41,7 +41,7 @@ class Template(_message.Message):
     def __init__(self, name: _Optional[str] = ..., version: _Optional[str] = ..., digest: _Optional[str] = ..., rootfs_ref: _Optional[str] = ..., warm_snapshot_id: _Optional[str] = ..., defaults: _Optional[_Union[TemplateDefaults, _Mapping]] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., labels: _Optional[_Mapping[str, str]] = ..., size_bytes: _Optional[int] = ...) -> None: ...
 
 class TemplateDefaults(_message.Message):
-    __slots__ = ("limits", "cmd", "env", "exposed_ports", "ready_probe")
+    __slots__ = ("limits", "cmd", "env", "exposed_ports", "ready_probe", "network")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -54,12 +54,14 @@ class TemplateDefaults(_message.Message):
     ENV_FIELD_NUMBER: _ClassVar[int]
     EXPOSED_PORTS_FIELD_NUMBER: _ClassVar[int]
     READY_PROBE_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_FIELD_NUMBER: _ClassVar[int]
     limits: _sandbox_pb2.ResourceLimits
     cmd: _containers.RepeatedScalarFieldContainer[str]
     env: _containers.ScalarMap[str, str]
     exposed_ports: _containers.RepeatedScalarFieldContainer[int]
     ready_probe: ReadyProbe
-    def __init__(self, limits: _Optional[_Union[_sandbox_pb2.ResourceLimits, _Mapping]] = ..., cmd: _Optional[_Iterable[str]] = ..., env: _Optional[_Mapping[str, str]] = ..., exposed_ports: _Optional[_Iterable[int]] = ..., ready_probe: _Optional[_Union[ReadyProbe, _Mapping]] = ...) -> None: ...
+    network: _sandbox_pb2.NetworkSpec
+    def __init__(self, limits: _Optional[_Union[_sandbox_pb2.ResourceLimits, _Mapping]] = ..., cmd: _Optional[_Iterable[str]] = ..., env: _Optional[_Mapping[str, str]] = ..., exposed_ports: _Optional[_Iterable[int]] = ..., ready_probe: _Optional[_Union[ReadyProbe, _Mapping]] = ..., network: _Optional[_Union[_sandbox_pb2.NetworkSpec, _Mapping]] = ...) -> None: ...
 
 class ReadyProbe(_message.Message):
     __slots__ = ("port", "command", "timeout_seconds")
