@@ -13,8 +13,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use arcbox::{
-    ArcBox, ConnectOptions, Connection, CreateOptions, ErrorKind, LifecycleUpdate, RunLocation,
-    SandboxState, Update,
+    ArcBox, BuildTemplateOptions, ConnectOptions, Connection, CreateOptions, ErrorKind,
+    LifecycleUpdate, ListTemplatesOptions, NetworkSpec, ReadyProbe, RunLocation, SandboxState,
+    TemplateDefaults, TemplateSource, Update,
 };
 use arcbox_connect::sandbox_v1 as pb;
 use arcbox_connect::sandbox_v1::watch_events_response;
@@ -39,6 +40,7 @@ struct MockDaemon {
     /// Fail the next GetCapabilities with this error.
     fail_capabilities: Mutex<Option<ConnectError>>,
     list_pages: Mutex<Vec<String>>,
+    template_builds: Mutex<Vec<pb::BuildTemplateRequest>>,
 }
 
 impl MockDaemon {
@@ -303,12 +305,89 @@ async fn serve(mock: Arc<MockDaemon>) -> (tempfile::TempDir, PathBuf) {
     let path = dir.path().join("daemon.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let app = connectrpc::Router::new()
-        .add_service(mock)
+        .add_service::<_, pb::SandboxServiceRegisterMarker>(mock.clone())
+        .add_service::<_, pb::TemplateServiceRegisterMarker>(mock)
         .into_axum_router();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
     (dir, path)
+}
+
+#[allow(
+    refining_impl_trait,
+    clippy::unused_async_trait_impl,
+    reason = "the trait returns `impl Encodable<M>`; naming the concrete body \
+              type is strictly more informative and this mock is registered on a \
+              Router rather than named by callers"
+)]
+impl pb::TemplateService for MockDaemon {
+    async fn build(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pb::BuildTemplateRequest>,
+    ) -> ServiceResult<pb::Template> {
+        let req = request.to_owned_message();
+        let name = req.name.clone();
+        self.template_builds.lock().unwrap().push(req);
+        Response::ok(pb::Template {
+            name,
+            digest: "sha256:tmpl".into(),
+            ..Default::default()
+        })
+    }
+
+    async fn publish(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pb::PublishTemplateRequest>,
+    ) -> ServiceResult<pb::Template> {
+        let req = request.to_owned_message();
+        Response::ok(pb::Template {
+            name: req.name,
+            version: req.version,
+            digest: "sha256:tmpl".into(),
+            ..Default::default()
+        })
+    }
+
+    async fn get(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pb::GetTemplateRequest>,
+    ) -> ServiceResult<pb::Template> {
+        Response::ok(pb::Template {
+            name: request.to_owned_message().reference,
+            version: "1.0".into(),
+            digest: "sha256:tmpl".into(),
+            ..Default::default()
+        })
+    }
+
+    async fn list(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, pb::ListTemplatesRequest>,
+    ) -> ServiceResult<pb::ListTemplatesResponse> {
+        Response::ok(pb::ListTemplatesResponse {
+            templates: vec![pb::Template {
+                name: "web".into(),
+                version: "1.0".into(),
+                digest: "sha256:tmpl".into(),
+                warm_snapshot_id: "snap-1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    async fn delete(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, pb::DeleteTemplateRequest>,
+    ) -> ServiceResult<buffa_types::google::protobuf::Empty> {
+        Response::ok(buffa_types::google::protobuf::Empty::default())
+    }
 }
 
 async fn client_for(path: &PathBuf) -> ArcBox {
@@ -606,4 +685,158 @@ async fn list_auto_paginates() {
         *mock.list_pages.lock().unwrap(),
         vec![String::new(), "page-2".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn create_and_template_defaults_wire_outbound_egress_options() {
+    let mock = Arc::new(MockDaemon::default());
+    let (_dir, path) = serve(mock.clone()).await;
+    let client = client_for(&path).await;
+
+    // Unset network options leave `network` absent so template defaults apply.
+    client
+        .create(
+            "web:1.0",
+            CreateOptions {
+                wait_until_ready: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Explicit egress options populate `CreateSandboxRequest.network`.
+    client
+        .create(
+            "web:1.0",
+            CreateOptions {
+                allow_host_ports: vec![8080, 5432],
+                allow_host: true,
+                allow_local_network: true,
+                wait_until_ready: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // `NetworkSpec` builder populates `CreateOptions` too.
+    client
+        .create(
+            "web:1.0",
+            CreateOptions {
+                wait_until_ready: false,
+                ..Default::default()
+            }
+            .with_network_spec(
+                NetworkSpec::enabled()
+                    .allow_host_ports([3000])
+                    .allow_local_network(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Conflicting `network: Some(false)` + egress allow rule fails before sending any RPC.
+    let err = client
+        .create(
+            "web:1.0",
+            CreateOptions {
+                network: Some(false),
+                allow_host_ports: vec![8080],
+                wait_until_ready: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+    assert!(mock.removes.lock().unwrap().is_empty());
+
+    {
+        let creates = mock.creates.lock().unwrap();
+        assert_eq!(creates.len(), 3);
+        assert!(creates[0].network.as_option().is_none());
+
+        let net1 = creates[1].network.as_option().expect("network set");
+        assert_eq!(
+            net1.mode.as_known(),
+            Some(pb::NetworkMode::NETWORK_MODE_ENABLED)
+        );
+        assert_eq!(net1.allow_host_ports, vec![8080, 5432]);
+        assert!(net1.allow_host);
+        assert!(net1.allow_local_network);
+
+        let net2 = creates[2].network.as_option().expect("network set");
+        assert_eq!(net2.allow_host_ports, vec![3000]);
+        assert!(!net2.allow_host);
+        assert!(net2.allow_local_network);
+    }
+
+    // Template build forwards `TemplateDefaults` egress options to `pb::TemplateDefaults.network`.
+    let draft = client
+        .build_template(
+            "web",
+            TemplateSource::Docker("nginx:alpine".into()),
+            BuildTemplateOptions {
+                defaults: TemplateDefaults {
+                    vcpus: Some(2),
+                    ready_probe: Some(ReadyProbe::Port {
+                        port: 80,
+                        timeout: Some(Duration::from_secs(10)),
+                    }),
+                    allow_host_ports: vec![8080],
+                    allow_host: false,
+                    allow_local_network: true,
+                    ..Default::default()
+                },
+                prewarm: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft.reference(), "web");
+    let published = draft.publish("1.0").await.unwrap();
+    assert_eq!(published.reference(), "web:1.0");
+    let rows = client
+        .list_templates(ListTemplatesOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].warm);
+    published.delete().await.unwrap();
+    let _ = client.get_template("web").await.unwrap();
+    client.delete_template("web").await.unwrap();
+
+    {
+        let builds = mock.template_builds.lock().unwrap();
+        let defaults = builds[0].defaults.as_option().expect("defaults present");
+        let tmpl_net = defaults.network.as_option().expect("network present");
+        assert_eq!(
+            tmpl_net.mode.as_known(),
+            Some(pb::NetworkMode::NETWORK_MODE_ENABLED)
+        );
+        assert_eq!(tmpl_net.allow_host_ports, vec![8080]);
+        assert!(!tmpl_net.allow_host);
+        assert!(tmpl_net.allow_local_network);
+    }
+
+    // Conflicting template network defaults fail before sending Build.
+    let conflict = client
+        .build_template(
+            "bad",
+            TemplateSource::Dockerfile("FROM alpine\n".into()),
+            BuildTemplateOptions {
+                defaults: TemplateDefaults {
+                    network: Some(false),
+                    allow_host: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.kind(), ErrorKind::InvalidArgument);
 }
