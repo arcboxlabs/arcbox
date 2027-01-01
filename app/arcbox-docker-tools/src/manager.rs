@@ -434,6 +434,7 @@ mod tests {
                 "arm64".to_string(),
                 ArchEntry {
                     sha256: sha.to_string(),
+                    binary_sha256: None,
                 },
             )]),
         }

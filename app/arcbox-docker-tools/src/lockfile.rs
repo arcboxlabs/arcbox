@@ -43,7 +43,13 @@ pub enum ToolGroup {
 /// Per-architecture metadata for a tool.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ArchEntry {
+    /// SHA-256 checksum of the downloaded artifact (raw binary for `Binary`
+    /// tools, or outer `.tgz` archive for `Tgz` tools).
     pub sha256: String,
+    /// Optional pinned SHA-256 checksum of the extracted binary for archive
+    /// artifacts (`ArtifactFormat::Tgz`).
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
 }
 
 /// A single `[[tools]]` entry.
@@ -56,17 +62,32 @@ pub struct ToolEntry {
     pub arch: HashMap<String, ArchEntry>,
 }
 
+fn normalize_arch(arch: &str) -> &str {
+    match arch {
+        "aarch64" => "arm64",
+        "amd64" => "x86_64",
+        _ => arch,
+    }
+}
+
 impl ToolEntry {
-    /// Returns the SHA-256 checksum for the given architecture, if present.
+    /// Returns the artifact SHA-256 checksum for the given architecture, if present.
     #[must_use]
     pub fn sha256_for_arch(&self, arch: &str) -> Option<&str> {
-        // Accept common aliases.
-        let key = match arch {
-            "aarch64" => "arm64",
-            "amd64" => "x86_64",
-            _ => arch,
-        };
-        self.arch.get(key).map(|e| e.sha256.as_str())
+        self.arch
+            .get(normalize_arch(arch))
+            .map(|e| e.sha256.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the pinned extracted-binary SHA-256 checksum for the given
+    /// architecture, if explicitly recorded on this lockfile entry.
+    #[must_use]
+    pub fn binary_sha256_for_arch(&self, arch: &str) -> Option<&str> {
+        self.arch
+            .get(normalize_arch(arch))
+            .and_then(|e| e.binary_sha256.as_deref())
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -162,5 +183,22 @@ arch.arm64.sha256 = "eee"
         assert_eq!(tools[0].sha256_for_arch("aarch64"), Some("aaa"));
         // "amd64" should resolve to "x86_64"
         assert_eq!(tools[0].sha256_for_arch("amd64"), Some("bbb"));
+        assert_eq!(tools[0].binary_sha256_for_arch("arm64"), None);
+    }
+
+    #[test]
+    fn parse_optional_binary_sha256() {
+        let lock = r#"
+[[tools]]
+name = "docker"
+group = "docker"
+version = "29.9.2"
+arch.arm64.sha256 = "tgz-arm"
+arch.arm64.binary_sha256 = "bin-arm"
+"#;
+        let tools = parse_tools(lock).unwrap();
+        assert_eq!(tools[0].sha256_for_arch("aarch64"), Some("tgz-arm"));
+        assert_eq!(tools[0].binary_sha256_for_arch("aarch64"), Some("bin-arm"));
+        assert_eq!(tools[0].binary_sha256_for_arch("x86_64"), None);
     }
 }

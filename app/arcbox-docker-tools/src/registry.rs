@@ -85,6 +85,27 @@ pub fn tgz_inner_path(name: &str) -> &'static str {
     }
 }
 
+/// Returns the pinned SHA-256 digest of the extracted executable binary for
+/// known archive-packaged tool releases when `assets.lock` records only the
+/// outer `.tgz` digest.
+#[must_use]
+pub fn pinned_binary_sha256(name: &str, version: &str, arch: &str) -> Option<&'static str> {
+    let arch = match arch {
+        "aarch64" => "arm64",
+        "amd64" => "x86_64",
+        other => other,
+    };
+    match (name, version, arch) {
+        ("docker", "29.9.2", "arm64") => {
+            Some("cbcda5a0eb03c42037e90fff45ceb78763c8f80509c0f5009c117e0ef7779b96")
+        }
+        ("docker", "29.9.2", "x86_64") => {
+            Some("d5b507496a12ac83dee92d732230f9391dfe261164eae44dbd4331206ead083e")
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +160,26 @@ mod tests {
             url,
             "https://dl.k8s.io/release/v1.35.3/bin/darwin/arm64/kubectl"
         );
+    }
+
+    #[test]
+    fn pinned_docker_binary_digests_cover_both_arches() {
+        assert_eq!(
+            pinned_binary_sha256("docker", "29.9.2", "arm64").map(str::len),
+            Some(64)
+        );
+        assert_eq!(
+            pinned_binary_sha256("docker", "29.9.2", "aarch64"),
+            pinned_binary_sha256("docker", "29.9.2", "arm64")
+        );
+        assert_eq!(
+            pinned_binary_sha256("docker", "29.9.2", "x86_64").map(str::len),
+            Some(64)
+        );
+        assert_eq!(
+            pinned_binary_sha256("docker", "29.9.2", "amd64"),
+            pinned_binary_sha256("docker", "29.9.2", "x86_64")
+        );
+        assert_eq!(pinned_binary_sha256("docker", "0.0.0", "arm64"), None);
     }
 }
