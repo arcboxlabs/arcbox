@@ -1,38 +1,52 @@
-//! The cluster's LoadBalancer Services, reduced to what the host forwards.
+//! The cluster's LoadBalancer Services, reduced and watched in-process (P-05④).
 //!
-//! The agent lists Services with `kubectl get --raw /api/v1/services` — the
-//! API server's own `ServiceList`, so no discovery or printer runs — and this
-//! module keeps the Services of type LoadBalancer with their ports and
-//! ingress addresses. Pure, so its tests run on a host build too.
+//! Parses `GET /api/v1/services` snapshots and applies incremental
+//! `?watch=true` stream events (`ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`,
+//! and `ERROR` / `410 Gone` relist triggers) without spawning `k3s kubectl`.
+
+use std::collections::BTreeMap;
 
 use arcbox_connect::v1::{KubernetesLoadBalancer, KubernetesServicePort};
 use serde::Deserialize;
 
-/// The slice of a `ServiceList` the host needs. The API server defaults
-/// `spec.type` and every port's `protocol`, so both are always present;
-/// `spec.ports` is absent only for `ExternalName` Services.
 #[derive(Deserialize)]
 struct ServiceList {
+    #[serde(default)]
+    metadata: ListMetadata,
+    #[serde(default)]
     items: Vec<Service>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ListMetadata {
+    #[serde(default)]
+    resource_version: String,
 }
 
 #[derive(Deserialize)]
 struct Service {
     metadata: Metadata,
+    #[serde(default)]
     spec: Spec,
     #[serde(default)]
     status: Status,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Metadata {
+    #[serde(default)]
     namespace: String,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
+    resource_version: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Spec {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
     ports: Vec<Port>,
@@ -40,6 +54,7 @@ struct Spec {
 
 #[derive(Deserialize)]
 struct Port {
+    #[serde(default)]
     protocol: String,
     port: u16,
 }
@@ -51,8 +66,6 @@ struct Status {
     load_balancer: LoadBalancerStatus,
 }
 
-/// `status.loadBalancer`, which the API server renders as `{}` until a load
-/// balancer implementation fills it.
 #[derive(Deserialize, Default)]
 struct LoadBalancerStatus {
     #[serde(default)]
@@ -65,39 +78,148 @@ struct Ingress {
     hostname: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct WatchEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    object: serde_json::Value,
+}
+
+fn to_load_balancer(service: Service) -> Option<((String, String), KubernetesLoadBalancer)> {
+    if service.spec.kind != "LoadBalancer" {
+        return None;
+    }
+    let key = (
+        service.metadata.namespace.clone(),
+        service.metadata.name.clone(),
+    );
+    let lb = KubernetesLoadBalancer {
+        namespace: service.metadata.namespace,
+        name: service.metadata.name,
+        ports: service
+            .spec
+            .ports
+            .into_iter()
+            .map(|port| KubernetesServicePort {
+                protocol: port.protocol,
+                port: u32::from(port.port),
+                ..Default::default()
+            })
+            .collect(),
+        ingress: service
+            .status
+            .load_balancer
+            .ingress
+            .into_iter()
+            .filter_map(|ingress| ingress.ip.or(ingress.hostname))
+            .collect(),
+        ..Default::default()
+    };
+    Some((key, lb))
+}
+
+/// Outcome of applying a single `?watch=true` JSON event line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchOutcome {
+    /// LoadBalancer snapshot changed.
+    Changed,
+    /// Resource version advanced without changing LoadBalancer Services.
+    Unchanged,
+    /// Watch `resourceVersion` expired (`ERROR` / `410 Gone`); relist required.
+    RelistRequired,
+}
+
+/// In-memory `LoadBalancer` Service state maintained across a Kubernetes watch.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceWatchState {
+    resource_version: String,
+    services: BTreeMap<(String, String), KubernetesLoadBalancer>,
+}
+
+impl ServiceWatchState {
+    /// Initializes watch state from a raw `GET /api/v1/services` JSON response.
+    pub fn from_service_list(service_list: &[u8]) -> serde_json::Result<Self> {
+        let list: ServiceList = serde_json::from_slice(service_list)?;
+        let services = list
+            .items
+            .into_iter()
+            .filter_map(to_load_balancer)
+            .collect();
+        Ok(Self {
+            resource_version: list.metadata.resource_version,
+            services,
+        })
+    }
+
+    /// Current Kubernetes `resourceVersion` cursor for `?watch=true`.
+    #[must_use]
+    pub fn resource_version(&self) -> &str {
+        &self.resource_version
+    }
+
+    /// Ordered snapshot of all current `LoadBalancer` Services.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<KubernetesLoadBalancer> {
+        self.services.values().cloned().collect()
+    }
+
+    /// Applies one newline-delimited JSON event from `/api/v1/services?watch=true`.
+    pub fn apply_watch_event(&mut self, line: &[u8]) -> serde_json::Result<WatchOutcome> {
+        let event: WatchEvent = serde_json::from_slice(line)?;
+        match event.kind.as_str() {
+            "ERROR" => Ok(WatchOutcome::RelistRequired),
+            "BOOKMARK" => {
+                if let Some(rv) = event
+                    .object
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    rv.clone_into(&mut self.resource_version);
+                }
+                Ok(WatchOutcome::Unchanged)
+            }
+            "ADDED" | "MODIFIED" => {
+                let svc: Service = serde_json::from_value(event.object)?;
+                if !svc.metadata.resource_version.is_empty() {
+                    self.resource_version
+                        .clone_from(&svc.metadata.resource_version);
+                }
+                let key = (svc.metadata.namespace.clone(), svc.metadata.name.clone());
+                let changed = match to_load_balancer(svc) {
+                    Some((k, lb)) => {
+                        self.services.insert(k, lb).as_ref() != Some(&self.services[&key])
+                    }
+                    None => self.services.remove(&key).is_some(),
+                };
+                Ok(if changed {
+                    WatchOutcome::Changed
+                } else {
+                    WatchOutcome::Unchanged
+                })
+            }
+            "DELETED" => {
+                let svc: Service = serde_json::from_value(event.object)?;
+                if !svc.metadata.resource_version.is_empty() {
+                    self.resource_version
+                        .clone_from(&svc.metadata.resource_version);
+                }
+                let key = (svc.metadata.namespace, svc.metadata.name);
+                Ok(if self.services.remove(&key).is_some() {
+                    WatchOutcome::Changed
+                } else {
+                    WatchOutcome::Unchanged
+                })
+            }
+            _ => Ok(WatchOutcome::Unchanged),
+        }
+    }
+}
+
 /// The Services of type LoadBalancer in a `ServiceList`, ordered by
 /// namespace and name.
 pub fn load_balancers(service_list: &[u8]) -> serde_json::Result<Vec<KubernetesLoadBalancer>> {
-    let list: ServiceList = serde_json::from_slice(service_list)?;
-    let mut load_balancers: Vec<_> = list
-        .items
-        .into_iter()
-        .filter(|service| service.spec.kind == "LoadBalancer")
-        .map(|service| KubernetesLoadBalancer {
-            namespace: service.metadata.namespace,
-            name: service.metadata.name,
-            ports: service
-                .spec
-                .ports
-                .into_iter()
-                .map(|port| KubernetesServicePort {
-                    protocol: port.protocol,
-                    port: u32::from(port.port),
-                    ..Default::default()
-                })
-                .collect(),
-            ingress: service
-                .status
-                .load_balancer
-                .ingress
-                .into_iter()
-                .filter_map(|ingress| ingress.ip.or(ingress.hostname))
-                .collect(),
-            ..Default::default()
-        })
-        .collect();
-    load_balancers.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
-    Ok(load_balancers)
+    Ok(ServiceWatchState::from_service_list(service_list)?.snapshot())
 }
 
 #[cfg(test)]
@@ -150,7 +272,6 @@ mod tests {
     #[test]
     fn keeps_only_load_balancers_with_their_ports_and_ingress() {
         let got = load_balancers(SERVICE_LIST.as_bytes()).unwrap();
-
         assert_eq!(
             got,
             vec![
@@ -179,9 +300,7 @@ mod tests {
           "spec": {"type": "LoadBalancer", "ports": [{"protocol": "TCP", "port": 80}]},
           "status": {"loadBalancer": {"ingress": [{"hostname": "lb.example"}]}}
         }]}"#;
-
         let got = load_balancers(list.as_bytes()).unwrap();
-
         assert_eq!(got[0].ingress, vec!["lb.example".to_owned()]);
     }
 }
