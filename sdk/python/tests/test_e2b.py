@@ -21,6 +21,7 @@ from arcbox._gen import filesystem_pb2, process_pb2, sandbox_pb2
 from arcbox._sync._client import ConnectClient
 from arcbox.e2b import (
     CommandExitException,
+    InvalidArgumentException,
     NotFoundException,
     Sandbox,
     SandboxException,
@@ -43,6 +44,7 @@ class MockDaemon:
         self.watch_events: list[tuple[filesystem_pb2.FsEventKind, str]] = []
         self.creates: list[sandbox_pb2.CreateSandboxRequest] = []
         self.lifecycles: list[sandbox_pb2.SetLifecycleRequest] = []
+        self.exec_requests: list[process_pb2.StartExecutionRequest] = []
 
     def _execution(self, exited: bool) -> process_pb2.Execution:
         execution = process_pb2.Execution(id="cmd", sandbox_id="sb-1")
@@ -77,6 +79,7 @@ class MockDaemon:
         if path.endswith("/ExposePort"):
             return _proto(sandbox_pb2.ExposePortResponse(host_port=self.host_port))
         if path.endswith("/StartExecution"):
+            self.exec_requests.append(process_pb2.StartExecutionRequest.FromString(request.content))
             return _proto(self._execution(exited=False))
         if path.endswith("/WaitExecution"):
             return _proto(self._execution(exited=True))
@@ -328,3 +331,67 @@ def test_the_unsupported_surface_is_named_rather_than_failing_quietly() -> None:
     ):
         with pytest.raises(UnsupportedException):
             call()
+
+
+def test_git_rejects_leading_dash_arguments_before_executing() -> None:
+    daemon = MockDaemon()
+    sandbox = sandbox_for(daemon)
+
+    bad_calls = [
+        lambda: sandbox.git.clone("--upload-pack=touch /tmp/pwn", "/workspace/repo"),
+        lambda: sandbox.git.clone("https://example.com/r.git", "-bad-path"),
+        lambda: sandbox.git.clone(
+            "https://example.com/r.git", "/workspace/repo", branch="--upload-pack=evil"
+        ),
+        lambda: sandbox.git.init("-bad"),
+        lambda: sandbox.git.remote_add("/workspace/repo", "-origin", "https://example.com/r.git"),
+        lambda: sandbox.git.remote_add("/workspace/repo", "origin", "--upload-pack=evil"),
+        lambda: sandbox.git.remote_get("/workspace/repo", "--all"),
+        lambda: sandbox.git.status(" -bad"),
+        lambda: sandbox.git.create_branch("/workspace/repo", "--force"),
+        lambda: sandbox.git.checkout_branch("/workspace/repo", "--orphan"),
+        lambda: sandbox.git.delete_branch("/workspace/repo", "-m"),
+        lambda: sandbox.git.add("/workspace/repo", ["--force"]),
+        lambda: sandbox.git.push("/workspace/repo", "--mirror"),
+        lambda: sandbox.git.push("/workspace/repo", "origin", "--delete"),
+        lambda: sandbox.git.pull("/workspace/repo", "--upload-pack=evil"),
+        lambda: sandbox.git.set_config("/workspace/repo", "--file=/etc/passwd", "x"),
+        lambda: sandbox.git.get_config("/workspace/repo", "--list"),
+    ]
+
+    for call in bad_calls:
+        with pytest.raises(InvalidArgumentException):
+            call()
+    assert daemon.exec_requests == []
+
+
+def test_git_places_end_of_options_separators_and_quotes_arguments() -> None:
+    daemon = MockDaemon()
+    sandbox = sandbox_for(daemon)
+
+    sandbox.git.clone("https://example.com/a b.git", "/tmp/my repo", branch="main", depth=1)
+    sandbox.git.init("/tmp/my repo")
+    sandbox.git.remote_add("/tmp/my repo", "origin", "https://example.com/a'b.git")
+    sandbox.git.remote_get("/tmp/my repo", "origin")
+    sandbox.git.status("/tmp/my repo")
+    sandbox.git.create_branch("/tmp/my repo", "feat/x")
+    sandbox.git.checkout_branch("/tmp/my repo", "feat/x")
+    sandbox.git.delete_branch("/tmp/my repo", "feat/x")
+    sandbox.git.add("/tmp/my repo", ["file one.txt"])
+    sandbox.git.push("/tmp/my repo", "origin", "main")
+    sandbox.git.pull("/tmp/my repo", "origin", "main")
+
+    commands = [req.cmd[-1] for req in daemon.exec_requests]
+    assert commands == [
+        "git clone --branch main --depth 1 -- 'https://example.com/a b.git' '/tmp/my repo'",
+        "git init -- '/tmp/my repo'",
+        "git -C '/tmp/my repo' remote add -- origin 'https://example.com/a'\"'\"'b.git'",
+        "git -C '/tmp/my repo' remote get-url -- origin",
+        "git -C '/tmp/my repo' status --porcelain=v1 --",
+        "git -C '/tmp/my repo' branch -- feat/x",
+        "git -C '/tmp/my repo' checkout --end-of-options feat/x --",
+        "git -C '/tmp/my repo' branch -D -- feat/x",
+        "git -C '/tmp/my repo' add -- 'file one.txt'",
+        "git -C '/tmp/my repo' push -- origin main",
+        "git -C '/tmp/my repo' pull -- origin main",
+    ]
