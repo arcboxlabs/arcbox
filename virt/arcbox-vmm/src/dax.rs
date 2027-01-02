@@ -18,9 +18,136 @@ pub fn dax_window_base(ram_base: u64, ram_size: u64) -> u64 {
 /// DAX window size per VirtioFS share (128 MB each).
 pub const DAX_WINDOW_PER_SHARE: u64 = 128 * 1024 * 1024;
 
-/// Total DAX window size for a given number of VirtioFS shares.
-pub fn dax_window_total(num_shares: usize) -> u64 {
-    num_shares.max(1) as u64 * DAX_WINDOW_PER_SHARE
+/// Total DAX window size for a given number of DAX-enabled VirtioFS shares.
+/// Returns `0` when no share has DAX enabled.
+#[must_use]
+pub const fn dax_window_total(num_shares: usize) -> u64 {
+    num_shares as u64 * DAX_WINDOW_PER_SHARE
+}
+
+/// Bytes probed at file offset 0 to detect thin Mach-O and Universal Fat headers
+/// (`fat_header` = 8 bytes + first `fat_arch` entry = 20 bytes).
+const MACHO_HEADER_PROBE_LEN: usize = 28;
+
+const MH_MAGIC_BE: u32 = 0xFEED_FACE;
+const MH_MAGIC_LE: u32 = 0xCEFA_EDFE;
+const MH_MAGIC_64_BE: u32 = 0xFEED_FACF;
+const MH_MAGIC_64_LE: u32 = 0xCFFA_EDFE;
+const FAT_MAGIC_BE: u32 = 0xCAFE_BABE;
+const FAT_MAGIC_LE: u32 = 0xBEBA_FECA;
+const FAT_MAGIC_64_BE: u32 = 0xCAFE_BABF;
+const FAT_MAGIC_64_LE: u32 = 0xBFBA_FECA;
+
+/// Minimum Java `.class` major version (Java 1.0.2 = 45).
+///
+/// A `0xCAFEBABE` file with big-endian `header[4..8]` in `1..45` cannot be a
+/// Java class file (`minor_version` is `0` for normal releases, giving
+/// `header[4..8] == major_version >= 45`, or `0xFFFF` for preview classes,
+/// giving `>= 0xFFFF_0000`).
+const JAVA_CLASS_MIN_MAJOR: u32 = 45;
+
+/// Upper bound on `nfat_arch` for structural validation of high-arch Fat32 headers.
+const MAX_FAT_ARCH_STRUCTURAL: u32 = 1024;
+
+/// Returns `true` when `cputype` matches a Mach-O `CPU_TYPE_*` value from
+/// `<mach/machine.h>`.
+///
+/// Every known Mach-O `CPU_TYPE_*` has `0x00` in bytes 1 and 2 of its big-endian
+/// wire representation (`header[9] == 0 && header[10] == 0`), which is
+/// mathematically disjoint from Java `.class` files (where `header[8..10]` is
+/// `constant_pool_count >= 1` and `header[10]` is `cp_info[0].tag >= 1` whenever
+/// the constant pool is non-empty, or `header[9] == 0x01` when it is empty).
+const fn is_known_macho_cputype(cputype: u32) -> bool {
+    let arch_abi = cputype & 0xFF00_0000;
+    let base_cpu = cputype & 0x00FF_FFFF;
+    matches!(arch_abi, 0x0000_0000 | 0x0100_0000 | 0x0200_0000)
+        && matches!(base_cpu, 1 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 18)
+}
+
+/// Returns `true` if the leading file bytes match a thin Mach-O, Fat64, or
+/// Universal Fat32 Mach-O binary while avoiding false positives on Java `.class`
+/// files (which share the `0xCAFEBABE` magic).
+///
+/// Used as a defense-in-depth guard before `mmap`/`hv_vm_map`: on Apple Silicon
+/// macOS with SPTM, mapping a host-executed Mach-O physical page
+/// (`XNU_USER_EXEC`) into a guest Stage-2 page table triggers an immediate host
+/// kernel panic (`VIOLATION_ILLEGAL_MAPPING_TYPE`).
+#[must_use]
+pub(crate) fn is_macho_header(header: &[u8]) -> bool {
+    if header.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    match magic {
+        MH_MAGIC_BE | MH_MAGIC_LE | MH_MAGIC_64_BE | MH_MAGIC_64_LE | FAT_MAGIC_LE
+        | FAT_MAGIC_64_BE | FAT_MAGIC_64_LE => true,
+        FAT_MAGIC_BE => {
+            if header.len() < 8 {
+                return false;
+            }
+            let nfat_arch = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+            if nfat_arch == 0 {
+                return false;
+            }
+            if nfat_arch < JAVA_CLASS_MIN_MAJOR {
+                return true;
+            }
+            if nfat_arch > MAX_FAT_ARCH_STRUCTURAL || header.len() < MACHO_HEADER_PROBE_LEN {
+                return false;
+            }
+            let cputype = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+            let offset = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+            let size = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+            let align = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
+            let min_offset = 8u64 + 20u64 * u64::from(nfat_arch);
+            is_known_macho_cputype(cputype)
+                && u64::from(offset) >= min_offset
+                && size >= 28
+                && align <= 30
+        }
+        _ => false,
+    }
+}
+
+/// Inspects file offset `0` of `host_fd` via `pread(2)` (without modifying the
+/// descriptor's seek position) and reports whether it carries a Mach-O / Fat
+/// Mach-O header. Fails closed on I/O errors.
+fn fd_is_macho(host_fd: i32) -> Result<bool, i32> {
+    let mut buf = [0u8; MACHO_HEADER_PROBE_LEN];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        // SAFETY: `buf` is a live stack array; `filled < buf.len()`, so
+        // `buf.as_mut_ptr().add(filled)` is valid for `buf.len() - filled` bytes.
+        // `pread` does not alter `host_fd`'s current file offset.
+        let n = unsafe {
+            libc::pread(
+                host_fd,
+                buf.as_mut_ptr().add(filled).cast(),
+                buf.len() - filled,
+                #[allow(clippy::cast_possible_wrap)]
+                {
+                    filled as libc::off_t
+                },
+            )
+        };
+        if n < 0 {
+            let errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return Err(errno);
+        }
+        if n == 0 {
+            break;
+        }
+        #[allow(clippy::cast_sign_loss)]
+        {
+            filled += n as usize;
+        }
+    }
+    Ok(is_macho_header(&buf[..filled]))
 }
 
 /// Selects the `mmap(2)` sharing flags for a DAX mapping.
@@ -198,6 +325,36 @@ impl arcbox_fs::DaxMapper for HvDaxMapper {
                 self.window_size,
             );
             return Err(libc::EINVAL);
+        }
+
+        // Defense-in-depth SPTM guard: inspect offset 0 of `host_fd` (never the
+        // requested `file_offset`) and refuse Mach-O / Universal Fat binaries
+        // before calling `mmap` or `hv_vm_map`. On Apple Silicon macOS with
+        // SPTM, faulting a host-executed `XNU_USER_EXEC` page into a Stage-2
+        // page table triggers an immediate host kernel panic.
+        match fd_is_macho(host_fd) {
+            Ok(true) => {
+                tracing::warn!(
+                    host_fd,
+                    file_offset,
+                    window_offset,
+                    length,
+                    "DAX setup_mapping refused Mach-O binary (SPTM XNU_USER_EXEC guard)"
+                );
+                return Err(libc::EOPNOTSUPP);
+            }
+            Ok(false) => {}
+            Err(errno) => {
+                tracing::warn!(
+                    host_fd,
+                    errno,
+                    file_offset,
+                    window_offset,
+                    length,
+                    "DAX setup_mapping header probe failed; refusing mapping"
+                );
+                return Err(errno);
+            }
         }
 
         // Hold the lock across overlap check, mmap, hv_vm_map, and insertion
@@ -456,5 +613,170 @@ mod tests {
             libc::MAP_PRIVATE,
             "read-only mapping must use MAP_PRIVATE (COW)"
         );
+    }
+
+    #[test]
+    fn dax_window_total_is_zero_without_dax_shares() {
+        assert_eq!(dax_window_total(0), 0);
+        assert_eq!(dax_window_total(1), DAX_WINDOW_PER_SHARE);
+        assert_eq!(dax_window_total(3), 3 * DAX_WINDOW_PER_SHARE);
+    }
+
+    fn make_fat32_header(
+        nfat_arch: u32,
+        cputype: u32,
+        offset: u32,
+        size: u32,
+        align: u32,
+    ) -> [u8; 28] {
+        let mut buf = [0u8; 28];
+        buf[0..4].copy_from_slice(&FAT_MAGIC_BE.to_be_bytes());
+        buf[4..8].copy_from_slice(&nfat_arch.to_be_bytes());
+        buf[8..12].copy_from_slice(&cputype.to_be_bytes());
+        buf[12..16].copy_from_slice(&0u32.to_be_bytes());
+        buf[16..20].copy_from_slice(&offset.to_be_bytes());
+        buf[20..24].copy_from_slice(&size.to_be_bytes());
+        buf[24..28].copy_from_slice(&align.to_be_bytes());
+        buf
+    }
+
+    fn make_java_class_header(minor: u16, major: u16, cp_count: u16, first_tag: u8) -> [u8; 28] {
+        let mut buf = [0u8; 28];
+        buf[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        buf[4..6].copy_from_slice(&minor.to_be_bytes());
+        buf[6..8].copy_from_slice(&major.to_be_bytes());
+        buf[8..10].copy_from_slice(&cp_count.to_be_bytes());
+        buf[10] = first_tag;
+        buf[11..28].fill(0x41);
+        buf
+    }
+
+    #[test]
+    fn macho_header_detects_all_thin_and_fat_variants() {
+        // Thin 32-bit and 64-bit Mach-O (both endiannesses).
+        for magic in [MH_MAGIC_BE, MH_MAGIC_LE, MH_MAGIC_64_BE, MH_MAGIC_64_LE] {
+            let bytes = magic.to_be_bytes();
+            assert!(
+                is_macho_header(&bytes),
+                "thin Mach-O magic {magic:#010x} must be detected"
+            );
+        }
+
+        // Fat64 (BE/LE) and byte-swapped Fat32.
+        for magic in [FAT_MAGIC_64_BE, FAT_MAGIC_64_LE, FAT_MAGIC_LE] {
+            let bytes = magic.to_be_bytes();
+            assert!(
+                is_macho_header(&bytes),
+                "fat magic {magic:#010x} must be detected"
+            );
+        }
+
+        // Standard Universal Fat32 binaries (1..44 architectures).
+        for nfat_arch in [1u32, 2, 4, 44] {
+            let hdr = make_fat32_header(nfat_arch, 0x0100_000C, 0x4000, 0x10000, 14);
+            assert!(
+                is_macho_header(&hdr),
+                "Fat32 with nfat_arch={nfat_arch} must be detected"
+            );
+        }
+
+        // Contrived high-arch Fat32 (>= 45 architectures) caught by structural check.
+        let fat45 = make_fat32_header(45, 0x0100_000C, 0x4000, 0x10000, 14);
+        assert!(is_macho_header(&fat45));
+        let fat64_x86 = make_fat32_header(64, 0x0100_0007, 0x4000, 0x10000, 12);
+        assert!(is_macho_header(&fat64_x86));
+    }
+
+    #[test]
+    fn macho_header_allows_java_class_elf_scripts_and_short_files() {
+        // Java 1.0..25 normal releases, preview classes, and empty constant pool.
+        for (minor, major, cp_count, tag) in [
+            (3, 45, 16, 10),      // Java 1.0.2
+            (0, 45, 24, 1),       // Java 1.1
+            (0, 52, 42, 7),       // Java 8
+            (0, 61, 128, 10),     // Java 17
+            (0, 65, 256, 1),      // Java 21 (cp_count = 0x0100, tag = 1 != 0)
+            (0, 69, 50, 7),       // Java 25
+            (0xFFFF, 65, 16, 10), // Java 21 preview
+            (0, 52, 1, 0),        // Empty constant pool (cp_count = 1 -> buf[9] = 1)
+        ] {
+            let hdr = make_java_class_header(minor, major, cp_count, tag);
+            assert!(
+                !is_macho_header(&hdr),
+                "Java .class (minor={minor}, major={major}) must not false-positive"
+            );
+        }
+
+        // Invalid nfat_arch == 0 or truncated Fat32 header.
+        assert!(!is_macho_header(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0]));
+        assert!(!is_macho_header(&[0xCA, 0xFE, 0xBA, 0xBE]));
+
+        // Linux ELF binaries, shell scripts, plain data, and short (< 4B) files.
+        assert!(!is_macho_header(b"\x7fELF\x02\x01\x01\x00"));
+        assert!(!is_macho_header(b"#!/bin/sh\necho hi\n"));
+        assert!(!is_macho_header(b"plain text file"));
+        assert!(!is_macho_header(b""));
+        assert!(!is_macho_header(b"\xCF\xFA\xED"));
+    }
+
+    #[test]
+    fn setup_mapping_rejects_macho_even_at_nonzero_file_offset_without_mapping() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        use arcbox_fs::DaxMapper;
+
+        let dir = tempfile::tempdir().unwrap();
+        let page_size = {
+            // SAFETY: `_SC_PAGESIZE` is a valid sysconf key.
+            let r = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if r > 0 { r as u64 } else { 4096 }
+        };
+
+        // Synthetic non-executed file whose offset 0 has arm64 little-endian Mach-O
+        // magic and whose second page is all zeros. Requesting a mapping at
+        // `file_offset = page_size` must still inspect offset 0 and reject with
+        // EOPNOTSUPP before reaching `mmap` / `hv_vm_map`.
+        let macho_path = dir.path().join("synthetic-macho.bin");
+        let mut macho_data = vec![0u8; (page_size * 2) as usize];
+        macho_data[0..4].copy_from_slice(&MH_MAGIC_64_LE.to_be_bytes());
+        std::fs::write(&macho_path, &macho_data).unwrap();
+
+        let mut file = std::fs::File::open(&macho_path).unwrap();
+        file.seek(SeekFrom::Start(123)).unwrap();
+
+        let mapper = HvDaxMapper::new(0x8000_0000, DAX_WINDOW_PER_SHARE);
+        let err = mapper
+            .setup_mapping(file.as_raw_fd(), page_size, 0, page_size, false)
+            .expect_err("Mach-O at offset 0 must be rejected even when mapping page 1");
+        assert_eq!(err, libc::EOPNOTSUPP);
+        assert_eq!(mapper.stats().setup_count, 0);
+        // `pread` must leave the file descriptor's seek offset untouched.
+        assert_eq!(file.stream_position().unwrap(), 123);
+
+        // Same check for a Universal Fat32 header (both read-only and writable).
+        let fat_path = dir.path().join("synthetic-fat.bin");
+        let mut fat_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&fat_path)
+            .unwrap();
+        let mut fat_data = vec![0u8; (page_size * 2) as usize];
+        fat_data[0..28].copy_from_slice(&make_fat32_header(2, 0x0100_000C, 0x4000, 0x4000, 14));
+        fat_file.write_all(&fat_data).unwrap();
+        let err_rw = mapper
+            .setup_mapping(fat_file.as_raw_fd(), page_size, 0, page_size, true)
+            .expect_err("Fat Mach-O must be rejected on writable mapping too");
+        assert_eq!(err_rw, libc::EOPNOTSUPP);
+        assert_eq!(mapper.stats().setup_count, 0);
+
+        // Closed/invalid fd fails closed (EBADF), never reaching mmap/hv_vm_map.
+        let err_bad_fd = mapper
+            .setup_mapping(-1, 0, 0, page_size, false)
+            .expect_err("invalid fd must fail closed");
+        assert_eq!(err_bad_fd, libc::EBADF);
+        assert_eq!(mapper.stats().setup_count, 0);
     }
 }
