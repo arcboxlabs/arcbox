@@ -186,6 +186,7 @@ impl RuntimeServicesStarted {
     pub async fn mark_ready(self) -> Result<ReadyDaemon> {
         record_startup_phase("mark_ready", async {
             crate::disk_reclaim::spawn(&self.ctx, &self.runtime);
+            crate::memory_reclaim::spawn(&self.ctx, &self.runtime);
             crate::nfs_mount::spawn(&self.ctx, &self.runtime);
             crate::ssh_agent::spawn(&self.ctx, &self.runtime);
             crate::machine_dns::spawn(&self.ctx, &self.runtime);

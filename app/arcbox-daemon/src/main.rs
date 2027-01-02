@@ -24,6 +24,7 @@ mod machine_mount;
 mod machine_web;
 #[cfg(target_os = "macos")]
 mod mdns;
+mod memory_reclaim;
 mod nfs_mount;
 mod power;
 mod recovery;
