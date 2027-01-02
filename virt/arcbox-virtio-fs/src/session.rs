@@ -29,24 +29,58 @@ pub struct FuseSession {
     max_write: u32,
     /// Maximum pages per request.
     max_pages: u16,
-    /// Whether DAX is enabled for this session.
+    /// Whether this device exposes a DAX window and may negotiate `FUSE_MAP_ALIGNMENT`.
+    dax_supported: bool,
+    /// Whether DAX was negotiated during `FUSE_INIT`.
     dax_enabled: bool,
 }
 
 impl FuseSession {
-    /// Creates a new FUSE session with default settings.
+    const fn supported_flags(dax_supported: bool) -> u32 {
+        let base = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_WRITEBACK_CACHE;
+        if dax_supported {
+            base | FUSE_MAP_ALIGNMENT
+        } else {
+            base
+        }
+    }
+
+    /// Creates a new FUSE session with DAX disabled by default (fail-closed).
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_dax(false)
+    }
+
+    /// Creates a new FUSE session with explicit DAX capability.
+    ///
+    /// `FUSE_MAP_ALIGNMENT` is advertised during `FUSE_INIT` only when
+    /// `dax_supported` is `true` (i.e. the device also exposes a backing DAX
+    /// shared-memory window and mapper).
+    #[must_use]
+    pub const fn with_dax(dax_supported: bool) -> Self {
         Self {
             initialized: AtomicBool::new(false),
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION,
-            flags: FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_WRITEBACK_CACHE | FUSE_MAP_ALIGNMENT,
+            flags: Self::supported_flags(dax_supported),
             max_readahead: DEFAULT_MAX_READAHEAD,
             max_write: DEFAULT_MAX_WRITE,
             max_pages: DEFAULT_MAX_PAGES,
+            dax_supported,
             dax_enabled: false,
         }
+    }
+
+    /// Returns whether this session is configured to advertise DAX support.
+    #[must_use]
+    pub const fn is_dax_supported(&self) -> bool {
+        self.dax_supported
+    }
+
+    /// Returns whether DAX was negotiated during `FUSE_INIT`.
+    #[must_use]
+    pub const fn is_dax_enabled(&self) -> bool {
+        self.dax_enabled
     }
 
     /// Returns whether the session is initialized.
@@ -212,12 +246,12 @@ impl FuseSession {
         Ok(response)
     }
 
-    /// Resets the session state.
+    /// Resets the session state, preserving its configured DAX capability.
     pub fn reset(&mut self) {
         self.initialized.store(false, Ordering::Release);
         self.major = FUSE_KERNEL_VERSION;
         self.minor = FUSE_KERNEL_MINOR_VERSION;
-        self.flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_WRITEBACK_CACHE | FUSE_MAP_ALIGNMENT;
+        self.flags = Self::supported_flags(self.dax_supported);
         self.max_readahead = DEFAULT_MAX_READAHEAD;
         self.max_write = DEFAULT_MAX_WRITE;
         self.max_pages = DEFAULT_MAX_PAGES;
@@ -336,5 +370,59 @@ mod tests {
 
         let result = session.handle_init(&request);
         assert!(result.is_err());
+    }
+
+    fn build_init_request(guest_flags: u32) -> Vec<u8> {
+        let mut request = vec![0u8; 56];
+        request[0..4].copy_from_slice(&56u32.to_le_bytes());
+        request[4..8].copy_from_slice(&26u32.to_le_bytes());
+        request[8..16].copy_from_slice(&1u64.to_le_bytes());
+        request[40..44].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+        request[44..48].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+        request[48..52].copy_from_slice(&(64 * 1024u32).to_le_bytes());
+        request[52..56].copy_from_slice(&guest_flags.to_le_bytes());
+        request
+    }
+
+    #[test]
+    fn test_fuse_session_dax_disabled_by_default_and_after_reset() {
+        let mut session = FuseSession::new();
+        assert!(!session.is_dax_supported());
+        assert_eq!(session.flags() & FUSE_MAP_ALIGNMENT, 0);
+
+        let req = build_init_request(FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAP_ALIGNMENT);
+        let resp = session.handle_init(&req).unwrap();
+        let out_flags = u32::from_le_bytes(resp[28..32].try_into().unwrap());
+        let map_alignment = u16::from_le_bytes(resp[46..48].try_into().unwrap());
+        assert_eq!(out_flags & FUSE_MAP_ALIGNMENT, 0);
+        assert_eq!(map_alignment, 0);
+        assert!(!session.is_dax_enabled());
+
+        session.reset();
+        assert!(!session.is_dax_supported());
+        assert_eq!(session.flags() & FUSE_MAP_ALIGNMENT, 0);
+    }
+
+    #[test]
+    fn test_fuse_session_dax_enabled_negotiates_alignment_and_survives_reset() {
+        let mut session = FuseSession::with_dax(true);
+        assert!(session.is_dax_supported());
+        assert_ne!(session.flags() & FUSE_MAP_ALIGNMENT, 0);
+
+        let req = build_init_request(FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAP_ALIGNMENT);
+        let resp = session.handle_init(&req).unwrap();
+        let out_flags = u32::from_le_bytes(resp[28..32].try_into().unwrap());
+        let map_alignment = u16::from_le_bytes(resp[46..48].try_into().unwrap());
+        assert_ne!(out_flags & FUSE_MAP_ALIGNMENT, 0);
+        assert!(
+            map_alignment >= 12,
+            "expected host page shift >= 12, got {map_alignment}"
+        );
+        assert!(session.is_dax_enabled());
+
+        session.reset();
+        assert!(session.is_dax_supported());
+        assert!(!session.is_dax_enabled());
+        assert_ne!(session.flags() & FUSE_MAP_ALIGNMENT, 0);
     }
 }

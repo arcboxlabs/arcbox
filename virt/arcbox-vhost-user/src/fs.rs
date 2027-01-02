@@ -114,6 +114,7 @@ impl FsShare {
                 num_queues: REQUEST_QUEUES as u32,
                 queue_size: QUEUE_SIZE,
                 shared_dir: source,
+                dax: false,
             },
             Arc::new(server),
         ))

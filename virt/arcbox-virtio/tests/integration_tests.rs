@@ -387,6 +387,7 @@ mod filesystem_device {
             num_queues: 2,
             queue_size: 512,
             shared_dir: "/tmp/shared".to_string(),
+            dax: false,
         };
         let mut fs = VirtioFs::new(config);
 

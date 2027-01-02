@@ -324,6 +324,7 @@ impl HvMachine {
                 num_queues: 1,
                 queue_size: 1024,
                 shared_dir: dir.host_path.to_string_lossy().into_owned(),
+                dax: true,
             };
 
             let server_config = hv_fs_server_config(dir);
@@ -871,6 +872,7 @@ mod tests {
                 num_queues: 1,
                 queue_size: 1024,
                 shared_dir: dir.path().to_string_lossy().into_owned(),
+                dax: false,
             },
             handler,
         );

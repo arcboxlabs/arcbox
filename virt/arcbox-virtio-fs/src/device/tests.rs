@@ -1,7 +1,7 @@
 use super::*;
 use crate::protocol::{
     FUSE_ASYNC_READ, FUSE_BIG_WRITES, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
-    MAX_REQUEST_SIZE,
+    FUSE_MAP_ALIGNMENT, MAX_REQUEST_SIZE,
 };
 use arcbox_virtio_core::queue::flags;
 use arcbox_virtio_core::{VirtioDevice, VirtioDeviceId, virtio_bindings};
@@ -16,6 +16,7 @@ fn test_fs_config_default() {
     assert_eq!(config.num_queues, 1);
     assert_eq!(config.queue_size, 1024);
     assert_eq!(config.shared_dir, "");
+    assert!(!config.dax);
 }
 
 #[test]
@@ -25,11 +26,13 @@ fn test_fs_config_custom() {
         num_queues: 4,
         queue_size: 256,
         shared_dir: "/home/user/shared".to_string(),
+        dax: true,
     };
     assert_eq!(config.tag, "myfs");
     assert_eq!(config.num_queues, 4);
     assert_eq!(config.queue_size, 256);
     assert_eq!(config.shared_dir, "/home/user/shared");
+    assert!(config.dax);
 }
 
 #[test]
@@ -39,10 +42,12 @@ fn test_fs_config_clone() {
         num_queues: 2,
         queue_size: 512,
         shared_dir: "/tmp".to_string(),
+        dax: false,
     };
     let cloned = config.clone();
     assert_eq!(cloned.tag, "test");
     assert_eq!(cloned.num_queues, 2);
+    assert!(!cloned.dax);
 }
 
 #[test]
@@ -666,4 +671,42 @@ fn hiprio_queue0_forgets_multi_queue_cursors_truncated_len_and_event_idx() {
     assert_eq!(c2, vec![(0, 80)], "queue 2 cursor isolated from queue 1");
     assert!(!n2, "EVENT_IDX suppresses notify when used_event is far");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn virtio_fs_fuse_init_respects_dax_flag() {
+    let mut init_req = vec![0u8; 56];
+    init_req[0..4].copy_from_slice(&56u32.to_le_bytes());
+    init_req[4..8].copy_from_slice(&VirtioFs::FUSE_INIT.to_le_bytes());
+    init_req[8..16].copy_from_slice(&1u64.to_le_bytes());
+    init_req[40..44].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+    init_req[44..48].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+    init_req[48..52].copy_from_slice(&(64 * 1024u32).to_le_bytes());
+    init_req[52..56].copy_from_slice(&(FUSE_ASYNC_READ | FUSE_MAP_ALIGNMENT).to_le_bytes());
+
+    let mut no_dax = VirtioFs::new(FsConfig {
+        shared_dir: "/tmp".to_string(),
+        dax: false,
+        ..Default::default()
+    });
+    assert!(!no_dax.dax());
+    let resp_off = no_dax.process_request(&init_req).unwrap();
+    let flags_off = u32::from_le_bytes(resp_off[28..32].try_into().unwrap());
+    let align_off = u16::from_le_bytes(resp_off[46..48].try_into().unwrap());
+    assert_eq!(flags_off & FUSE_MAP_ALIGNMENT, 0);
+    assert_eq!(align_off, 0);
+    assert!(!no_dax.session().is_dax_enabled());
+
+    let mut with_dax = VirtioFs::new(FsConfig {
+        shared_dir: "/tmp".to_string(),
+        dax: true,
+        ..Default::default()
+    });
+    assert!(with_dax.dax());
+    let resp_on = with_dax.process_request(&init_req).unwrap();
+    let flags_on = u32::from_le_bytes(resp_on[28..32].try_into().unwrap());
+    let align_on = u16::from_le_bytes(resp_on[46..48].try_into().unwrap());
+    assert_ne!(flags_on & FUSE_MAP_ALIGNMENT, 0);
+    assert!(align_on >= 12);
+    assert!(with_dax.session().is_dax_enabled());
 }
