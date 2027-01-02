@@ -454,6 +454,13 @@ impl VmLifecycleManager {
         }
     }
 
+    /// Returns the number of host-side active operations currently holding the
+    /// VM out of idle (via [`Self::begin_activity`]).
+    #[must_use]
+    pub fn active_ops(&self) -> usize {
+        self.shared.active_ops.load(Ordering::Acquire)
+    }
+
     /// Enables or disables the Kubernetes lifecycle hold.
     #[allow(
         clippy::unused_async,

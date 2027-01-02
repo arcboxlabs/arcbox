@@ -42,7 +42,8 @@ use crate::migration::MigrationManager;
 use arcbox_connect::v1::{
     ContainerFsPathsResponse, EnsureMachineExportRequest, EnsureMachineExportResponse,
     ImageFsPathsResponse, KubernetesDeleteResponse, KubernetesKubeconfigResponse,
-    KubernetesStartResponse, KubernetesStatusResponse, KubernetesStopResponse, ServiceStatus,
+    KubernetesStartResponse, KubernetesStatusResponse, KubernetesStopResponse,
+    ReclaimMemoryRequest, ReclaimMemoryResponse, ServiceStatus,
 };
 use arcbox_dns::{NamePattern, claims::Claim, container::ContainerMetadata, registry::Registry};
 use arcbox_engine::event::EventBus;
@@ -900,6 +901,13 @@ impl Runtime {
         self.vm_lifecycle.subscribe_state()
     }
 
+    /// Returns the number of host-side active operations currently holding the
+    /// System VM out of idle.
+    #[must_use]
+    pub fn system_vm_active_ops(&self) -> usize {
+        self.vm_lifecycle.active_ops()
+    }
+
     /// Re-syncs the System VM's wall clock from the host.
     ///
     /// The agent applies the ping's `timestamp_secs` via `clock_settime`, so
@@ -953,6 +961,22 @@ impl Runtime {
         self.ensure_storage_writes_available(machine_name)?;
         Arc::clone(&self.machine_manager)
             .trim_disk(machine_name.to_owned())
+            .await
+            .map_err(CoreError::from)
+    }
+
+    /// Requests clean guest file page-cache reclamation on a running machine.
+    ///
+    /// # Errors
+    /// Returns an error if the machine is not running, its agent is
+    /// unreachable, or the agent returns an error frame.
+    pub async fn reclaim_machine_memory(
+        &self,
+        machine_name: &str,
+        request: ReclaimMemoryRequest,
+    ) -> Result<ReclaimMemoryResponse> {
+        Arc::clone(&self.machine_manager)
+            .reclaim_memory(machine_name.to_owned(), request)
             .await
             .map_err(CoreError::from)
     }
