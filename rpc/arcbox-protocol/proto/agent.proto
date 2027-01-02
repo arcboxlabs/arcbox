@@ -54,6 +54,10 @@ service AgentService {
     // file space on the host.
     rpc DiskTrim(DiskTrimRequest) returns (DiskTrimResponse);
 
+    // Reclaims clean guest file page cache after verifying in-guest quiescence
+    // so free page reporting returns host RAM on the HV backend.
+    rpc ReclaimMemory(ReclaimMemoryRequest) returns (ReclaimMemoryResponse);
+
     // Streams guest readiness events until the requested runtime is ready or failed.
     rpc WatchReadiness(WatchReadinessRequest) returns (stream ReadinessEvent);
 
@@ -503,6 +507,61 @@ message DiskTrimResponse {
     // what the filesystem discarded, not what the host reclaimed: a range
     // that was already a hole counts here and frees nothing.
     uint64 bytes_trimmed = 2;
+}
+
+// Request to reclaim clean guest file page cache (HV backend).
+//
+// The agent evaluates in-guest CPU, disk I/O, load average, dirty pages, and
+// optional PSI signals before running stepped cgroup v2 `memory.reclaim`
+// writes and optional buddy compaction so freed pages coalesce to order >= 9
+// (2 MiB) for `VIRTIO_BALLOON_F_REPORTING`.
+message ReclaimMemoryRequest {
+    enum Mode {
+        MODE_UNSPECIFIED = 0;
+        // Bounded reclaim while the System VM is in Running state.
+        GENTLE = 1;
+        // Deeper reclaim once the System VM is Idle and quiescent.
+        IDLE = 2;
+    }
+
+    // Reclaim aggressiveness mode (MODE_UNSPECIFIED defaults to GENTLE).
+    Mode mode = 1;
+    // Upper bound on bytes to reclaim in this pass (0 = agent default).
+    uint64 max_reclaim_bytes = 2;
+    // Minimum clean file cache reserve to leave untouched (0 = agent default).
+    uint64 min_cache_reserve_bytes = 3;
+    // Whether to trigger `/proc/sys/vm/compact_memory` when fragmented low-order
+    // free memory remains after reclaiming.
+    bool allow_compact = 4;
+}
+
+// Response from a guest memory reclaim pass.
+message ReclaimMemoryResponse {
+    enum Status {
+        STATUS_UNSPECIFIED = 0;
+        // Reclaimed clean cache (and/or compacted fragmented free pages).
+        RECLAIMED = 1;
+        // Clean cache was already within the reserve / minimum reclaim floor.
+        NOTHING_TO_RECLAIM = 2;
+        // Guest failed the in-guest quiescence check (CPU/disk/load/dirty/PSI).
+        SKIPPED_BUSY = 3;
+        // Aborted mid-pass due to file workingset refaults or memory pressure.
+        ABORTED_REFAULT = 4;
+        // Guest mode or kernel does not support memory reclaim.
+        UNSUPPORTED = 5;
+    }
+
+    Status status = 1;
+    uint64 reclaimed_bytes = 2;
+    uint64 cached_before_bytes = 3;
+    uint64 cached_after_bytes = 4;
+    uint64 mem_free_before_bytes = 5;
+    uint64 mem_free_after_bytes = 6;
+    uint64 order9_free_before_bytes = 7;
+    uint64 order9_free_after_bytes = 8;
+    uint64 refault_pages = 9;
+    bool compacted = 10;
+    string detail = 11;
 }
 
 // Notification that a container's published port bindings changed.

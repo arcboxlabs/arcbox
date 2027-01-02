@@ -6,7 +6,10 @@
 use crate::error::{EngineError, Result};
 use crate::persistence::MachinePersistence;
 use crate::vm::{HostNetwork, VmConfig, VmId, VmIncarnation, VmManager};
-use arcbox_connect::v1::{EnsureMachineExportRequest, EnsureMachineExportResponse};
+use arcbox_connect::v1::{
+    EnsureMachineExportRequest, EnsureMachineExportResponse, ReclaimMemoryRequest,
+    ReclaimMemoryResponse,
+};
 // Only the macOS `connect_agent` dials the agent port — the vsock helper it
 // rides is macOS-only.
 #[cfg(target_os = "macos")]
@@ -1511,6 +1514,40 @@ impl MachineManager {
         };
         tracing::debug!(machine = %machine_name, result = %response.result, "disk trim done");
         Ok(response.bytes_trimmed)
+    }
+
+    /// Connects to the machine's agent and requests clean guest page-cache
+    /// reclamation. Same transport dispatch as [`Self::trim_disk`]: the HV
+    /// socketpair is blocking, VZ and Linux vsock are async.
+    ///
+    /// # Errors
+    /// Returns an error if the machine is not running, the agent is
+    /// unreachable, or the agent returns an error response.
+    pub async fn reclaim_memory(
+        self: Arc<Self>,
+        machine_name: String,
+        request: ReclaimMemoryRequest,
+    ) -> Result<ReclaimMemoryResponse> {
+        let manager = Arc::clone(&self);
+        let name = machine_name.clone();
+        let connected = tokio::task::spawn_blocking(move || manager.connect_agent(&name)).await;
+        match connected {
+            Ok(Ok(mut agent)) => {
+                if agent.is_blocking() {
+                    tokio::task::spawn_blocking(move || agent.reclaim_memory_blocking(&request))
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(EngineError::Vm(format!(
+                                "memory reclaim task panicked: {e}"
+                            )))
+                        })
+                } else {
+                    agent.reclaim_memory(&request).await
+                }
+            }
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(EngineError::Vm(format!("agent connect task panicked: {e}"))),
+        }
     }
 
     /// Starts the serial drain for a machine that just entered `Running`,

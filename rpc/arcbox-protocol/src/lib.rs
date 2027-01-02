@@ -116,13 +116,14 @@ pub mod agent {
         KubernetesStatusResponse, KubernetesStopRequest, KubernetesStopResponse,
         ListGuestWebServicesRequest, ListGuestWebServicesResponse, MachineStats, MachineWebService,
         MemoryPressureEvent, MmapReadFileRequest, MmapReadFileResponse, PortBindingsChanged,
-        PortBindingsRemoved, ReadinessEvent, ReconcileHttpsAccessRequest,
-        ReconcileHttpsAccessResponse, RuntimeEnsureRequest, RuntimeEnsureResponse,
-        RuntimeStatusRequest, RuntimeStatusResponse, ServiceStatus, ShutdownRequest,
-        ShutdownResponse, StorageCheckRequest, StorageCheckResponse, StorageCheckResult,
-        SystemInfo, WatchMemoryPressureRequest, WatchReadinessRequest, WatchStatsRequest,
-        container_web_service, guest_web_service, kubernetes_host_port, machine_web_service,
-        memory_pressure_event, readiness_event, storage_check_request,
+        PortBindingsRemoved, ReadinessEvent, ReclaimMemoryRequest, ReclaimMemoryResponse,
+        ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse, RuntimeEnsureRequest,
+        RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse, ServiceStatus,
+        ShutdownRequest, ShutdownResponse, StorageCheckRequest, StorageCheckResponse,
+        StorageCheckResult, SystemInfo, WatchMemoryPressureRequest, WatchReadinessRequest,
+        WatchStatsRequest, container_web_service, guest_web_service, kubernetes_host_port,
+        machine_web_service, memory_pressure_event, readiness_event, reclaim_memory_request,
+        reclaim_memory_response, storage_check_request,
     };
     pub use super::v1::{
         MachineWebAck, OpenMachineWebRequest, OpenMachineWebResponse, ReplaceMachineWebRequest,
@@ -233,11 +234,12 @@ pub use v1::{
     KubernetesStartResponse, KubernetesStatusRequest, KubernetesStatusResponse,
     KubernetesStopRequest, KubernetesStopResponse, ListGuestWebServicesRequest,
     ListGuestWebServicesResponse, MachineWebService, PortBindingsChanged, PortBindingsRemoved,
-    ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse, RuntimeEnsureRequest,
-    RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse, ServiceStatus,
-    ShutdownRequest, ShutdownResponse, StorageCheckRequest, StorageCheckResponse,
-    StorageCheckResult, SystemInfo, container_web_service, guest_web_service, machine_web_service,
-    storage_check_request,
+    ReclaimMemoryRequest, ReclaimMemoryResponse, ReconcileHttpsAccessRequest,
+    ReconcileHttpsAccessResponse, RuntimeEnsureRequest, RuntimeEnsureResponse,
+    RuntimeStatusRequest, RuntimeStatusResponse, ServiceStatus, ShutdownRequest, ShutdownResponse,
+    StorageCheckRequest, StorageCheckResponse, StorageCheckResult, SystemInfo,
+    container_web_service, guest_web_service, machine_web_service, reclaim_memory_request,
+    reclaim_memory_response, storage_check_request,
 };
 pub use v1::{
     MachineWebAck, OpenMachineWebRequest, OpenMachineWebResponse, ReplaceMachineWebRequest,
@@ -330,6 +332,31 @@ mod tests {
         let resp_bytes = resp.encode_to_vec();
         let decoded_resp = crate::InjectContainerCaResponse::decode(resp_bytes.as_slice())
             .expect("decode InjectContainerCaResponse");
+        assert_eq!(decoded_resp, resp);
+    }
+
+    #[test]
+    fn reclaim_memory_round_trip_and_reexports() {
+        let req = crate::ReclaimMemoryRequest {
+            mode: crate::reclaim_memory_request::Mode::Idle as i32,
+            max_reclaim_bytes: 2 * 1024 * 1024 * 1024,
+            min_cache_reserve_bytes: 128 * 1024 * 1024,
+            allow_compact: true,
+        };
+        let decoded_req =
+            crate::agent::ReclaimMemoryRequest::decode(req.encode_to_vec().as_slice())
+                .expect("decode ReclaimMemoryRequest");
+        assert_eq!(decoded_req, req);
+
+        let resp = crate::v1::ReclaimMemoryResponse {
+            status: crate::reclaim_memory_response::Status::Reclaimed as i32,
+            reclaimed_bytes: 512 * 1024 * 1024,
+            compacted: true,
+            detail: "ok".into(),
+            ..Default::default()
+        };
+        let decoded_resp = crate::ReclaimMemoryResponse::decode(resp.encode_to_vec().as_slice())
+            .expect("decode ReclaimMemoryResponse");
         assert_eq!(decoded_resp, resp);
     }
 }

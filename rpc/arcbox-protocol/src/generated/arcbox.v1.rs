@@ -4465,6 +4465,134 @@ pub struct DiskTrimResponse {
     #[prost(uint64, tag = "2")]
     pub bytes_trimmed: u64,
 }
+/// Request to reclaim clean guest file page cache (HV backend).
+///
+/// The agent evaluates in-guest CPU, disk I/O, load average, dirty pages, and
+/// optional PSI signals before running stepped cgroup v2 `memory.reclaim`
+/// writes and optional buddy compaction so freed pages coalesce to order >= 9
+/// (2 MiB) for `VIRTIO_BALLOON_F_REPORTING`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReclaimMemoryRequest {
+    /// Reclaim aggressiveness mode (MODE_UNSPECIFIED defaults to GENTLE).
+    #[prost(enumeration = "reclaim_memory_request::Mode", tag = "1")]
+    pub mode: i32,
+    /// Upper bound on bytes to reclaim in this pass (0 = agent default).
+    #[prost(uint64, tag = "2")]
+    pub max_reclaim_bytes: u64,
+    /// Minimum clean file cache reserve to leave untouched (0 = agent default).
+    #[prost(uint64, tag = "3")]
+    pub min_cache_reserve_bytes: u64,
+    /// Whether to trigger `/proc/sys/vm/compact_memory` when fragmented low-order
+    /// free memory remains after reclaiming.
+    #[prost(bool, tag = "4")]
+    pub allow_compact: bool,
+}
+/// Nested message and enum types in `ReclaimMemoryRequest`.
+pub mod reclaim_memory_request {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Mode {
+        Unspecified = 0,
+        /// Bounded reclaim while the System VM is in Running state.
+        Gentle = 1,
+        /// Deeper reclaim once the System VM is Idle and quiescent.
+        Idle = 2,
+    }
+    impl Mode {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "MODE_UNSPECIFIED",
+                Self::Gentle => "GENTLE",
+                Self::Idle => "IDLE",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "MODE_UNSPECIFIED" => Some(Self::Unspecified),
+                "GENTLE" => Some(Self::Gentle),
+                "IDLE" => Some(Self::Idle),
+                _ => None,
+            }
+        }
+    }
+}
+/// Response from a guest memory reclaim pass.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReclaimMemoryResponse {
+    #[prost(enumeration = "reclaim_memory_response::Status", tag = "1")]
+    pub status: i32,
+    #[prost(uint64, tag = "2")]
+    pub reclaimed_bytes: u64,
+    #[prost(uint64, tag = "3")]
+    pub cached_before_bytes: u64,
+    #[prost(uint64, tag = "4")]
+    pub cached_after_bytes: u64,
+    #[prost(uint64, tag = "5")]
+    pub mem_free_before_bytes: u64,
+    #[prost(uint64, tag = "6")]
+    pub mem_free_after_bytes: u64,
+    #[prost(uint64, tag = "7")]
+    pub order9_free_before_bytes: u64,
+    #[prost(uint64, tag = "8")]
+    pub order9_free_after_bytes: u64,
+    #[prost(uint64, tag = "9")]
+    pub refault_pages: u64,
+    #[prost(bool, tag = "10")]
+    pub compacted: bool,
+    #[prost(string, tag = "11")]
+    pub detail: ::prost::alloc::string::String,
+}
+/// Nested message and enum types in `ReclaimMemoryResponse`.
+pub mod reclaim_memory_response {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Status {
+        Unspecified = 0,
+        /// Reclaimed clean cache (and/or compacted fragmented free pages).
+        Reclaimed = 1,
+        /// Clean cache was already within the reserve / minimum reclaim floor.
+        NothingToReclaim = 2,
+        /// Guest failed the in-guest quiescence check (CPU/disk/load/dirty/PSI).
+        SkippedBusy = 3,
+        /// Aborted mid-pass due to file workingset refaults or memory pressure.
+        AbortedRefault = 4,
+        /// Guest mode or kernel does not support memory reclaim.
+        Unsupported = 5,
+    }
+    impl Status {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "STATUS_UNSPECIFIED",
+                Self::Reclaimed => "RECLAIMED",
+                Self::NothingToReclaim => "NOTHING_TO_RECLAIM",
+                Self::SkippedBusy => "SKIPPED_BUSY",
+                Self::AbortedRefault => "ABORTED_REFAULT",
+                Self::Unsupported => "UNSUPPORTED",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+                "RECLAIMED" => Some(Self::Reclaimed),
+                "NOTHING_TO_RECLAIM" => Some(Self::NothingToReclaim),
+                "SKIPPED_BUSY" => Some(Self::SkippedBusy),
+                "ABORTED_REFAULT" => Some(Self::AbortedRefault),
+                "UNSUPPORTED" => Some(Self::Unsupported),
+                _ => None,
+            }
+        }
+    }
+}
 /// Notification that a container's published port bindings changed.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PortBindingsChanged {

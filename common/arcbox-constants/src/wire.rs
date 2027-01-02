@@ -96,6 +96,10 @@ pub enum MessageType {
     /// `arcbox.v1.InjectContainerCaRequest`). Answered with
     /// [`Self::InjectContainerCaResponse`].
     InjectContainerCaRequest = 0x001D,
+    /// Reclaim clean guest file page cache after verifying in-guest quiescence
+    /// (payload: `arcbox.v1.ReclaimMemoryRequest`). Answered with
+    /// [`Self::ReclaimMemoryResponse`].
+    ReclaimMemoryRequest = 0x001E,
     /// Ask a distro machine's agent to serve the machine's root over NFSv3
     /// on its bridge NIC (payload: `arcbox.v1.EnsureMachineExportRequest`).
     /// Answered with [`Self::EnsureMachineExportResponse`]. The host daemon
@@ -355,6 +359,9 @@ pub enum MessageType {
     /// Answers [`Self::InjectContainerCaRequest`] (payload:
     /// `arcbox.v1.InjectContainerCaResponse`).
     InjectContainerCaResponse = 0x101D,
+    /// Answers [`Self::ReclaimMemoryRequest`] (payload:
+    /// `arcbox.v1.ReclaimMemoryResponse`).
+    ReclaimMemoryResponse = 0x101E,
     /// Answers [`Self::EnsureMachineExportRequest`] (payload:
     /// `arcbox.v1.EnsureMachineExportResponse`).
     EnsureMachineExportResponse = 0x10A8,
@@ -524,6 +531,7 @@ impl MessageType {
             0x001B => Some(Self::OpenMachineWebRequest),
             0x001C => Some(Self::ReplaceMachineWebRequest),
             0x001D => Some(Self::InjectContainerCaRequest),
+            0x001E => Some(Self::ReclaimMemoryRequest),
             0x00A8 => Some(Self::EnsureMachineExportRequest),
             0x0090 => Some(Self::KubernetesLoadBalancersRequest),
             // Sandbox CRUD requests.
@@ -610,6 +618,7 @@ impl MessageType {
             0x101B => Some(Self::OpenMachineWebResponse),
             0x101C => Some(Self::MachineWebAck),
             0x101D => Some(Self::InjectContainerCaResponse),
+            0x101E => Some(Self::ReclaimMemoryResponse),
             0x10A8 => Some(Self::EnsureMachineExportResponse),
             0x1090 => Some(Self::KubernetesLoadBalancersResponse),
             0x1030 => Some(Self::PortBindingsChanged),
@@ -744,6 +753,7 @@ impl MessageType {
                 | Self::KubernetesLoadBalancersRequest
                 | Self::ListGuestWebServicesRequest
                 | Self::ReconcileHttpsAccessRequest
+                | Self::ReclaimMemoryRequest
         )
     }
 }
@@ -801,6 +811,7 @@ mod tests {
             (0x001B, MessageType::OpenMachineWebRequest),
             (0x001C, MessageType::ReplaceMachineWebRequest),
             (0x001D, MessageType::InjectContainerCaRequest),
+            (0x001E, MessageType::ReclaimMemoryRequest),
             (0x00A8, MessageType::EnsureMachineExportRequest),
             (0x0090, MessageType::KubernetesLoadBalancersRequest),
             (0x100F, MessageType::MemoryPressureEvent),
@@ -816,6 +827,7 @@ mod tests {
             (0x101B, MessageType::OpenMachineWebResponse),
             (0x101C, MessageType::MachineWebAck),
             (0x101D, MessageType::InjectContainerCaResponse),
+            (0x101E, MessageType::ReclaimMemoryResponse),
             (0x10A8, MessageType::EnsureMachineExportResponse),
             (0x1090, MessageType::KubernetesLoadBalancersResponse),
             (0x1001, MessageType::PingResponse),
@@ -998,6 +1010,7 @@ mod tests {
         assert!(MessageType::KubernetesLoadBalancersRequest.is_periodic_poll());
         assert!(MessageType::ListGuestWebServicesRequest.is_periodic_poll());
         assert!(MessageType::ReconcileHttpsAccessRequest.is_periodic_poll());
+        assert!(MessageType::ReclaimMemoryRequest.is_periodic_poll());
         assert!(!MessageType::EnsureRuntimeRequest.is_periodic_poll());
         assert!(!MessageType::ShutdownRequest.is_periodic_poll());
     }

@@ -58,11 +58,12 @@ use arcbox_connect::v1::{
     KubernetesLoadBalancersResponse, KubernetesStartRequest, KubernetesStartResponse,
     KubernetesStatusRequest, KubernetesStatusResponse, KubernetesStopRequest,
     KubernetesStopResponse, MachineStats, MemoryPressureEvent, MmapReadFileRequest,
-    MmapReadFileResponse, ReadinessEvent, RuntimeEnsureRequest, RuntimeEnsureResponse,
-    RuntimeStatusRequest, RuntimeStatusResponse, SandboxCleanupResponse, SandboxCleanupTicket,
-    SandboxPortForwardRemoveRequest, SandboxPortForwardRequest, SandboxPortForwardResponse,
-    SandboxResumeCommand, SandboxResumeResponse, SystemInfo, WatchMemoryPressureRequest,
-    WatchReadinessRequest, WatchSandboxCleanupRequest, WatchStatsRequest,
+    MmapReadFileResponse, ReadinessEvent, ReclaimMemoryRequest, ReclaimMemoryResponse,
+    RuntimeEnsureRequest, RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse,
+    SandboxCleanupResponse, SandboxCleanupTicket, SandboxPortForwardRemoveRequest,
+    SandboxPortForwardRequest, SandboxPortForwardResponse, SandboxResumeCommand,
+    SandboxResumeResponse, SystemInfo, WatchMemoryPressureRequest, WatchReadinessRequest,
+    WatchSandboxCleanupRequest, WatchStatsRequest,
 };
 use arcbox_constants::ports::AGENT_PORT;
 use arcbox_constants::wire::MessageType;
@@ -327,8 +328,17 @@ impl AgentClient {
         msg_type: MessageType,
         payload: &[u8],
     ) -> Result<(u32, Vec<u8>)> {
+        self.rpc_call_blocking_with_timeout(msg_type, payload, BLOCKING_RPC_TIMEOUT)
+    }
+
+    fn rpc_call_blocking_with_timeout(
+        &mut self,
+        msg_type: MessageType,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(u32, Vec<u8>)> {
         self.require_agent_protocol_blocking()?;
-        self.rpc_exchange_blocking(msg_type, payload)
+        self.rpc_exchange_blocking_with_timeout(msg_type, payload, timeout)
     }
 
     fn rpc_exchange_blocking(
@@ -336,12 +346,21 @@ impl AgentClient {
         msg_type: MessageType,
         payload: &[u8],
     ) -> Result<(u32, Vec<u8>)> {
+        self.rpc_exchange_blocking_with_timeout(msg_type, payload, BLOCKING_RPC_TIMEOUT)
+    }
+
+    fn rpc_exchange_blocking_with_timeout(
+        &mut self,
+        msg_type: MessageType,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(u32, Vec<u8>)> {
         let trace_id = "";
         let buf = wire::build_message(msg_type, trace_id, payload);
 
         let response = match &mut self.transport {
             AgentTransport::Blocking(t) => {
-                let deadline = Instant::now() + BLOCKING_RPC_TIMEOUT;
+                let deadline = Instant::now() + timeout;
                 t.send(&buf, deadline)
                     .map_err(|e| EngineError::Machine(format!("{msg_type:?} send failed: {e}")))?;
                 t.recv(deadline).map_err(|e| {
@@ -405,7 +424,23 @@ impl AgentClient {
         payload: &[u8],
         response_type: MessageType,
     ) -> Result<T> {
-        let (resp_type, resp_payload) = self.rpc_call_blocking(request_type, payload)?;
+        self.unary_rpc_blocking_with_timeout(
+            request_type,
+            payload,
+            response_type,
+            BLOCKING_RPC_TIMEOUT,
+        )
+    }
+
+    fn unary_rpc_blocking_with_timeout<T: Message>(
+        &mut self,
+        request_type: MessageType,
+        payload: &[u8],
+        response_type: MessageType,
+        timeout: Duration,
+    ) -> Result<T> {
+        let (resp_type, resp_payload) =
+            self.rpc_call_blocking_with_timeout(request_type, payload, timeout)?;
         Self::expect_response_type(resp_type, response_type)?;
         Self::decode_response(&resp_payload)
     }
@@ -1245,6 +1280,48 @@ impl AgentClient {
             MessageType::DiskTrimRequest,
             &payload,
             MessageType::DiskTrimResponse,
+        )
+    }
+
+    /// Asks the guest to reclaim clean file page cache and optionally compact
+    /// fragmented free pages so free page reporting returns RAM to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport fails or the agent returns an error frame.
+    pub async fn reclaim_memory(
+        &mut self,
+        request: &ReclaimMemoryRequest,
+    ) -> Result<ReclaimMemoryResponse> {
+        let payload = request.encode_to_vec();
+        self.unary_rpc(
+            MessageType::ReclaimMemoryRequest,
+            &payload,
+            MessageType::ReclaimMemoryResponse,
+        )
+        .await
+    }
+
+    /// Blocking variant of [`Self::reclaim_memory`] for the HV socketpair
+    /// transport. Call from `spawn_blocking`.
+    ///
+    /// Uses a 30-second deadline so stepped cgroup reclaim and optional buddy
+    /// compaction on multi-GiB guests do not trip the default 5-second RPC cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport fails or the agent returns an error frame.
+    pub fn reclaim_memory_blocking(
+        &mut self,
+        request: &ReclaimMemoryRequest,
+    ) -> Result<ReclaimMemoryResponse> {
+        const RECLAIM_MEMORY_BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
+        let payload = request.encode_to_vec();
+        self.unary_rpc_blocking_with_timeout(
+            MessageType::ReclaimMemoryRequest,
+            &payload,
+            MessageType::ReclaimMemoryResponse,
+            RECLAIM_MEMORY_BLOCKING_TIMEOUT,
         )
     }
 
