@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use arcbox_vm_driver::{Error, MacAddr, Result};
+use arcbox_vm_driver::{Error, Result};
 
 /// Host numbers below this are the network address and the gateway.
 const FIRST_HOST: u32 = 2;
@@ -12,8 +12,9 @@ const FIRST_HOST: u32 = 2;
 ///
 /// The address names a VM to the rest of the host — DNS, the sandbox API's
 /// `ip_address` — and is never routed: each guest sits alone behind its own
-/// datapath on the fixed link `HostNetwork` reports as its identity, so
-/// nothing on the host sends packets to it.
+/// datapath on the fixed link (`10.0.2.2/24` and [`GUEST_MAC`](crate::GUEST_MAC))
+/// that `HostNetwork` reports as its identity, so nothing on the host sends
+/// packets to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pool {
     network: u32,
@@ -72,15 +73,6 @@ impl Pool {
         let host = u32::from(v4).checked_sub(self.network)?;
         self.hosts().contains(&host).then_some(host)
     }
-
-    /// The MAC of host number `host`: locally administered, unicast, and
-    /// unique within the pool because the low 24 bits are the host number
-    /// (a pool is at most a /8 in practice; a larger one would only repeat
-    /// MACs across guests that never share a link).
-    pub fn mac(host: u32) -> MacAddr {
-        let [_, a, b, c] = host.to_be_bytes();
-        MacAddr::new([0x02, 0xab, 0x5b, a, b, c])
-    }
 }
 
 #[cfg(test)]
@@ -118,13 +110,5 @@ mod tests {
             Some(u32::MAX - 1)
         );
         assert_eq!(all.host("255.255.255.255".parse().unwrap()), None);
-    }
-
-    #[test]
-    fn macs_are_unicast_and_distinct_per_host() {
-        let a = Pool::mac(2);
-        let b = Pool::mac(0x0001_0002);
-        assert!(a.is_unicast() && b.is_unicast());
-        assert_ne!(a, b);
     }
 }

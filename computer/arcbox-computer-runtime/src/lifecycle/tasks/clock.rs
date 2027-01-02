@@ -12,6 +12,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::agent::{ClockSync, GuestAgent};
+use crate::error::{ComputerError, Result};
 
 /// Cap on one push: `sync_clock`'s internal connect loop can retry for up
 /// to 30 s, pointlessly long for an agent that has just answered.
@@ -57,5 +58,28 @@ pub async fn push(id: &str, agent: &Arc<dyn GuestAgent>, mode: ClockPush, after:
     match mode {
         ClockPush::Detached => drop(tokio::spawn(push)),
         ClockPush::Awaited => push.await,
+    }
+}
+
+/// Synchronise the restored guest's wall clock and reseed its kernel CSPRNG
+/// using 32 bytes of host entropy (`V-08`).
+///
+/// Always awaited and fail-closed: if the round trip fails, times out, or
+/// `vm-agent` returns a non-zero exit code, the caller must fail the restore
+/// rather than marking a snapshot clone `READY` with shared CRNG state.
+pub async fn push_restore_entropy(
+    id: &str,
+    agent: &Arc<dyn GuestAgent>,
+    after: &'static str,
+) -> Result<()> {
+    match tokio::time::timeout(CLOCK_SYNC_TIMEOUT, agent.sync_clock_with_entropy()).await {
+        Ok(Ok(ClockSync::Synced)) => Ok(()),
+        Ok(Ok(ClockSync::AgentError(code))) => Err(ComputerError::Vsock(format!(
+            "clock and entropy reseed after {after} rejected by guest agent for {id} (exit {code})"
+        ))),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ComputerError::Vsock(format!(
+            "clock and entropy reseed after {after} timed out for {id}"
+        ))),
     }
 }

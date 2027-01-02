@@ -45,6 +45,7 @@ impl HelperServer {
     }
 }
 
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl HelperService for HelperServer {
     async fn resolver_watch(
         self,
@@ -128,7 +129,7 @@ impl HelperService for HelperServer {
         target: String,
     ) -> Result<(), HelperError> {
         let target: SocketTarget = target.parse().map_err(HelperError::validation)?;
-        mutations::socket::link(&target)
+        mutations::socket::link(&target, self.peer.uid())
     }
 
     async fn socket_unlink(self, _: tarpc::context::Context) -> Result<(), HelperError> {

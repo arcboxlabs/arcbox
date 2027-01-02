@@ -19,6 +19,7 @@
 
 #![cfg(target_os = "macos")]
 
+mod egress;
 mod hooks;
 
 use std::os::fd::IntoRawFd as _;
@@ -31,7 +32,7 @@ use arcbox_computer_runtime::agent::{Readiness, VmProtoAgentFactory};
 use arcbox_computer_runtime::workload::vm_agent_path;
 use arcbox_computer_runtime::{
     CheckpointGate, ComputerCapabilities, ComputerManager, NodeEnvironment, Placement,
-    RootfsBuilder, RootfsPaths, RuntimeConfig, VM_AGENT_PATH,
+    RootfsBuilder, RootfsPaths, RuntimeConfig, SandboxNetworkPolicyHook, VM_AGENT_PATH,
 };
 use arcbox_constants::dns::Domain;
 use arcbox_engine::agent_client::AgentClient;
@@ -141,33 +142,50 @@ impl HostSandboxes {
 
         let pool = Pool::new(POOL.0.into(), POOL.1)?;
         let mut placement = Placement::host(os_build);
-        let (driver, datapath): (Arc<dyn VmDriver>, DatapathPlacement) = match options.backend {
-            Backend::Hv => (
-                Arc::new(HvDriver::new(options.hv_vmm.clone(), true)),
-                DatapathPlacement::Driver,
-            ),
+        let (driver, hv_driver, datapath): (
+            Arc<dyn VmDriver>,
+            Option<Arc<HvDriver>>,
+            DatapathPlacement,
+        ) = match options.backend {
+            Backend::Hv => {
+                let hv = Arc::new(HvDriver::new(options.hv_vmm.clone(), true));
+                (
+                    Arc::clone(&hv) as Arc<dyn VmDriver>,
+                    Some(hv),
+                    DatapathPlacement::Driver,
+                )
+            }
             Backend::Vz => {
                 let vz = Arc::new(VzDriver::new(None, None));
                 placement = placement
                     .with_checkpoint_gate(Arc::new(SessionGate(Arc::clone(&vz))))
                     .with_network_port_forward();
-                (vz, DatapathPlacement::Network)
+                (vz, None, DatapathPlacement::Network)
             }
         };
-        let network =
-            HostNetwork::new(pool, datapath, DatapathServices::default(), Arc::new(NoDns));
+        let network = Arc::new(HostNetwork::new(
+            pool,
+            datapath,
+            DatapathServices::default(),
+            Arc::new(NoDns),
+        ));
+        let egress_hook: Arc<dyn SandboxNetworkPolicyHook> = Arc::new(
+            egress::HostSandboxEgressHook::new(Arc::clone(&network), hv_driver),
+        );
+        placement = placement.with_egress_hook(Arc::clone(&egress_hook));
 
         let mut cow = CowOptions::new(&root);
         cow.backend = CowBackend::Clonefile;
         let environment = NodeEnvironment {
             driver,
-            network: Arc::new(network),
+            network,
             // Neither host driver listens for guest vsock dial-outs, and an
             // HV dial to a port with no listener reads EOF rather than
             // refusing, so readiness is an agent round trip, retried.
             agent: Arc::new(VmProtoAgentFactory::with_readiness(Readiness::Probe)),
             cow_manager: Arc::new(CowManager::new(cow)?),
-        };
+        }
+        .with_egress_hook(egress_hook);
         let config = runtime_config(&root, &options.kernel);
         let default_rootfs = config.defaults.rootfs.clone();
         let manager = ComputerManager::new_at(config, environment, placement)

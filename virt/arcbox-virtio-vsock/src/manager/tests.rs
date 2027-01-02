@@ -13,17 +13,19 @@ fn make_socketpair() -> (OwnedFd, OwnedFd) {
 fn rx_ops_priority_order() {
     let mut ops = RxOps::default();
     ops.enqueue(RxOps::RESET);
+    ops.enqueue(RxOps::SHUTDOWN_SEND);
     ops.enqueue(RxOps::REQUEST);
     ops.enqueue(RxOps::RW);
     ops.enqueue(RxOps::CREDIT_UPDATE);
     ops.enqueue(RxOps::CREDIT_REQUEST);
 
     // Dequeue in priority order:
-    // Request → CreditRequest → Rw → CreditUpdate → Reset
+    // Request → CreditRequest → Rw → CreditUpdate → ShutdownSend → Reset
     assert_eq!(ops.dequeue(), RxOps::REQUEST);
     assert_eq!(ops.dequeue(), RxOps::CREDIT_REQUEST);
     assert_eq!(ops.dequeue(), RxOps::RW);
     assert_eq!(ops.dequeue(), RxOps::CREDIT_UPDATE);
+    assert_eq!(ops.dequeue(), RxOps::SHUTDOWN_SEND);
     assert_eq!(ops.dequeue(), RxOps::RESET);
     assert_eq!(ops.dequeue(), 0);
 }
@@ -373,6 +375,7 @@ fn doorbell_silent_on_injection_driver_paths() {
     // Phase-1 enqueues come from the injection driver itself — it is
     // already awake, so these must not self-wake it.
     mgr.enqueue_rw(id);
+    mgr.enqueue_shutdown_send(id);
     mgr.enqueue_reset(id);
     assert_eq!(rings.load(Ordering::SeqCst), 0);
 }
@@ -428,4 +431,26 @@ fn rw_parked_on_empty_window_returns_when_the_peer_opens_it() {
     mgr.backend_rxq.clear();
     mgr.update_peer_credit(id.guest_port, id.host_port, 8192, 16384);
     assert_eq!(mgr.backend_rxq.pop_front(), Some(id));
+}
+
+#[test]
+fn connect_notify_distinguishes_connected_refused_and_closed() {
+    let mut mgr = VsockConnectionManager::new();
+    let (_, i1) = make_socketpair();
+    let (_, i2) = make_socketpair();
+    let (_, i3) = make_socketpair();
+
+    let (id1, rx1) = mgr.allocate(52, 3, i1);
+    let (id2, rx2) = mgr.allocate(52, 3, i2);
+    let (_id3, rx3) = mgr.allocate(52, 3, i3);
+
+    mgr.mark_connected(id1.guest_port, id1.host_port);
+    assert_eq!(rx1.try_recv().unwrap(), ConnectResult::Connected);
+
+    mgr.remove_connection(id2.guest_port, id2.host_port);
+    assert_eq!(rx2.try_recv().unwrap(), ConnectResult::Refused);
+
+    mgr.close();
+    assert_eq!(rx3.try_recv().unwrap(), ConnectResult::Closed);
+    assert!(mgr.is_closed());
 }

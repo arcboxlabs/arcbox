@@ -805,6 +805,109 @@ async fn forwarding_refresh_does_not_trust_ownership_without_a_listener() {
     assert!(!runtime.inbound_rules.read().await.contains_key("web"));
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn partial_port_refresh_preserves_healthy_sibling_without_rebind() {
+    use arcbox_net::darwin::inbound_relay::{InboundListenerManager, InboundProtocol};
+
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
+    let (runtime, _tmp) = networking_test_runtime();
+    let localhost = std::net::Ipv4Addr::LOCALHOST;
+    let blocker = std::net::TcpListener::bind((localhost, 0)).unwrap();
+    let busy_port = blocker.local_addr().unwrap().port();
+
+    let (command_tx, _command_rx) = tokio::sync::mpsc::channel(4);
+    let mut manager = InboundListenerManager::new(command_tx);
+    // Ephemeral port 0 proves whether the listener survived untouched: a teardown
+    // + rebind would land on a different OS-assigned port.
+    let healthy_port = manager
+        .add_rule(localhost, 0, 81, InboundProtocol::Tcp)
+        .await
+        .unwrap();
+    runtime.adopt_test_manager("test-machine", manager).await;
+    runtime.inbound_rules.write().await.insert(
+        "partial".into(),
+        (
+            "test-machine".into(),
+            vec![(localhost, 0, 81, InboundProtocol::Tcp)],
+        ),
+    );
+
+    let bindings = [
+        (localhost.to_string(), busy_port, 80, "tcp".into()),
+        (localhost.to_string(), 0, 81, "tcp".into()),
+    ];
+    runtime
+        .start_test_port_forwarding("test-machine", "partial", &bindings)
+        .await
+        .expect("healthy sibling keeps multi-port publish alive");
+    assert!(
+        accepting(healthy_port).await,
+        "refreshing a partial-port container must not tear down its healthy listener"
+    );
+
+    drop(blocker);
+    runtime
+        .start_test_port_forwarding("test-machine", "partial", &bindings)
+        .await
+        .expect("freed sibling binds on the next refresh");
+    assert!(accepting(healthy_port).await);
+    assert!(accepting(busy_port).await);
+    runtime.stop_port_forwarding_by_id("partial").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refresh_removes_dead_listener_entry_before_rebinding() {
+    use arcbox_net::darwin::inbound_relay::{InboundListenerManager, InboundProtocol};
+
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
+    let (runtime, _tmp) = networking_test_runtime();
+    let localhost = std::net::Ipv4Addr::LOCALHOST;
+    let reservation = std::net::TcpListener::bind((localhost, 0)).unwrap();
+    let host_port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+
+    let (command_tx, command_rx) = tokio::sync::mpsc::channel(4);
+    runtime
+        .adopt_test_manager("test-machine", InboundListenerManager::new(command_tx))
+        .await;
+    let bindings = [(localhost.to_string(), host_port, 80, "tcp".into())];
+    runtime
+        .start_test_port_forwarding("test-machine", "web", &bindings)
+        .await
+        .unwrap();
+
+    // Closing the receiver makes the listener task exit on the next accepted
+    // connection while leaving its key in `InboundListenerManager::listeners`.
+    drop(command_rx);
+    let _ = tokio::net::TcpStream::connect((localhost, host_port)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !runtime.inbound_listeners.read().await["test-machine"]
+                .current
+                .has_rule(localhost, host_port, InboundProtocol::Tcp)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener task should exit once command channel closes");
+
+    runtime
+        .start_test_port_forwarding("test-machine", "web", &bindings)
+        .await
+        .expect("refresh must remove the dead listener key before calling add_rule");
+    assert!(
+        runtime.inbound_listeners.read().await["test-machine"]
+            .current
+            .has_rule(localhost, host_port, InboundProtocol::Tcp)
+    );
+    runtime.stop_port_forwarding_by_id("web").await;
+}
+
 /// A VM restart (resize, backend switch) hands the runtime a fresh listener
 /// manager. The previous incarnation's listeners must go with it: they
 /// inject into a datapath that is gone, and they hold the very host ports
@@ -1153,4 +1256,216 @@ async fn machine_resources_are_checked_against_the_host() {
         "{system_vm}"
     );
     assert!(runtime.set_machine_resources("nope", 1, 0).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_ensure_ready_racing_backend_switch_and_resize_sees_only_new_config() {
+    use arcbox_engine::vm_lifecycle::VmLifecycleConfig;
+    use arcbox_vmm::VmBackend;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    if !arcbox_engine::host_virtualization().available {
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(temp_dir.path());
+    config.vm.backend = VmBackend::Vz;
+    config.vm.cpus = 1;
+    config.vm.memory_mb = 512;
+
+    let mut lc_config = VmLifecycleConfig {
+        skip_vm_check: true,
+        backend: VmBackend::Vz,
+        ..Default::default()
+    };
+    lc_config.default_vm.cpus = 1;
+    lc_config.default_vm.memory_mb = 512;
+
+    let runtime = Arc::new(Runtime::with_vm_lifecycle_config(config, lc_config).unwrap());
+    runtime
+        .machine_manager()
+        .create(arcbox_engine::machine::MachineConfig {
+            name: super::DEFAULT_MACHINE_NAME.to_owned(),
+            cpus: 1,
+            memory_mb: 512,
+            backend: VmBackend::Vz,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. Race concurrent `ensure_system_vm_ready` tasks against `switch_system_vm_backend(Hv)`.
+    let barrier = Arc::new(Barrier::new(9));
+    let mut waiters = Vec::new();
+    for _ in 0..8 {
+        let rt = Arc::clone(&runtime);
+        let b = Arc::clone(&barrier);
+        waiters.push(tokio::spawn(async move {
+            b.wait().await;
+            rt.ensure_system_vm_ready().await.unwrap();
+            rt.system_vm_backend()
+        }));
+    }
+    let switch_rt = Arc::clone(&runtime);
+    let switch_b = Arc::clone(&barrier);
+    let switcher = tokio::spawn(async move {
+        switch_b.wait().await;
+        switch_rt
+            .switch_system_vm_backend(VmBackend::Hv)
+            .await
+            .unwrap();
+    });
+    switcher.await.unwrap();
+    for waiter in waiters {
+        let _ = waiter.await.unwrap();
+    }
+    assert_eq!(runtime.system_vm_backend(), VmBackend::Hv);
+    assert_eq!(
+        runtime
+            .machine_manager()
+            .get(super::DEFAULT_MACHINE_NAME)
+            .unwrap()
+            .backend,
+        VmBackend::Hv
+    );
+
+    // 2. Race concurrent `ensure_system_vm_ready` tasks against `resize_system_vm_in`.
+    let host = runtime.system_vm_resources().host;
+    let target_cpus = 2.min(host.cpus);
+    let target_mem = 1024.min(host.memory_mb);
+    let cfg_path = temp_dir.path().join("config.toml");
+
+    let barrier = Arc::new(Barrier::new(9));
+    let mut waiters = Vec::new();
+    for _ in 0..8 {
+        let rt = Arc::clone(&runtime);
+        let b = Arc::clone(&barrier);
+        waiters.push(tokio::spawn(async move {
+            b.wait().await;
+            rt.ensure_system_vm_ready().await.unwrap();
+            rt.system_vm_resources()
+        }));
+    }
+    let resize_rt = Arc::clone(&runtime);
+    let resize_b = Arc::clone(&barrier);
+    let resize_cfg = cfg_path.clone();
+    let resizer = tokio::spawn(async move {
+        resize_b.wait().await;
+        resize_rt
+            .resize_system_vm_in(&resize_cfg, target_cpus, target_mem)
+            .await
+            .unwrap()
+    });
+    let updated = resizer.await.unwrap();
+    assert_eq!((updated.cpus, updated.memory_mb), (target_cpus, target_mem));
+    for waiter in waiters {
+        let _ = waiter.await.unwrap();
+    }
+    assert_eq!(
+        (
+            runtime.system_vm_resources().cpus,
+            runtime.system_vm_resources().memory_mb
+        ),
+        (target_cpus, target_mem)
+    );
+    let persisted = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(persisted.contains(&format!("cpus = {target_cpus}")));
+    assert!(persisted.contains(&format!("memory_mb = {target_mem}")));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_actor_reconfigure_updates_backend_and_size_before_starting_state_is_entered() {
+    use arcbox_engine::vm_lifecycle::{VmLifecycleConfig, VmLifecycleState};
+    use arcbox_vmm::VmBackend;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let _children = crate::test_support::CHILD_PROCESSES.write().await;
+    if !arcbox_engine::host_virtualization().available {
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(temp_dir.path());
+    config.vm.backend = VmBackend::Vz;
+    config.vm.cpus = 1;
+    config.vm.memory_mb = 512;
+
+    let mut lc_config = VmLifecycleConfig {
+        skip_vm_check: false,
+        backend: VmBackend::Vz,
+        startup_timeout: Duration::from_millis(25),
+        max_retries: 0,
+        ..Default::default()
+    };
+    lc_config.default_vm.cpus = 1;
+    lc_config.default_vm.memory_mb = 512;
+
+    let runtime = Arc::new(Runtime::with_vm_lifecycle_config(config, lc_config).unwrap());
+    let mut state_rx = runtime.subscribe_system_vm_state();
+
+    // Observe the exact configuration at the moment the real actor enters `Starting` / `Creating`
+    // while `ensure_ready()` races `switch_system_vm_backend(Hv)`.
+    let obs_rt = Arc::clone(&runtime);
+    let observer = tokio::spawn(async move {
+        while state_rx.changed().await.is_ok() {
+            let st = *state_rx.borrow();
+            if matches!(st, VmLifecycleState::Creating | VmLifecycleState::Starting) {
+                return Some(obs_rt.system_vm_backend());
+            }
+        }
+        None
+    });
+
+    let switch_rt = Arc::clone(&runtime);
+    let ensure_rt = Arc::clone(&runtime);
+    let (_switch_res, _ensure_res) = tokio::join!(
+        switch_rt.switch_system_vm_backend(VmBackend::Hv),
+        async move {
+            tokio::task::yield_now().await;
+            ensure_rt.vm_lifecycle().ensure_ready().await
+        }
+    );
+    assert_eq!(observer.await.unwrap(), Some(VmBackend::Hv));
+    assert_eq!(runtime.system_vm_backend(), VmBackend::Hv);
+
+    // Likewise for `resize_system_vm_in` racing a concurrent `ensure_ready()`.
+    let host = runtime.system_vm_resources().host;
+    let target_cpus = 2.min(host.cpus);
+    let target_mem = 1024.min(host.memory_mb);
+    let cfg_path = temp_dir.path().join("config.toml");
+    let mut state_rx = runtime.subscribe_system_vm_state();
+    let obs_rt = Arc::clone(&runtime);
+    let observer = tokio::spawn(async move {
+        while state_rx.changed().await.is_ok() {
+            let st = *state_rx.borrow();
+            if matches!(st, VmLifecycleState::Creating | VmLifecycleState::Starting) {
+                let res = obs_rt.system_vm_resources();
+                return Some((res.cpus, res.memory_mb));
+            }
+        }
+        None
+    });
+
+    let resize_rt = Arc::clone(&runtime);
+    let ensure_rt = Arc::clone(&runtime);
+    let (_resize_res, _ensure_res) = tokio::join!(
+        resize_rt.resize_system_vm_in(&cfg_path, target_cpus, target_mem),
+        async move {
+            tokio::task::yield_now().await;
+            ensure_rt.vm_lifecycle().ensure_ready().await
+        }
+    );
+    assert_eq!(observer.await.unwrap(), Some((target_cpus, target_mem)));
+    assert_eq!(
+        (
+            runtime.system_vm_resources().cpus,
+            runtime.system_vm_resources().memory_mb
+        ),
+        (target_cpus, target_mem)
+    );
 }

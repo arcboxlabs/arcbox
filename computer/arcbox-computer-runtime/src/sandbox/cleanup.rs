@@ -70,6 +70,7 @@ mod tests {
                     id: Some("job".into()),
                     network: ComputerNetworkSpec {
                         mode: "none".into(),
+                        ..Default::default()
                     },
                     ..Default::default()
                 },

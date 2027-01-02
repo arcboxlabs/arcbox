@@ -10,3 +10,4 @@ pub mod inject;
 pub mod inline_conn;
 pub mod queue;
 pub mod stats;
+pub mod wake;

@@ -114,105 +114,91 @@ impl VirtioDevice for VirtioBlock {
     fn process_queue(
         &mut self,
         _queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
         if !queue_config.ready || queue_config.size == 0 {
             return Ok(Vec::new());
         }
 
-        // Translate GPAs to slice offsets by subtracting gpa_base (checked to
-        // guard against a malicious guest providing a GPA below the RAM base).
-        let gpa_base = queue_config.gpa_base as usize;
-        let desc_table_addr = (queue_config.desc_addr as usize)
-            .checked_sub(gpa_base)
-            .ok_or_else(|| {
-                tracing::warn!(
-                    "invalid desc GPA {:#x} below ram base {:#x}",
-                    queue_config.desc_addr,
-                    gpa_base
-                );
-                VirtioError::InvalidQueue("desc GPA below ram base".into())
-            })?;
-        let avail_addr = (queue_config.avail_addr as usize)
-            .checked_sub(gpa_base)
-            .ok_or_else(|| {
-                tracing::warn!(
-                    "invalid avail GPA {:#x} below ram base {:#x}",
-                    queue_config.avail_addr,
-                    gpa_base
-                );
-                VirtioError::InvalidQueue("avail GPA below ram base".into())
-            })?;
-        let used_addr = (queue_config.used_addr as usize)
-            .checked_sub(gpa_base)
-            .ok_or_else(|| {
-                tracing::warn!(
-                    "invalid used GPA {:#x} below ram base {:#x}",
-                    queue_config.used_addr,
-                    gpa_base
-                );
-                VirtioError::InvalidQueue("used GPA below ram base".into())
-            })?;
+        let gpa_base = queue_config.gpa_base;
+        if queue_config.desc_addr < gpa_base {
+            tracing::warn!(
+                "invalid desc GPA {:#x} below ram base {:#x}",
+                queue_config.desc_addr,
+                gpa_base
+            );
+            return Err(VirtioError::InvalidQueue("desc GPA below ram base".into()));
+        }
+        if queue_config.avail_addr < gpa_base {
+            tracing::warn!(
+                "invalid avail GPA {:#x} below ram base {:#x}",
+                queue_config.avail_addr,
+                gpa_base
+            );
+            return Err(VirtioError::InvalidQueue("avail GPA below ram base".into()));
+        }
+        if queue_config.used_addr < gpa_base {
+            tracing::warn!(
+                "invalid used GPA {:#x} below ram base {:#x}",
+                queue_config.used_addr,
+                gpa_base
+            );
+            return Err(VirtioError::InvalidQueue("used GPA below ram base".into()));
+        }
+
+        let desc_table_gpa = usize::try_from(queue_config.desc_addr)
+            .map_err(|_| VirtioError::InvalidQueue("desc GPA overflow".into()))?;
+        let avail_gpa = usize::try_from(queue_config.avail_addr)
+            .map_err(|_| VirtioError::InvalidQueue("avail GPA overflow".into()))?;
+        let used_gpa = usize::try_from(queue_config.used_addr)
+            .map_err(|_| VirtioError::InvalidQueue("used GPA overflow".into()))?;
         let q_size = queue_config.size as usize;
 
-        if avail_addr + 4 + 2 * q_size > memory.len() {
+        let avail_bytes = q_size
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| VirtioError::InvalidQueue("avail ring size overflow".into()))?;
+        if memory.gpa_to_offset(avail_gpa, avail_bytes).is_none() {
             return Err(VirtioError::InvalidQueue("avail ring out of bounds".into()));
         }
-        let avail_idx = u16::from_le_bytes([memory[avail_addr + 2], memory[avail_addr + 3]]);
+        let avail_idx = memory.read_u16(avail_gpa + 2);
 
         let last_avail = self.last_avail_idx;
-
         let mut completions = Vec::new();
-
         let mut current_avail = last_avail;
         while current_avail != avail_idx {
-            let ring_offset = avail_addr + 4 + 2 * ((current_avail as usize) % q_size);
-            let head_idx =
-                u16::from_le_bytes([memory[ring_offset], memory[ring_offset + 1]]) as usize;
+            let ring_gpa = avail_gpa + 4 + 2 * ((current_avail as usize) % q_size);
+            let head_idx = memory.read_u16(ring_gpa) as usize;
 
             // Walk the descriptor chain starting at head_idx. Bounded to
             // `q_size` iterations so a cyclic `next` chain (e.g. 0->1->0) from a
             // malformed or malicious guest cannot spin the vCPU thread forever.
-            // Any legitimate chain has at most `q_size` descriptors.
             let mut descriptors = Vec::new();
             let mut idx = head_idx;
             for _ in 0..q_size {
-                let desc_offset = desc_table_addr + idx * 16;
-                if desc_offset + 16 > memory.len() {
+                let desc_gpa = idx
+                    .checked_mul(16)
+                    .and_then(|o| desc_table_gpa.checked_add(o))
+                    .ok_or_else(|| VirtioError::InvalidQueue("descriptor out of bounds".into()))?;
+                let Some(desc_bytes) = memory.slice(desc_gpa, 16) else {
                     return Err(VirtioError::InvalidQueue("descriptor out of bounds".into()));
-                }
-                let raw_gpa =
-                    u64::from_le_bytes(memory[desc_offset..desc_offset + 8].try_into().unwrap());
-                let addr = match raw_gpa.checked_sub(gpa_base as u64) {
-                    Some(a) => a,
-                    None => {
-                        tracing::warn!(
-                            "invalid descriptor GPA {:#x} below ram base {:#x}",
-                            raw_gpa,
-                            gpa_base
-                        );
-                        break;
-                    }
                 };
-                let len = u32::from_le_bytes(
-                    memory[desc_offset + 8..desc_offset + 12]
-                        .try_into()
-                        .unwrap(),
-                );
-                let flags = u16::from_le_bytes(
-                    memory[desc_offset + 12..desc_offset + 14]
-                        .try_into()
-                        .unwrap(),
-                );
-                let next = u16::from_le_bytes(
-                    memory[desc_offset + 14..desc_offset + 16]
-                        .try_into()
-                        .unwrap(),
-                );
+                let raw_gpa = u64::from_le_bytes(desc_bytes[0..8].try_into().unwrap());
+                if raw_gpa < gpa_base {
+                    tracing::warn!(
+                        "invalid descriptor GPA {:#x} below ram base {:#x}",
+                        raw_gpa,
+                        gpa_base
+                    );
+                    break;
+                }
+                let len = u32::from_le_bytes(desc_bytes[8..12].try_into().unwrap());
+                let flags = u16::from_le_bytes(desc_bytes[12..14].try_into().unwrap());
+                let next = u16::from_le_bytes(desc_bytes[14..16].try_into().unwrap());
 
                 descriptors.push(Descriptor {
-                    addr,
+                    addr: raw_gpa,
                     len,
                     flags,
                     next,
@@ -232,29 +218,34 @@ impl VirtioDevice for VirtioBlock {
             let (bytes, status) = self.process_descriptor_chain(&descriptors, memory)?;
 
             // Write the status byte into the last writable descriptor.
-            if let Some(last_wr) = descriptors.iter().rev().find(|d| d.is_write_only()) {
-                let status_offset = last_wr.addr as usize + last_wr.len as usize - 1;
-                if status_offset < memory.len() {
-                    memory[status_offset] = status as u8;
+            if let Some(last_wr) = descriptors
+                .iter()
+                .rev()
+                .find(|d| d.is_write_only() && d.len > 0)
+            {
+                if let Some(status_gpa) =
+                    (last_wr.addr as usize).checked_add(last_wr.len as usize - 1)
+                {
+                    memory.write_byte(status_gpa, status as u8);
                 }
             }
 
             // Push completion into the used ring.
-            let used_idx_offset = used_addr + 2;
-            let used_idx =
-                u16::from_le_bytes([memory[used_idx_offset], memory[used_idx_offset + 1]]);
-            let used_ring_entry = used_addr + 4 + ((used_idx as usize) % q_size) * 8;
-            if used_ring_entry + 8 <= memory.len() {
-                memory[used_ring_entry..used_ring_entry + 4]
-                    .copy_from_slice(&(head_idx as u32).to_le_bytes());
-                memory[used_ring_entry + 4..used_ring_entry + 8]
-                    .copy_from_slice(&(bytes as u32).to_le_bytes());
-                // Write barrier: ensure ring entry is visible before idx update.
-                // ARM64 weak memory ordering requires this for correct guest observation.
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                let new_used_idx = used_idx.wrapping_add(1);
-                memory[used_idx_offset..used_idx_offset + 2]
-                    .copy_from_slice(&new_used_idx.to_le_bytes());
+            if let Some(used_idx_gpa) = used_gpa.checked_add(2) {
+                let used_idx = memory.read_u16(used_idx_gpa);
+                if let Some(used_ring_entry) = ((used_idx as usize) % q_size)
+                    .checked_mul(8)
+                    .and_then(|o| o.checked_add(4))
+                    .and_then(|o| used_gpa.checked_add(o))
+                    && memory.gpa_to_offset(used_ring_entry, 8).is_some()
+                {
+                    memory.write_u32(used_ring_entry, head_idx as u32);
+                    memory.write_u32(used_ring_entry + 4, bytes as u32);
+                    // Write barrier: ensure ring entry is visible before idx update.
+                    // ARM64 weak memory ordering requires this for correct guest observation.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    memory.write_u16(used_idx_gpa, used_idx.wrapping_add(1));
+                }
             }
 
             completions.push((head_idx as u16, bytes as u32));
@@ -269,10 +260,12 @@ impl VirtioDevice for VirtioBlock {
         if !completions.is_empty()
             && (self.acked_features & arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX) != 0
         {
-            let avail_event_offset = used_addr + 4 + 8 * q_size;
-            if avail_event_offset + 2 <= memory.len() {
-                memory[avail_event_offset..avail_event_offset + 2]
-                    .copy_from_slice(&current_avail.to_le_bytes());
+            if let Some(avail_event_gpa) = q_size
+                .checked_mul(8)
+                .and_then(|o| o.checked_add(4))
+                .and_then(|o| used_gpa.checked_add(o))
+            {
+                memory.write_u16(avail_event_gpa, current_avail);
             }
         }
 

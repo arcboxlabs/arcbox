@@ -4,13 +4,19 @@
 //! using Swiss Tables (hashbrown) for O(1) lookups.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 /// Process-wide monotonic epoch for ConnTrack timestamps.
 /// All timestamps are seconds elapsed since this epoch (process start).
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Process-wide monotonic access counter for deterministic LRU ordering.
+static ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default maximum connection tracking capacity when not specified explicitly.
+const DEFAULT_MAX_ENTRIES: usize = 65536;
 
 use hashbrown::HashMap;
 
@@ -31,6 +37,19 @@ pub enum ConnState {
     Closing = 3,
     /// Connection timed out.
     TimedOut = 4,
+}
+
+impl ConnState {
+    #[inline]
+    const fn from_u8(val: u8) -> Self {
+        match val {
+            0 => Self::New,
+            1 => Self::Established,
+            2 => Self::FinWait,
+            3 => Self::Closing,
+            _ => Self::TimedOut,
+        }
+    }
 }
 
 /// Connection tracking key (5-tuple).
@@ -120,14 +139,16 @@ pub struct ConnTrackEntry {
     pub nat_src: SocketAddrV4,
     /// NAT'd destination address (for inbound DNAT).
     pub nat_dst: SocketAddrV4,
-    /// Connection state.
-    pub state: ConnState,
+    /// Connection state (`ConnState` encoded as `u8` for lock-free updates).
+    state: AtomicU8,
     /// Protocol.
     pub protocol: u8,
-    /// Flags.
-    pub flags: u8,
+    /// Entry flags (`FLAG_SNAT`, `FLAG_DNAT`, `FLAG_REPLY_SEEN`).
+    flags: AtomicU8,
     /// Last activity timestamp (seconds since epoch).
     pub last_seen: AtomicU32,
+    /// Monotonic access sequence for deterministic LRU eviction.
+    last_access_seq: AtomicU64,
     /// Packet counter.
     pub packets: AtomicU64,
     /// Byte counter.
@@ -153,26 +174,46 @@ impl ConnTrackEntry {
         protocol: u8,
     ) -> Self {
         let now = EPOCH.elapsed().as_secs() as u32;
+        let seq = ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             orig_src,
             orig_dst,
             nat_src,
             nat_dst: orig_dst, // No DNAT
-            state: ConnState::New,
+            state: AtomicU8::new(ConnState::New as u8),
             protocol,
-            flags: Self::FLAG_SNAT,
+            flags: AtomicU8::new(Self::FLAG_SNAT),
             last_seen: AtomicU32::new(now),
+            last_access_seq: AtomicU64::new(seq),
             packets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             created_at: now,
         }
     }
 
-    /// Updates the last seen timestamp.
+    /// Returns the current connection state.
+    #[inline]
+    #[must_use]
+    pub fn state(&self) -> ConnState {
+        ConnState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// Updates the last seen timestamp and LRU sequence.
     #[inline]
     pub fn touch(&self) {
         let now = EPOCH.elapsed().as_secs() as u32;
         self.last_seen.store(now, Ordering::Relaxed);
+        self.last_access_seq.store(
+            ACCESS_SEQ.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Returns the monotonic LRU sequence number of the last access.
+    #[inline]
+    #[must_use]
+    pub fn last_access_seq(&self) -> u64 {
+        self.last_access_seq.load(Ordering::Relaxed)
     }
 
     /// Records a packet.
@@ -195,29 +236,32 @@ impl ConnTrackEntry {
     /// Returns true if SNAT is applied.
     #[inline]
     #[must_use]
-    pub const fn has_snat(&self) -> bool {
-        self.flags & Self::FLAG_SNAT != 0
+    pub fn has_snat(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & Self::FLAG_SNAT != 0
     }
 
     /// Returns true if DNAT is applied.
     #[inline]
     #[must_use]
-    pub const fn has_dnat(&self) -> bool {
-        self.flags & Self::FLAG_DNAT != 0
+    pub fn has_dnat(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & Self::FLAG_DNAT != 0
     }
 
     /// Returns true if a reply has been seen.
     #[inline]
     #[must_use]
     pub fn reply_seen(&self) -> bool {
-        self.flags & Self::FLAG_REPLY_SEEN != 0
+        self.flags.load(Ordering::Acquire) & Self::FLAG_REPLY_SEEN != 0
     }
 
-    /// Marks that a reply has been seen.
+    /// Marks that an inbound reply packet has been observed, promoting the
+    /// connection to [`ConnState::Established`] (assured).
     #[inline]
-    pub fn mark_reply_seen(&mut self) {
-        self.flags |= Self::FLAG_REPLY_SEEN;
-        self.state = ConnState::Established;
+    pub fn mark_reply_seen(&self) {
+        self.flags
+            .fetch_or(Self::FLAG_REPLY_SEEN, Ordering::Release);
+        self.state
+            .store(ConnState::Established as u8, Ordering::Release);
     }
 }
 
@@ -229,7 +273,7 @@ impl std::fmt::Debug for ConnTrackEntry {
             .field("orig_dst", &self.orig_dst)
             .field("nat_src", &self.nat_src)
             .field("nat_dst", &self.nat_dst)
-            .field("state", &self.state)
+            .field("state", &self.state())
             .field("protocol", &self.protocol)
             .field("packets", &self.packets.load(Ordering::Relaxed))
             .field("bytes", &self.bytes.load(Ordering::Relaxed))
@@ -313,6 +357,8 @@ pub struct ConnTrackTable {
     external_ip: Ipv4Addr,
     /// Connection timeout.
     timeout_secs: u32,
+    /// Maximum tracked connections before eviction.
+    max_entries: usize,
     /// Statistics.
     stats: ConnTrackStats,
 }
@@ -330,10 +376,12 @@ pub struct ConnTrackStats {
     pub created: CachePadded<AtomicU64>,
     /// Entries expired.
     pub expired: CachePadded<AtomicU64>,
+    /// Entries evicted due to capacity pressure.
+    pub evicted: CachePadded<AtomicU64>,
 }
 
 impl ConnTrackTable {
-    /// Creates a new connection tracking table.
+    /// Creates a new connection tracking table with the default capacity (65,536).
     #[must_use]
     pub fn new(
         external_ip: Ipv4Addr,
@@ -342,8 +390,29 @@ impl ConnTrackTable {
         fast_cache_size: usize,
         timeout_secs: u32,
     ) -> Self {
-        let fast_cache_size = fast_cache_size.next_power_of_two();
+        Self::with_max_entries(
+            external_ip,
+            port_start,
+            port_end,
+            fast_cache_size,
+            timeout_secs,
+            DEFAULT_MAX_ENTRIES,
+        )
+    }
+
+    /// Creates a new connection tracking table bounded to `max_entries` (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_max_entries(
+        external_ip: Ipv4Addr,
+        port_start: u16,
+        port_end: u16,
+        fast_cache_size: usize,
+        timeout_secs: u32,
+        max_entries: usize,
+    ) -> Self {
+        let fast_cache_size = fast_cache_size.max(1).next_power_of_two();
         let fast_cache = (0..fast_cache_size).map(|_| None).collect();
+        let max_entries = max_entries.max(1);
 
         Self {
             entries: HashMap::new(),
@@ -353,8 +422,16 @@ impl ConnTrackTable {
             port_alloc: PortAllocator::new(port_start, port_end),
             external_ip,
             timeout_secs,
+            max_entries,
             stats: ConnTrackStats::default(),
         }
+    }
+
+    /// Maximum number of tracked connections allowed before eviction.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.max_entries
     }
 
     /// Looks up a connection by key.
@@ -395,11 +472,29 @@ impl ConnTrackTable {
 
     /// Creates or gets an existing connection entry.
     ///
-    /// If the connection doesn't exist, creates a new SNAT entry.
+    /// If the connection doesn't exist and the table is at capacity, expires
+    /// stale entries first and then evicts the least-recently-used unassured
+    /// (`!reply_seen()`) entry (falling back to the LRU assured entry).
     pub fn get_or_create(&mut self, key: ConnTrackKey) -> Arc<ConnTrackEntry> {
         // Check if exists
         if self.entries.contains_key(&key) {
             return self.lookup(&key).unwrap();
+        }
+
+        if self.entries.len() >= self.max_entries {
+            self.expire_old();
+            while self.entries.len() >= self.max_entries {
+                let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| (e.reply_seen(), e.last_access_seq()))
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                self.remove(&victim);
+                self.stats.evicted.0.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         // Create new entry
@@ -553,7 +648,58 @@ mod tests {
 
         assert!(entry.has_snat());
         assert!(!entry.has_dnat());
-        assert_eq!(entry.state, ConnState::New);
+        assert!(!entry.reply_seen());
+        assert_eq!(entry.state(), ConnState::New);
+
+        entry.mark_reply_seen();
+        assert!(entry.reply_seen());
+        assert_eq!(entry.state(), ConnState::Established);
+    }
+
+    #[test]
+    fn test_conntrack_capacity_evicts_unassured_before_assured() {
+        let mut table =
+            ConnTrackTable::with_max_entries(Ipv4Addr::new(10, 0, 0, 1), 49152, 65535, 16, 300, 2);
+
+        let k1 = ConnTrackKey::new(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(8, 8, 8, 8),
+            1001,
+            80,
+            6,
+        );
+        let k2 = ConnTrackKey::new(
+            Ipv4Addr::new(192, 168, 1, 11),
+            Ipv4Addr::new(8, 8, 8, 8),
+            1002,
+            80,
+            6,
+        );
+        let k3 = ConnTrackKey::new(
+            Ipv4Addr::new(192, 168, 1, 12),
+            Ipv4Addr::new(8, 8, 8, 8),
+            1003,
+            80,
+            6,
+        );
+
+        let e1 = table.get_or_create(k1);
+        e1.mark_reply_seen(); // Assured (two-way)
+        let _e2 = table.get_or_create(k2); // Unassured (one-way)
+
+        // Even though k1 is older than k2, k2 is unassured and must be evicted first.
+        let _e3 = table.get_or_create(k3);
+        assert_eq!(table.len(), 2);
+        assert!(
+            table.lookup(&k1).is_some(),
+            "assured entry must survive flood"
+        );
+        assert!(
+            table.lookup(&k2).is_none(),
+            "unassured entry must be evicted"
+        );
+        assert!(table.lookup(&k3).is_some());
+        assert_eq!(table.stats().evicted.0.load(Ordering::Relaxed), 1);
     }
 
     #[test]

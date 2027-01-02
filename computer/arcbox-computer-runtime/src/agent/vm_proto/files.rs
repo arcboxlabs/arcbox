@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
 
 use super::{MAX_FRAME_SIZE, connect_to_port, read_frame, write_frame};
-use crate::agent::{DirWatch, FsEvents};
+use crate::agent::{DirWatch, FileReadStream, FileReader, FileWriteStream, FileWriter, FsEvents};
 use crate::error::{ComputerError, Result};
 
 /// Per-operation timeout for file I/O over vsock.
@@ -29,9 +29,9 @@ pub use arcbox_vm_proto::file as proto;
 pub use proto::FILE_PORT;
 use proto::{
     FILE_ACK, FILE_DATA, FILE_DONE, FILE_ERR, FILE_EVENT, FILE_LIST, FILE_LIST_REQ, FILE_MKDIR_REQ,
-    FILE_MOVE_REQ, FILE_READ_REQ, FILE_REMOVE_REQ, FILE_STAT, FILE_STAT_REQ, FILE_WATCH_REQ,
-    FILE_WRITE_REQ, FileStatDto, FsEventDto, ListDirReq, MAX_FILE_SIZE, MakeDirReq, MoveReq,
-    RemoveReq, StatReq, WatchReq,
+    FILE_MOVE_REQ, FILE_READ_REQ, FILE_REMOVE_REQ, FILE_STAT, FILE_STAT_REQ,
+    FILE_STREAM_CHUNK_SIZE, FILE_WATCH_REQ, FILE_WRITE_REQ, FileStatDto, FsEventDto, ListDirReq,
+    MAX_FILE_SIZE, MakeDirReq, MoveReq, RemoveReq, StatReq, WatchReq,
 };
 
 #[derive(Serialize)]
@@ -45,102 +45,193 @@ struct ReadReq<'a> {
     path: &'a str,
 }
 
-/// Write `data` to `path` inside the sandbox.
+/// Open a streaming file writer to `path` inside the sandbox (`V-09`).
 ///
-/// The guest agent creates any missing parent directories.  `mode` is the Unix
-/// file permission bits (e.g. `0o644`); `0` defaults to `0o644` on the agent
-/// side.
+/// `mode` is passed verbatim to `vm-agent` (`0` preserves an existing file's
+/// `st_mode` on overwrite and defaults newly created files to `0o644`).
+pub(super) async fn open_write_file(
+    vsock: &dyn Vsock,
+    path: &str,
+    mode: u32,
+) -> Result<FileWriter> {
+    let req = serde_json::to_vec(&WriteReq { path, mode })
+        .map_err(|e| ComputerError::Vsock(format!("serialize WriteReq: {e}")))?;
+    let setup = async {
+        let mut stream = connect_to_port(vsock, FILE_PORT).await?;
+        write_frame(&mut stream, FILE_WRITE_REQ, &req)
+            .await
+            .map_err(|e| ComputerError::Vsock(format!("write FILE_WRITE_REQ: {e}")))?;
+        Ok(FileWriter::new(Box::new(VsockFileWriter {
+            stream,
+            written_bytes: 0,
+        })))
+    };
+    tokio::time::timeout(FILE_IO_TIMEOUT, setup)
+        .await
+        .map_err(|_| ComputerError::Vsock("file write open: timed out".into()))?
+}
+
+struct VsockFileWriter {
+    stream: UnixStream,
+    written_bytes: usize,
+}
+
+#[async_trait::async_trait]
+impl FileWriteStream for VsockFileWriter {
+    async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        let next_total = self
+            .written_bytes
+            .checked_add(data.len())
+            .filter(|&total| total <= MAX_FILE_SIZE)
+            .ok_or_else(|| {
+                ComputerError::Config(format!("file exceeds the {MAX_FILE_SIZE}-byte write limit"))
+            })?;
+        for slice in data.chunks(FILE_STREAM_CHUNK_SIZE) {
+            tokio::time::timeout(
+                FILE_IO_TIMEOUT,
+                write_frame(&mut self.stream, FILE_DATA, slice),
+            )
+            .await
+            .map_err(|_| ComputerError::Vsock("file write chunk: timed out".into()))?
+            .map_err(|e| ComputerError::Vsock(format!("write FILE_DATA: {e}")))?;
+        }
+        self.written_bytes = next_total;
+        Ok(())
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<()> {
+        let finalize = async {
+            write_frame(&mut self.stream, FILE_DONE, &[])
+                .await
+                .map_err(|e| ComputerError::Vsock(format!("write FILE_DONE: {e}")))?;
+            let (resp_type, payload) = read_frame(&mut self.stream)
+                .await
+                .map_err(|e| ComputerError::Vsock(format!("read write response: {e}")))?;
+            match resp_type {
+                FILE_ACK => Ok(()),
+                FILE_ERR => Err(decode_file_err(&payload)),
+                other => Err(ComputerError::Vsock(format!(
+                    "file write: unexpected response type 0x{other:02x}"
+                ))),
+            }
+        };
+        tokio::time::timeout(FILE_IO_TIMEOUT, finalize)
+            .await
+            .map_err(|_| ComputerError::Vsock("file write finish: timed out".into()))?
+    }
+}
+
+/// Open a streaming file reader from `path` inside the sandbox (`V-09`).
+pub(super) async fn open_read_file(vsock: &dyn Vsock, path: &str) -> Result<FileReader> {
+    let req = serde_json::to_vec(&ReadReq { path })
+        .map_err(|e| ComputerError::Vsock(format!("serialize ReadReq: {e}")))?;
+    let setup = async {
+        let mut stream = connect_to_port(vsock, FILE_PORT).await?;
+        write_frame(&mut stream, FILE_READ_REQ, &req)
+            .await
+            .map_err(|e| ComputerError::Vsock(format!("write FILE_READ_REQ: {e}")))?;
+        Ok(FileReader::new(Box::new(VsockFileReader {
+            stream,
+            pending: Vec::new(),
+            pending_offset: 0,
+            total_bytes: 0,
+            done: false,
+        })))
+    };
+    tokio::time::timeout(FILE_IO_TIMEOUT, setup)
+        .await
+        .map_err(|_| ComputerError::Vsock("file read open: timed out".into()))?
+}
+
+struct VsockFileReader {
+    stream: UnixStream,
+    pending: Vec<u8>,
+    pending_offset: usize,
+    total_bytes: usize,
+    done: bool,
+}
+
+#[async_trait::async_trait]
+impl FileReadStream for VsockFileReader {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.pending_offset < self.pending.len() {
+            let end = (self.pending_offset + FILE_STREAM_CHUNK_SIZE).min(self.pending.len());
+            let chunk = self.pending[self.pending_offset..end].to_vec();
+            self.pending_offset = end;
+            if self.pending_offset == self.pending.len() {
+                self.pending.clear();
+                self.pending_offset = 0;
+            }
+            return Ok(Some(chunk));
+        }
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            let (frame_type, mut payload) =
+                tokio::time::timeout(FILE_IO_TIMEOUT, read_frame(&mut self.stream))
+                    .await
+                    .map_err(|_| ComputerError::Vsock("file read: timed out".into()))?
+                    .map_err(|e| ComputerError::Vsock(format!("read file data: {e}")))?;
+            match frame_type {
+                FILE_DATA => {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    self.total_bytes = self
+                        .total_bytes
+                        .checked_add(payload.len())
+                        .filter(|&total| total <= MAX_FILE_SIZE)
+                        .ok_or_else(|| {
+                            ComputerError::Config(format!(
+                                "file exceeds the {MAX_FILE_SIZE}-byte read limit"
+                            ))
+                        })?;
+                    if payload.len() <= FILE_STREAM_CHUNK_SIZE {
+                        return Ok(Some(payload));
+                    }
+                    let rest = payload.split_off(FILE_STREAM_CHUNK_SIZE);
+                    self.pending = rest;
+                    self.pending_offset = 0;
+                    return Ok(Some(payload));
+                }
+                FILE_DONE => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                FILE_ERR => return Err(decode_file_err(&payload)),
+                other => {
+                    return Err(ComputerError::Vsock(format!(
+                        "file read: unexpected frame type 0x{other:02x}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// Write `data` to `path` inside the sandbox (convenience wrapper over streaming).
+#[cfg(test)]
 pub(super) async fn write_file(
     vsock: &dyn Vsock,
     path: &str,
     mode: u32,
     data: &[u8],
 ) -> Result<()> {
-    if data.len() > MAX_FILE_SIZE {
-        return Err(ComputerError::Vsock(format!(
-            "file too large ({} bytes, max {MAX_FILE_SIZE})",
-            data.len()
-        )));
-    }
-
-    tokio::time::timeout(FILE_IO_TIMEOUT, write_file_inner(vsock, path, mode, data))
-        .await
-        .map_err(|_| ComputerError::Vsock("file write: timed out".into()))?
+    let mut writer = open_write_file(vsock, path, mode).await?;
+    writer.write_chunk(data).await?;
+    writer.finish().await
 }
 
-async fn write_file_inner(vsock: &dyn Vsock, path: &str, mode: u32, data: &[u8]) -> Result<()> {
-    let mut stream = connect_to_port(vsock, FILE_PORT).await?;
-
-    let req = serde_json::to_vec(&WriteReq { path, mode })
-        .map_err(|e| ComputerError::Vsock(format!("serialize WriteReq: {e}")))?;
-    write_frame(&mut stream, FILE_WRITE_REQ, &req)
-        .await
-        .map_err(|e| ComputerError::Vsock(format!("write FILE_WRITE_REQ: {e}")))?;
-
-    // Stream data in MAX_FRAME_SIZE chunks.
-    for chunk in data.chunks(MAX_FRAME_SIZE) {
-        write_frame(&mut stream, FILE_DATA, chunk)
-            .await
-            .map_err(|e| ComputerError::Vsock(format!("write FILE_DATA: {e}")))?;
-    }
-    write_frame(&mut stream, FILE_DONE, &[])
-        .await
-        .map_err(|e| ComputerError::Vsock(format!("write FILE_DONE: {e}")))?;
-
-    // Read the agent's response.
-    let (resp_type, payload) = read_frame(&mut stream)
-        .await
-        .map_err(|e| ComputerError::Vsock(format!("read write response: {e}")))?;
-
-    match resp_type {
-        FILE_ACK => Ok(()),
-        FILE_ERR => Err(decode_file_err(&payload)),
-        other => Err(ComputerError::Vsock(format!(
-            "file write: unexpected response type 0x{other:02x}"
-        ))),
-    }
-}
-
-/// Read the file at `path` inside the sandbox and return its contents.
+/// Read the file at `path` inside the sandbox (convenience wrapper over streaming).
+#[cfg(test)]
 pub(super) async fn read_file(vsock: &dyn Vsock, path: &str) -> Result<Vec<u8>> {
-    tokio::time::timeout(FILE_IO_TIMEOUT, read_file_inner(vsock, path))
-        .await
-        .map_err(|_| ComputerError::Vsock("file read: timed out".into()))?
-}
-
-async fn read_file_inner(vsock: &dyn Vsock, path: &str) -> Result<Vec<u8>> {
-    let mut stream = connect_to_port(vsock, FILE_PORT).await?;
-
-    let req = serde_json::to_vec(&ReadReq { path })
-        .map_err(|e| ComputerError::Vsock(format!("serialize ReadReq: {e}")))?;
-    write_frame(&mut stream, FILE_READ_REQ, &req)
-        .await
-        .map_err(|e| ComputerError::Vsock(format!("write FILE_READ_REQ: {e}")))?;
-
-    // Collect FILE_DATA chunks until FILE_DONE or FILE_ERR.
-    let mut buf = Vec::new();
-    loop {
-        let (frame_type, payload) = read_frame(&mut stream)
-            .await
-            .map_err(|e| ComputerError::Vsock(format!("read file data: {e}")))?;
-        match frame_type {
-            FILE_DATA => {
-                buf.extend_from_slice(&payload);
-                if buf.len() > MAX_FILE_SIZE {
-                    return Err(ComputerError::Vsock(format!(
-                        "file too large (>{MAX_FILE_SIZE} bytes)"
-                    )));
-                }
-            }
-            FILE_DONE => return Ok(buf),
-            FILE_ERR => return Err(decode_file_err(&payload)),
-            other => {
-                return Err(ComputerError::Vsock(format!(
-                    "file read: unexpected frame type 0x{other:02x}"
-                )));
-            }
-        }
+    let mut reader = open_read_file(vsock, path).await?;
+    let mut out = Vec::new();
+    while let Some(chunk) = reader.next_chunk().await? {
+        out.extend_from_slice(&chunk);
     }
+    Ok(out)
 }
 
 /// Map a `FILE_ERR` payload onto a typed error.
@@ -156,6 +247,11 @@ fn decode_file_err(payload: &[u8]) -> ComputerError {
         ComputerError::NotADirectory(path.to_owned())
     } else if let Some(path) = text.strip_prefix(proto::ERR_NOT_EMPTY) {
         ComputerError::DirectoryNotEmpty(path.to_owned())
+    } else if let Some(detail) = text
+        .strip_prefix(proto::ERR_INVALID_INPUT)
+        .or_else(|| text.strip_prefix(proto::ERR_FILE_TOO_LARGE))
+    {
+        ComputerError::Config(detail.to_owned())
     } else {
         ComputerError::Vsock(text)
     }
@@ -552,6 +648,14 @@ mod tests {
             decode_file_err(b"ENOTEMPTY: /a/dir"),
             ComputerError::DirectoryNotEmpty(p) if p == "/a/dir"
         ));
+        assert!(matches!(
+            decode_file_err(b"EINVAL: /dev/zero: not a regular file"),
+            ComputerError::Config(m) if m == "/dev/zero: not a regular file"
+        ));
+        assert!(matches!(
+            decode_file_err(b"EFBIG: /tmp/big exceeds limit"),
+            ComputerError::Config(m) if m == "/tmp/big exceeds limit"
+        ));
         // Old-agent / free-form errors stay vsock errors.
         assert!(matches!(
             decode_file_err(b"read file: boom"),
@@ -698,5 +802,66 @@ mod tests {
 
         let err = watch_dir(&vsock, "/missing", false).await.unwrap_err();
         assert!(matches!(err, ComputerError::PathNotFound(p) if p == "/missing"));
+    }
+
+    #[tokio::test]
+    async fn streaming_reader_and_writer_bound_chunks_to_64_kib_and_forward_zero_mode() {
+        let payload: Vec<u8> = (0..(FILE_STREAM_CHUNK_SIZE * 2 + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected_write = payload.clone();
+        let (_dir, write_vsock) = mock_vsock_server(move |mut stream| async move {
+            let (ty, req_bytes) = async_read_frame(&mut stream).await.unwrap();
+            assert_eq!(ty, FILE_WRITE_REQ);
+            let parsed: serde_json::Value = serde_json::from_slice(&req_bytes).unwrap();
+            assert_eq!(parsed["path"], "/tmp/stream.bin");
+            assert_eq!(parsed["mode"], 0);
+
+            let mut received = Vec::new();
+            loop {
+                let (ty, chunk) = async_read_frame(&mut stream).await.unwrap();
+                match ty {
+                    FILE_DATA => {
+                        assert!(chunk.len() <= FILE_STREAM_CHUNK_SIZE);
+                        received.extend_from_slice(&chunk);
+                    }
+                    FILE_DONE => break,
+                    other => panic!("unexpected write frame 0x{other:02x}"),
+                }
+            }
+            assert_eq!(received, expected_write);
+            async_write_frame(&mut stream, FILE_ACK, &[]).await.unwrap();
+        })
+        .await;
+
+        let mut writer = open_write_file(&write_vsock, "/tmp/stream.bin", 0)
+            .await
+            .unwrap();
+        writer.write_chunk(&payload).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let expected_read = payload.clone();
+        let (_dir2, read_vsock) = mock_vsock_server(move |mut stream| async move {
+            let (ty, _) = async_read_frame(&mut stream).await.unwrap();
+            assert_eq!(ty, FILE_READ_REQ);
+            // Even when the peer sends an oversized single frame, FileReader splits to <= 64 KiB.
+            async_write_frame(&mut stream, FILE_DATA, &expected_read)
+                .await
+                .unwrap();
+            async_write_frame(&mut stream, FILE_DONE, &[])
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let mut reader = open_read_file(&read_vsock, "/tmp/stream.bin")
+            .await
+            .unwrap();
+        let mut reassembled = Vec::new();
+        while let Some(chunk) = reader.next_chunk().await.unwrap() {
+            assert!(chunk.len() <= FILE_STREAM_CHUNK_SIZE);
+            reassembled.extend_from_slice(&chunk);
+        }
+        assert_eq!(reassembled, payload);
     }
 }

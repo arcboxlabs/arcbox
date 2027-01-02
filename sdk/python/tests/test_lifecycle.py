@@ -26,13 +26,14 @@ from arcbox import (
     AsyncSandbox,
     Connection,
     LocationCapability,
+    NetworkSpec,
     Sandbox,
 )
 from arcbox._async._client import AsyncConnectClient
 from arcbox._envelope import FLAG_END_STREAM, encode_envelope
 from arcbox._gen import sandbox_pb2
 from arcbox._sync._client import ConnectClient
-from arcbox.errors import ConnectionFailedError, ConnectionLostError
+from arcbox.errors import ConnectionFailedError, ConnectionLostError, InvalidArgumentError
 
 if TYPE_CHECKING:
     from google.protobuf.message import Message
@@ -328,6 +329,60 @@ class TestCreateRunLocation:
             sandbox_pb2.RUN_LOCATION_NESTED,
             sandbox_pb2.RUN_LOCATION_HOST,
         ]
+
+
+class TestCreateNetworkEgress:
+    def test_leaves_network_absent_when_unset(self) -> None:
+        probe = CreateProbe()
+        http = httpx.Client(transport=httpx.MockTransport(probe), base_url="http://arcbox")
+        ArcBox(Connection(http_client=http)).create(wait_until_ready=False)
+        assert not probe.requests[0].HasField("network")
+
+    def test_serializes_flat_and_spec_egress_options(self) -> None:
+        probe = CreateProbe()
+        http = httpx.Client(transport=httpx.MockTransport(probe), base_url="http://arcbox")
+        box = ArcBox(Connection(http_client=http))
+        box.create(
+            wait_until_ready=False,
+            allow_host_ports=[8080, 5432],
+            allow_host=True,
+            allow_local_network=True,
+        )
+        box.create(
+            wait_until_ready=False,
+            network=NetworkSpec(
+                enabled=True,
+                allow_host_ports=(3000,),
+                allow_local_network=True,
+            ),
+        )
+        box.create(wait_until_ready=False, network=False)
+
+        net0 = probe.requests[0].network
+        assert net0.mode == sandbox_pb2.NETWORK_MODE_ENABLED
+        assert list(net0.allow_host_ports) == [8080, 5432]
+        assert net0.allow_host is True
+        assert net0.allow_local_network is True
+
+        net1 = probe.requests[1].network
+        assert net1.mode == sandbox_pb2.NETWORK_MODE_ENABLED
+        assert list(net1.allow_host_ports) == [3000]
+        assert net1.allow_host is False
+        assert net1.allow_local_network is True
+
+        assert probe.requests[2].network.mode == sandbox_pb2.NETWORK_MODE_NONE
+
+    def test_rejects_conflicting_disabled_network_and_bad_ports(self) -> None:
+        probe = CreateProbe()
+        http = httpx.Client(transport=httpx.MockTransport(probe), base_url="http://arcbox")
+        box = ArcBox(Connection(http_client=http))
+        with pytest.raises(InvalidArgumentError):
+            box.create(wait_until_ready=False, network=False, allow_host=True)
+        with pytest.raises(InvalidArgumentError):
+            box.create(wait_until_ready=False, allow_host_ports=[0])
+        with pytest.raises(InvalidArgumentError):
+            box.create(wait_until_ready=False, allow_host_ports=[70000])
+        assert probe.requests == []
 
 
 @pytest.mark.anyio

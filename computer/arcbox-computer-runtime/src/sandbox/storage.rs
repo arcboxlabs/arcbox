@@ -91,8 +91,7 @@ impl RetainedArtifacts {
         let checkpoint = self
             .pause_snapshot_id
             .as_deref()
-            .map(checkpoint_paths)
-            .unwrap_or_default();
+            .map_or_default(checkpoint_paths);
         checkpoint
             .iter()
             .chain(&self.live_overlay)

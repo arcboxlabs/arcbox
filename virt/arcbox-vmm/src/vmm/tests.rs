@@ -5,8 +5,17 @@ fn test_vmm_creation() {
         guest_cid: Some(3),
         ..Default::default()
     };
-    let vmm = Vmm::new(config).unwrap();
+    let mut vmm = Vmm::new(config).unwrap();
     assert_eq!(vmm.state(), VmmState::Created);
+    assert!(!vmm.compact_network_pool());
+    assert_eq!(vmm.egress_policy(), &arcbox_net::EgressPolicy::Permissive);
+    vmm.set_compact_network_pool(true);
+    vmm.set_egress_policy(arcbox_net::EgressPolicy::sandbox_restricted());
+    assert!(vmm.compact_network_pool());
+    assert_eq!(
+        vmm.egress_policy(),
+        &arcbox_net::EgressPolicy::sandbox_restricted()
+    );
 }
 
 #[test]

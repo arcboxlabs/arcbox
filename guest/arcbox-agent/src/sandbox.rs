@@ -12,18 +12,111 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use arcbox_computer_runtime::agent::VmProtoAgentFactory;
-use arcbox_computer_runtime::{ComputerManager, NodeEnvironment, RootfsBuilder, RootfsPaths};
+use arcbox_computer_runtime::{
+    ComputerError, ComputerManager, ConfiguredNodeEnvironment, NodeEnvironment, RootfsBuilder,
+    RootfsPaths, SandboxEgressContext, SandboxEgressPolicy, SandboxNetworkPolicyHook,
+};
 use arcbox_connect::v1::{SandboxCleanupTicket, SandboxPortProtocol};
 use arcbox_constants::dns::Domain;
 use arcbox_fc_driver::{FcDriver, FcDriverConfig};
 use arcbox_sandbox_service::docker::DockerEngine;
 use arcbox_sandbox_service::{ImageOrigin, SandboxError, SandboxHooks};
 use arcbox_snapshot::snapshot_cow::{BlockTools, BusyboxBlockTools, CowManager, CowOptions};
-use arcbox_tap_net::{IptablesLegacy, TapNetwork};
+use arcbox_tap_net::{IptablesLegacy, TapEgressPolicy, TapNetwork};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 pub use arcbox_sandbox_service::SandboxService;
+
+/// Bundled sandbox service and underlying TAP network manager.
+pub struct SandboxRuntime {
+    pub service: Arc<SandboxService>,
+    #[allow(
+        dead_code,
+        reason = "retained alongside the service for diagnostics and tests"
+    )]
+    pub network: Arc<TapNetwork>,
+}
+
+/// Maps a protobuf [`arcbox_connect::sandbox_v1::NetworkSpec`] onto a [`TapEgressPolicy`].
+#[allow(
+    dead_code,
+    reason = "helper exercised by unit tests and protocol translation checks"
+)]
+pub fn policy_from_network_spec(
+    spec: Option<&arcbox_connect::sandbox_v1::NetworkSpec>,
+) -> TapEgressPolicy {
+    use arcbox_connect::sandbox_v1::NetworkMode;
+    let Some(spec) = spec else {
+        return TapEgressPolicy::sandbox_restricted();
+    };
+    if matches!(spec.mode.as_known().unwrap_or_default(), NetworkMode::None) {
+        return TapEgressPolicy::Disabled;
+    }
+    let ports = spec
+        .allow_host_ports
+        .iter()
+        .filter_map(|&p| u16::try_from(p).ok().filter(|&p| p > 0));
+    TapEgressPolicy::sandbox_restricted()
+        .with_allow_host(spec.allow_host)
+        .with_allow_host_ports(ports)
+        .with_allow_local_network(spec.allow_local_network)
+}
+
+/// Maps a runtime [`SandboxEgressPolicy`] onto a [`TapEgressPolicy`] (`V-05`).
+#[must_use]
+pub fn to_tap_egress_policy(policy: &SandboxEgressPolicy) -> TapEgressPolicy {
+    match policy {
+        SandboxEgressPolicy::Disabled => TapEgressPolicy::Disabled,
+        SandboxEgressPolicy::Restricted {
+            allow_host,
+            allow_host_ports,
+            allow_local_network,
+        } => TapEgressPolicy::sandbox_restricted()
+            .with_allow_host(*allow_host)
+            .with_allow_host_ports(allow_host_ports.iter().copied())
+            .with_allow_local_network(*allow_local_network),
+    }
+}
+
+struct TapEgressHook {
+    network: Arc<TapNetwork>,
+}
+
+impl TapEgressHook {
+    const fn new(network: Arc<TapNetwork>) -> Self {
+        Self { network }
+    }
+}
+
+#[async_trait]
+impl SandboxNetworkPolicyHook for TapEgressHook {
+    async fn prepare_egress_policy(
+        &self,
+        sandbox_id: &str,
+        _lease: Option<&arcbox_vm_driver::net::NetworkLease>,
+        policy: &SandboxEgressPolicy,
+    ) -> arcbox_computer_runtime::Result<()> {
+        self.network
+            .set_vm_egress_policy(sandbox_id, to_tap_egress_policy(policy))
+            .map_err(|error| ComputerError::Network(error.to_string()))
+    }
+
+    async fn apply_egress_policy(
+        &self,
+        ctx: &SandboxEgressContext,
+    ) -> arcbox_computer_runtime::Result<()> {
+        self.network
+            .set_vm_egress_policy(&ctx.sandbox_id, to_tap_egress_policy(&ctx.policy))
+            .map_err(|error| ComputerError::Network(error.to_string()))
+    }
+
+    async fn remove_egress_policy(&self, sandbox_id: &str) -> arcbox_computer_runtime::Result<()> {
+        self.network
+            .clear_vm_egress_policy(sandbox_id)
+            .map_err(|error| ComputerError::Network(error.to_string()))
+    }
+}
 
 use crate::config::GuestConfig;
 use port_forward::{PortForwardManager, Protocol};
@@ -110,51 +203,72 @@ pub fn rootfs_builder(block_tools: Arc<dyn BlockTools>) -> RootfsBuilder {
 ///   sandbox speaks;
 /// - the copy-on-write rootfs manager over the data dir, `block_tools`, and
 ///   the runtime half's `dmsetup` search list.
+#[allow(
+    dead_code,
+    reason = "public library entry point for examples and integration tests"
+)]
 pub fn node_environment(
     config: &GuestConfig,
     block_tools: Arc<dyn BlockTools>,
-) -> anyhow::Result<NodeEnvironment> {
+) -> anyhow::Result<ConfiguredNodeEnvironment> {
+    node_environment_with_network(config, block_tools).map(|(env, _)| env)
+}
+
+fn node_environment_with_network(
+    config: &GuestConfig,
+    block_tools: Arc<dyn BlockTools>,
+) -> anyhow::Result<(ConfiguredNodeEnvironment, Arc<TapNetwork>)> {
     let runtime = &config.runtime;
     let data_dir = std::path::Path::new(&runtime.firecracker.data_dir);
-    let network = TapNetwork::with_quarantine_dir(
+    let network = Arc::new(TapNetwork::with_quarantine_dir(
         &runtime.network.cidr,
         &runtime.network.gateway,
         runtime.network.dns.clone(),
         data_dir.join("sandbox-network-quarantine"),
         config.adapters.sandbox_datapath,
         Arc::new(IptablesLegacy::default()),
-    )?;
+    )?);
     let mut cow_options = CowOptions::new(data_dir);
     cow_options.block_tools = block_tools;
     if let Some(candidates) = &runtime.firecracker.dmsetup_candidates {
         cow_options.dmsetup_candidates = candidates.iter().map(std::path::PathBuf::from).collect();
     }
-    Ok(NodeEnvironment {
+    let hook = Arc::new(TapEgressHook::new(Arc::clone(&network)));
+    let environment = NodeEnvironment {
         driver: Arc::new(FcDriver::new(FcDriverConfig::from(&config.adapters))),
-        network: Arc::new(network),
+        network: Arc::clone(&network) as _,
         agent: Arc::new(VmProtoAgentFactory::default()),
         cow_manager: Arc::new(CowManager::new(cow_options)?),
-    })
+    }
+    .with_egress_hook(hook);
+    Ok((environment, network))
 }
 
-/// The nested location's Sandbox API over `config`, publishing names in
-/// `dns`.
+/// The nested location's Sandbox API over `config`, publishing names in `dns`.
+#[allow(
+    dead_code,
+    reason = "public library entry point for examples and integration tests"
+)]
 pub fn new_service(
     config: GuestConfig,
     dns: Arc<crate::dns_server::GuestDnsServer>,
 ) -> anyhow::Result<Arc<SandboxService>> {
+    new_runtime(config, dns).map(|rt| rt.service)
+}
+
+/// Like [`new_service`], also returning the underlying [`TapNetwork`] handle.
+pub fn new_runtime(
+    config: GuestConfig,
+    dns: Arc<crate::dns_server::GuestDnsServer>,
+) -> anyhow::Result<SandboxRuntime> {
     let default_rootfs = config.runtime.defaults.rootfs.clone();
-    // The rootfs builder shares the environment's block tooling so both
-    // mount through the same busybox.
     let block_tools = block_tools();
     let rootfs = rootfs_builder(Arc::clone(&block_tools));
-    let environment = node_environment(&config, block_tools)?;
-    // `into_shared` starts the lifecycle monitor driving the idle/TTL
-    // expiry timers (CORE-21/60).
+    let (environment, network) = node_environment_with_network(&config, block_tools)?;
     let manager = ComputerManager::new(config.runtime, environment)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .into_shared();
-    Ok(SandboxService::new(
+    let service = SandboxService::new(
         manager,
         rootfs,
         default_rootfs,
@@ -162,7 +276,8 @@ pub fn new_service(
             dns,
             docker: DockerEngine::new(arcbox_constants::paths::DOCKER_API_UNIX_SOCKET),
         }),
-    ))
+    );
+    Ok(SandboxRuntime { service, network })
 }
 
 /// The System VM's half of the Sandbox API.
@@ -285,5 +400,88 @@ impl SandboxHooks for GuestHooks {
         port_forward::remove_orphan_rules_for(ip, &ticket.token)
             .await
             .map_err(internal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcbox_connect::sandbox_v1::{NetworkMode, NetworkSpec};
+
+    #[test]
+    fn network_spec_maps_cleanly_to_tap_egress_policy() {
+        assert_eq!(
+            policy_from_network_spec(None),
+            TapEgressPolicy::sandbox_restricted()
+        );
+        assert_eq!(
+            policy_from_network_spec(Some(&NetworkSpec {
+                mode: NetworkMode::None.into(),
+                allow_host: true,
+                ..Default::default()
+            })),
+            TapEgressPolicy::Disabled
+        );
+        assert_eq!(
+            policy_from_network_spec(Some(&NetworkSpec {
+                mode: NetworkMode::Unspecified.into(),
+                allow_host: false,
+                allow_host_ports: vec![0, 3000, 8080, 70_000],
+                allow_local_network: true,
+                ..Default::default()
+            })),
+            TapEgressPolicy::sandbox_restricted()
+                .with_allow_host_ports([3000, 8080])
+                .with_allow_local_network(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn tap_egress_hook_applies_and_clears_policy_across_lifecycle_callbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = Arc::new(
+            TapNetwork::with_quarantine_dir(
+                "172.20.0.0/16",
+                "172.20.0.1",
+                vec!["1.1.1.1".into()],
+                dir.path().join("quarantine"),
+                arcbox_tap_net::Datapath::default(),
+                Arc::new(IptablesLegacy::default()),
+            )
+            .unwrap(),
+        );
+        let hook = TapEgressHook::new(Arc::clone(&network));
+
+        let custom = SandboxEgressPolicy::Restricted {
+            allow_host: true,
+            allow_host_ports: BTreeSet::from([3000, 8080]),
+            allow_local_network: true,
+        };
+        hook.prepare_egress_policy("sbx-1", None, &custom)
+            .await
+            .unwrap();
+        assert_eq!(
+            network.vm_egress_policy("sbx-1"),
+            TapEgressPolicy::sandbox_restricted()
+                .with_allow_host(true)
+                .with_allow_host_ports([3000, 8080])
+                .with_allow_local_network(true)
+        );
+
+        hook.apply_egress_policy(&SandboxEgressContext {
+            sandbox_id: "sbx-1".into(),
+            lease: None,
+            nic: None,
+            policy: SandboxEgressPolicy::Disabled,
+        })
+        .await
+        .unwrap();
+        assert_eq!(network.vm_egress_policy("sbx-1"), TapEgressPolicy::Disabled);
+
+        hook.remove_egress_policy("sbx-1").await.unwrap();
+        assert_eq!(
+            network.vm_egress_policy("sbx-1"),
+            TapEgressPolicy::sandbox_restricted()
+        );
     }
 }

@@ -42,6 +42,9 @@
 //! [logging]
 //! level = "info"
 //!
+//! [tls]
+//! # enabled = true     # false: disable macOS Keychain local CA setup and container CA injection
+//!
 //! [qemu]
 //! # path = "/opt/qemu/bin/qemu-system-aarch64"  # emulator for Apple silicon Macs without hardware virtualization
 //! ```
@@ -88,6 +91,8 @@ pub struct Config {
     pub qemu: crate::qemu::QemuConfig,
     /// Host sandbox location configuration (ADR 0011).
     pub sandbox: SandboxConfig,
+    /// Local `.local` HTTPS and container CA injection configuration.
+    pub tls: TlsConfig,
 }
 
 impl Default for Config {
@@ -113,6 +118,7 @@ impl Config {
             storage: StorageConfig::default(),
             qemu: crate::qemu::QemuConfig::default(),
             sandbox: SandboxConfig::default(),
+            tls: TlsConfig::default(),
         }
     }
 
@@ -246,10 +252,18 @@ impl Config {
         self.run_dir().join(arcbox_constants::paths::host::QEMU_RUN)
     }
 
-    /// Returns the path to the log directory (`log/`).
+    /// Returns the path to the host log directory (`log/`), where `daemon.log` lives.
     #[must_use]
     pub fn log_dir(&self) -> PathBuf {
         self.data_dir.join(arcbox_constants::paths::host::LOG)
+    }
+
+    /// Returns the path to the isolated System VM guest log directory
+    /// (`share/system/log/`), where `arcbox-agent` writes `agent.log`.
+    #[must_use]
+    pub fn system_guest_log_dir(&self) -> PathBuf {
+        arcbox_constants::paths::share_system_dir(&self.data_dir)
+            .join(arcbox_constants::paths::guest::LOG)
     }
 
     /// Returns the path to the persistent Docker data image (`data/docker.img`).
@@ -632,6 +646,26 @@ impl Default for SandboxConfig {
     }
 }
 
+/// Local `.local` HTTPS and container CA injection configuration (`[tls]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// Whether the daemon prepares a per-profile `.local` CA in the macOS
+    /// Keychain, reconciles guest trust, signs `.local` leaf CSRs, and
+    /// injects the public CA into container trust bundles (default `true`).
+    ///
+    /// Set `false` (or `ARCBOX_TLS_ENABLED=false`) on headless macOS hosts
+    /// where the login Keychain stays locked and managed `.local` HTTPS is
+    /// not needed.
+    pub enabled: bool,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Storage configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -711,6 +745,7 @@ mod tests {
         assert!(config.vm.memory_mb <= 16384);
         assert_eq!(config.machine.disk_gb, 50);
         assert!(config.docker.enabled);
+        assert!(config.tls.enabled);
         assert_eq!(config.container.cidr.to_string(), "172.16.0.0/12");
         assert_eq!(
             config.container.guest_docker_vsock_port,
@@ -914,6 +949,30 @@ registry-mirrors = ["https://ignored.example.com"]
                 .extract()?;
             assert_eq!(config.sandbox.backend, arcbox_vmm::VmBackend::Vz);
             assert!(!config.sandbox.enabled);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err, reason = "figment::Jail closure signature")]
+    fn tls_enabled_defaults_to_true_and_parses_from_toml_and_env() {
+        assert!(Config::default().tls.enabled);
+
+        let from_toml: Config = Figment::new()
+            .merge(Serialized::defaults(Config::default()))
+            .merge(Toml::string("[tls]\nenabled = false"))
+            .extract()
+            .expect("valid tls config");
+        assert!(!from_toml.tls.enabled);
+
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("ARCBOX_TLS_ENABLED", "false");
+            let config: Config = Figment::new()
+                .merge(Serialized::defaults(Config::default()))
+                .merge(Toml::string("[tls]\nenabled = true"))
+                .merge(Env::prefixed("ARCBOX_").split("_"))
+                .extract()?;
+            assert!(!config.tls.enabled);
             Ok(())
         });
     }

@@ -78,7 +78,7 @@ const AGENT_RESTART_ERROR: &str = "sandbox runtime was cleaned after agent resta
 /// dm/CoW names, and runtime dir are keyed by `pool-<uuid>`, so the
 /// startup sweep recognizes and reclaims orphaned slots like any other
 /// journaled sandbox.
-pub(super) const POOL_SLOT_PREFIX: &str = "pool-";
+pub const POOL_SLOT_PREFIX: &str = "pool-";
 
 /// Plain serializable mirror of [`CowHandle`].
 ///
@@ -1222,6 +1222,30 @@ const fn phase_of(state: ComputerState) -> PersistPhase {
         ComputerState::Paused | ComputerState::Pausing => PersistPhase::Paused,
         ComputerState::Stopped | ComputerState::Stopping => PersistPhase::Stopped,
         _ => PersistPhase::Failed,
+    }
+}
+
+/// Best-effort re-application of per-sandbox egress policies for adopted live VMs (`V-05`).
+pub(super) async fn reapply_adopted_egress(
+    recovered: &[RecoveredComputer],
+    services: &crate::lifecycle::flows::ComputerServices,
+) {
+    for entry in recovered.iter().filter(|e| e.runtime.handle.is_some()) {
+        let policy = entry.runtime.spec.network.egress_policy();
+        let lease = entry.runtime.network.as_ref();
+        if let Err(error) = services
+            .prepare_egress(&entry.runtime.id, lease, &policy)
+            .await
+        {
+            warn!(sandbox_id = %entry.runtime.id, %error, "failed to prepare adopted egress policy");
+            continue;
+        }
+        if let Err(error) = services
+            .apply_egress(&entry.runtime.id, lease, None, &policy)
+            .await
+        {
+            warn!(sandbox_id = %entry.runtime.id, %error, "failed to apply adopted egress policy");
+        }
     }
 }
 

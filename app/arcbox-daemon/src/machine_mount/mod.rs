@@ -120,7 +120,7 @@ async fn sync(runtime: &Arc<Runtime>, root: &Path, name: &str) {
     match runtime.machine_manager().get(name) {
         Some(machine) if exports_its_root(&machine) => {
             if let Err(e) = mount_machine(runtime, root, &machine).await {
-                warn!(machine = name, error = %e, "could not mount the machine's root on the host");
+                warn!(machine = name, error = %format!("{e:#}"), "could not mount the machine's root on the host");
             }
         }
         _ => unmount_machine(name).await,

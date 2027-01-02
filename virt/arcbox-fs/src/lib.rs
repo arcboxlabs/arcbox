@@ -131,6 +131,8 @@ pub struct FsConfig {
     /// Negative lookup cache TTL (seconds). Caches ENOENT results to avoid
     /// repeated stat() calls for non-existent paths.
     pub negative_cache_ttl: u64,
+    /// Enforce host-side read-only mode, rejecting all mutating operations with `EROFS`.
+    pub read_only: bool,
 }
 
 impl Default for FsConfig {
@@ -146,6 +148,7 @@ impl Default for FsConfig {
             },
             cache_timeout: 10,
             negative_cache_ttl: 5,
+            read_only: false,
         }
     }
 }
@@ -188,5 +191,6 @@ mod tests {
             Duration::from_secs(10)
         );
         assert_eq!(config.cache_profile.attr_timeout(), Duration::from_secs(10));
+        assert!(!config.read_only);
     }
 }

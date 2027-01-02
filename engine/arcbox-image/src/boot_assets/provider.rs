@@ -393,7 +393,13 @@ impl BootAssetProvider {
     /// is malformed, or `Err` on network/parse failure.
     pub async fn fetch_latest_version(&self) -> Result<Option<String>> {
         let url = format!("{}/latest.json", self.config.cdn_base_url);
-        let resp = reqwest::get(&url)
+        let client = crate::remote_image::shared_http_client()?;
+        let resp = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(
+                crate::remote_image::METADATA_REQUEST_TIMEOUT_SECS,
+            ))
+            .send()
             .await
             .map_err(|e| ImageError::config(format!("failed to fetch latest version: {e}")))?;
         let body: serde_json::Value = resp

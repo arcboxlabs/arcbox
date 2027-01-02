@@ -80,7 +80,10 @@ pub use arcbox_snapshot::{snapshot, snapshot_cow, template_catalog};
 
 pub use agent::{ExecInputMsg, ExitStatus, OutputChunk, PortWait, StartCommand};
 pub use config::{ComputerConfig, DefaultVmConfig, GrpcConfig, NetworkConfig, RuntimeConfig};
-pub use environment::{CheckpointGate, NodeEnvironment, Placement, RunLocation};
+pub use environment::{
+    CheckpointGate, ConfiguredNodeEnvironment, EgressHook, NodeEnvironment, Placement, RunLocation,
+    SandboxEgressContext, SandboxNetworkPolicyHook,
+};
 pub use error::{ComputerError, Result};
 pub use rootfs::{
     ROOTFS_CAPACITY_GRANULARITY, RootfsBuilder, RootfsPaths, RootfsSource, RootfsSpec,
@@ -91,7 +94,7 @@ pub use sandbox::{
     CheckpointInfo, CheckpointSummary, ComputerCapabilities, ComputerEvent, ComputerId,
     ComputerInfo, ComputerManager, ComputerMountSpec, ComputerNetworkIdentity, ComputerNetworkInfo,
     ComputerNetworkSpec, ComputerSpec, ComputerState, ComputerSummary, IdleAction, LifecycleUpdate,
-    RestoreComputerSpec, TemplateWarmRef,
+    RestoreComputerSpec, SandboxEgressPolicy, TemplateWarmRef,
 };
 pub use sandbox::{
     ExecutionChannel, ExecutionOutput, ExecutionSnapshot, ExecutionSpec, StdinState,

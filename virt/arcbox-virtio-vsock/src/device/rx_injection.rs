@@ -22,8 +22,9 @@ impl VirtioVsock {
     // Requires `bind_ctx` and `bind_connections` to have been called.
 
     /// Drives one round of vsock RX/TX maintenance:
-    /// 1. Peek every connected host fd; on data → enqueue RW; on EOF →
-    ///    enqueue RST.
+    /// 1. Peek every connected host fd whose host send side is still open;
+    ///    on data → enqueue RW; on EOF → enqueue `OP_SHUTDOWN(F_SEND)` so
+    ///    guest→host data and FIN can still drain cleanly.
     /// 2. Pop entries from the backend RX queue, build vsock packets
     ///    (REQUEST/RESPONSE/RW/SHUTDOWN/CREDIT_*), and write them into
     ///    available guest RX descriptors via `write_to_rx_descriptor`.
@@ -65,13 +66,11 @@ impl VirtioVsock {
             return RxRound::default();
         };
         let mem_arc = ctx.mem.clone();
-        let gpa_base_usize = mem_arc.gpa_base();
-        let mem_len = mem_arc.len();
 
         let mut injected = false;
 
         // ------------------------------------------------------------------
-        // Phase 1: peek every connected fd → enqueue RW or RST
+        // Phase 1: peek every connected fd → enqueue RW or SHUTDOWN(F_SEND)
         // ------------------------------------------------------------------
         {
             let connected_fds = conns
@@ -79,12 +78,12 @@ impl VirtioVsock {
                 .map(|mgr| mgr.connected_fds())
                 .unwrap_or_default();
 
-            // Log at INFO once per unique count change to avoid spam.
+            // Log at DEBUG once per unique count change to avoid per-poll spam.
             static LAST_COUNT: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
             let count = connected_fds.len();
             if count != LAST_COUNT.swap(count, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!("vsock Phase 1: {} connected fds", count);
+                tracing::debug!("vsock Phase 1: {} connected fds", count);
             }
 
             for (conn_id, fd) in &connected_fds {
@@ -111,12 +110,12 @@ impl VirtioVsock {
                     }
                 } else if n == 0 {
                     tracing::debug!(
-                        "vsock Phase 1: EOF on fd {} for {:?} — enqueue RST",
+                        "vsock Phase 1: EOF on fd {} for {:?} — enqueue SHUTDOWN(F_SEND)",
                         fd,
                         conn_id,
                     );
                     if let Ok(mut mgr) = conns.lock() {
-                        mgr.enqueue_reset(*conn_id);
+                        mgr.enqueue_shutdown_send(*conn_id);
                     }
                 }
                 // n < 0 with EAGAIN/EWOULDBLOCK = no data, skip.
@@ -132,38 +131,24 @@ impl VirtioVsock {
                 raise: injected,
             };
         }
-        let Some(rx_desc) = (rx_qcfg.desc_addr as usize).checked_sub(gpa_base_usize) else {
+        let Ok(rx_avail_gpa) = usize::try_from(rx_qcfg.avail_addr) else {
             return RxRound {
                 wrote: false,
                 raise: injected,
             };
         };
-        let Some(rx_avail) = (rx_qcfg.avail_addr as usize).checked_sub(gpa_base_usize) else {
+        let Ok(rx_used_gpa) = usize::try_from(rx_qcfg.used_addr) else {
             return RxRound {
                 wrote: false,
                 raise: injected,
             };
         };
-        let Some(rx_used) = (rx_qcfg.used_addr as usize).checked_sub(gpa_base_usize) else {
-            return RxRound {
-                wrote: false,
-                raise: injected,
-            };
-        };
-        let q_size = rx_qcfg.size as usize;
-
-        // SAFETY: `mem_arc` was constructed from the VM-lifetime guest RAM
-        // mmap. The slice we derive is short-lived (dropped before phase 3
-        // re-derives its own slice) and used only by code that follows the
-        // VirtIO descriptor-ownership discipline.
-        let Some(guest_mem) = (unsafe { mem_arc.slice_mut(gpa_base_usize, mem_len) }) else {
-            return RxRound {
-                wrote: false,
-                raise: injected,
-            };
-        };
-
-        if rx_avail + 4 > guest_mem.len() {
+        if rx_qcfg.desc_addr < rx_qcfg.gpa_base
+            || rx_qcfg.avail_addr < rx_qcfg.gpa_base
+            || rx_qcfg.used_addr < rx_qcfg.gpa_base
+            || mem_arc.gpa_to_offset(rx_avail_gpa, 4).is_none()
+            || mem_arc.gpa_to_offset(rx_used_gpa, 4).is_none()
+        {
             return RxRound {
                 wrote: false,
                 raise: injected,
@@ -177,21 +162,45 @@ impl VirtioVsock {
         // next poll cycle drains the stalled entries.
         let mut rxq_starved = false;
         let mut wrote_any = false;
-        let used_at_start = u16::from_le_bytes([guest_mem[rx_used + 2], guest_mem[rx_used + 3]]);
+        let used_at_start = mem_arc.read_u16(rx_used_gpa + 2);
         loop {
-            let avail_idx =
-                u16::from_le_bytes([guest_mem[rx_avail + 2], guest_mem[rx_avail + 3]]) as usize;
-            let used_idx_off = rx_used + 2;
-            let used_idx =
-                u16::from_le_bytes([guest_mem[used_idx_off], guest_mem[used_idx_off + 1]]) as usize;
+            let avail_idx = mem_arc.read_u16(rx_avail_gpa + 2) as usize;
+            let used_idx = mem_arc.read_u16(rx_used_gpa + 2) as usize;
 
             if avail_idx == used_idx {
-                if let Ok(mgr) = conns.lock() {
-                    if !mgr.backend_rxq.is_empty() {
-                        rxq_starved = true;
+                let has_pending = conns
+                    .lock()
+                    .map(|mgr| mgr.has_pending_rx())
+                    .unwrap_or(false);
+                if has_pending {
+                    if event_idx {
+                        let mut rx_queue = arcbox_virtio_core::SplitQueue::from_borrowed(
+                            &mem_arc, 0, rx_qcfg, true,
+                        );
+                        rx_queue.set_last_avail_idx(used_idx as u16);
+                        if rx_queue.enable_notification() {
+                            // Guest posted RX buffers in the StoreLoad window; keep draining.
+                            continue;
+                        }
                     }
+                    rxq_starved = true;
                 }
                 break;
+            }
+
+            // Drain stateless control replies (e.g. OP_RST for unhandled guest
+            // OP_REQUEST or guest OP_SHUTDOWN(F_BOTH)) ahead of stream data.
+            if let Some(ctrl_hdr) = conns
+                .lock()
+                .ok()
+                .and_then(|mut mgr| mgr.pop_control_packet())
+            {
+                let packet = ctrl_hdr.to_bytes().to_vec();
+                if Self::write_to_rx_descriptor(&mem_arc, rx_qcfg, &packet).is_some() {
+                    injected = true;
+                    wrote_any = true;
+                }
+                continue;
             }
 
             let conn_id = {
@@ -206,14 +215,7 @@ impl VirtioVsock {
             // The packet built below must fit the buffer it lands in: the
             // guest drops one whose used length is shorter than its header
             // says, and never credits it back.
-            let rx_capacity = Self::next_rx_capacity(
-                guest_mem,
-                rx_desc,
-                rx_avail,
-                rx_used,
-                q_size,
-                gpa_base_usize,
-            );
+            let rx_capacity = Self::next_rx_capacity(&mem_arc, rx_qcfg);
 
             // Build the packet for this connection's highest-priority op.
             let packet = {
@@ -323,6 +325,7 @@ impl VirtioVsock {
                                         // header and a byte: leave the RW
                                         // queued for a usable one.
                                         conn.rx_queue.enqueue(RxOps::RW);
+                                        rxq_starved = true;
                                         continue;
                                     }
                                     let mut buf = vec![0u8; max_read];
@@ -338,18 +341,17 @@ impl VirtioVsock {
                                     };
                                     if n <= 0 {
                                         if n == 0 {
-                                            let mut hdr = VsockHeader::new(
-                                                VsockAddr::host(conn_id.host_port),
-                                                VsockAddr::new(conn.guest_cid, conn_id.guest_port),
-                                                VsockOp::Shutdown,
-                                            );
-                                            hdr.flags = 3; // RCV | SEND
-                                            hdr.buf_alloc = TX_BUFFER_SIZE;
-                                            hdr.fwd_cnt = conn.fwd_cnt.0;
-                                            hdr.to_bytes().to_vec()
-                                        } else {
-                                            continue; // EAGAIN
+                                            if !conn.host_no_send() {
+                                                conn.mark_host_no_send();
+                                                conn.rx_queue.enqueue(RxOps::SHUTDOWN_SEND);
+                                                if conn.peer_no_send() {
+                                                    conn.rx_queue.enqueue(RxOps::RESET);
+                                                }
+                                                mgr.backend_rxq.push_back(conn_id);
+                                            }
+                                            continue;
                                         }
+                                        continue; // EAGAIN
                                     } else {
                                         let data = &buf[..n as usize];
                                         let mut hdr = VsockHeader::new(
@@ -385,7 +387,7 @@ impl VirtioVsock {
                                         pkt.extend_from_slice(&hdr_bytes[..VsockHeader::SIZE]);
                                         pkt.extend_from_slice(data);
 
-                                        tracing::debug!(
+                                        tracing::trace!(
                                             "Vsock RX: OP_RW {} bytes guest_port={} host_port={} fwd_cnt={}",
                                             data.len(),
                                             conn_id.guest_port,
@@ -420,12 +422,38 @@ impl VirtioVsock {
                             );
                             hdr.buf_alloc = TX_BUFFER_SIZE;
                             hdr.fwd_cnt = conn.fwd_cnt.0;
-                            tracing::debug!(
+                            tracing::trace!(
                                 "Vsock RX: OP_CREDIT_REQUEST guest_port={} host_port={}",
                                 conn_id.guest_port,
                                 conn_id.host_port,
                             );
                             hdr.to_bytes().to_vec()
+                        }
+                        RxOps::SHUTDOWN_SEND => {
+                            if !conn.connect {
+                                let hdr = VsockHeader::new(
+                                    VsockAddr::host(conn_id.host_port),
+                                    VsockAddr::new(conn.guest_cid, conn_id.guest_port),
+                                    VsockOp::Rst,
+                                );
+                                mgr.remove(&conn_id);
+                                hdr.to_bytes().to_vec()
+                            } else {
+                                let mut hdr = VsockHeader::new(
+                                    VsockAddr::host(conn_id.host_port),
+                                    VsockAddr::new(conn.guest_cid, conn_id.guest_port),
+                                    VsockOp::Shutdown,
+                                );
+                                hdr.flags = crate::manager::VSOCK_SHUTDOWN_F_SEND;
+                                hdr.buf_alloc = TX_BUFFER_SIZE;
+                                hdr.fwd_cnt = conn.fwd_cnt.0;
+                                tracing::debug!(
+                                    "Vsock RX: OP_SHUTDOWN(F_SEND) guest_port={} host_port={}",
+                                    conn_id.guest_port,
+                                    conn_id.host_port,
+                                );
+                                hdr.to_bytes().to_vec()
+                            }
                         }
                         _ => continue,
                     }
@@ -433,36 +461,14 @@ impl VirtioVsock {
             };
 
             // Write the packet into an available RX descriptor.
-            let written = Self::write_to_rx_descriptor(
-                guest_mem,
-                rx_desc,
-                rx_avail,
-                rx_used,
-                q_size,
-                gpa_base_usize,
-                &packet,
-            );
+            let written = Self::write_to_rx_descriptor(&mem_arc, rx_qcfg, &packet);
 
-            if let Some(n) = written {
+            if written.is_some() {
                 // Consuming a chain advances the used ring — even a zero-length
                 // completion of an unusable chain — so the guest must be
                 // interrupted to reclaim the descriptor.
                 injected = true;
                 wrote_any = true;
-
-                // Fire injected_notify only when the packet actually landed:
-                // a REQUEST op unblocks a daemon-side connect waiting in
-                // `connect_vsock_hv`. A zero-length completion delivered
-                // nothing, so it must not signal delivery.
-                if n > 0 {
-                    if let Ok(mut mgr) = conns.lock() {
-                        if let Some(conn) = mgr.get_mut(&conn_id) {
-                            if let Some(tx) = conn.injected_notify.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                }
             }
 
             // If the connection still has pending ops, re-push it.
@@ -479,51 +485,60 @@ impl VirtioVsock {
             injected = true;
         }
         if event_idx {
-            let used_now = u16::from_le_bytes([guest_mem[rx_used + 2], guest_mem[rx_used + 3]]);
-            injected = wrote_any
-                && Self::rx_notify_needed(
-                    guest_mem,
-                    rx_desc,
-                    rx_avail,
-                    rx_used,
-                    q_size,
-                    gpa_base_usize,
-                    used_at_start,
-                    used_now,
-                );
+            let mut rx_queue =
+                arcbox_virtio_core::SplitQueue::from_borrowed(&mem_arc, 0, rx_qcfg, true);
+            if rxq_starved {
+                // Ensure `avail_event` requests a guest kick on the next RX buffer
+                // post (including when `max_read == 0` left an unconsumable head
+                // descriptor in the ring). If the guest raced a new buffer in,
+                // ring the doorbell so the 0 Hz worker comes right back.
+                let avail_now = mem_arc.read_u16(rx_avail_gpa + 2);
+                rx_queue.set_last_avail_idx(avail_now);
+                if rx_queue.enable_notification()
+                    && let Ok(mgr) = conns.lock()
+                {
+                    mgr.wake();
+                }
+            } else {
+                // Keep unnecessary Queue 0 kicks suppressed while buffers remain.
+                rx_queue.write_avail_event_current();
+            }
+            let used_now = mem_arc.read_u16(rx_used_gpa + 2);
+            injected =
+                wrote_any && Self::rx_notify_needed(&mem_arc, rx_qcfg, used_at_start, used_now);
         }
-
-        // Drop the phase-2 slice borrow before phase 3 re-derives one
-        // (and before we hand a fresh `&mut [u8]` to `process_queue`,
-        // which takes `&mut self`). `let _ = ...` for clippy.
-        let _ = guest_mem;
 
         // ------------------------------------------------------------------
         // Phase 3: TX poll — drain TX queue for guest→host responses
         // ------------------------------------------------------------------
         if let Some(tx_qcfg) = tx_qcfg {
-            // SAFETY: same as above — short-lived slice, descriptor-scoped
-            // access discipline holds.
-            let Some(tx_mem) = (unsafe { mem_arc.slice_mut(gpa_base_usize, mem_len) }) else {
-                return RxRound {
-                    wrote: wrote_any,
-                    raise: injected,
-                };
-            };
             // Use `VirtioDevice::process_queue` directly on `&mut self`.
-            // `tx_mem` borrows `mem_arc` (a clone), not `self`, so the
-            // borrows are disjoint.
-            match <Self as VirtioDevice>::process_queue(self, 1, tx_mem, tx_qcfg) {
+            // `mem_arc` is a cloned Arc, so borrowing `&mem_arc` is disjoint
+            // from `&mut self` and avoids creating a whole-RAM `&mut [u8]`.
+            match <Self as VirtioDevice>::process_queue(self, 1, &mem_arc, tx_qcfg) {
                 Ok(completions) if !completions.is_empty() => {
                     tracing::trace!("Vsock TX poll: {} completions", completions.len());
                     injected = true;
 
                     // After TX processing, re-queue any connections whose
-                    // RX state advanced (e.g. CreditUpdate after OP_RW).
+                    // RX state advanced (e.g. CreditUpdate after OP_RW) and
+                    // ring the doorbell so the 0 Hz worker drains them (or
+                    // arms `avail_event` when RX Queue 0 is empty).
                     if let Ok(mut mgr) = conns.lock() {
                         let ids: Vec<_> = mgr.connections_with_pending_rx();
                         for id in ids {
                             mgr.backend_rxq.push_back(id);
+                        }
+                        if mgr.has_pending_rx() {
+                            if event_idx {
+                                let used_now = mem_arc.read_u16(rx_used_gpa + 2);
+                                let mut rx_queue = arcbox_virtio_core::SplitQueue::from_borrowed(
+                                    &mem_arc, 0, rx_qcfg, true,
+                                );
+                                rx_queue.set_last_avail_idx(used_now);
+                                let _ = rx_queue.enable_notification();
+                            }
+                            mgr.wake();
                         }
                     }
                 }
@@ -542,34 +557,14 @@ impl VirtioVsock {
 
     /// EVENT_IDX decision for a round that advanced `used.idx` from
     /// `old_used` to `new_used` (`SplitQueue::notify_needed`).
-    #[allow(clippy::too_many_arguments)]
     fn rx_notify_needed(
-        guest_mem: &mut [u8],
-        desc_addr: usize,
-        avail_addr: usize,
-        used_addr: usize,
-        q_size: usize,
-        gpa_base: usize,
+        mem: &arcbox_virtio_core::GuestMemWriter,
+        cfg: &QueueConfig,
         old_used: u16,
         new_used: u16,
     ) -> bool {
-        let cfg = QueueConfig {
-            desc_addr: (desc_addr + gpa_base) as u64,
-            avail_addr: (avail_addr + gpa_base) as u64,
-            used_addr: (used_addr + gpa_base) as u64,
-            size: q_size as u16,
-            ready: true,
-            gpa_base: gpa_base as u64,
-        };
-        // SAFETY: as in `write_to_rx_descriptor`.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                guest_mem.as_mut_ptr(),
-                guest_mem.len(),
-                gpa_base,
-            )
-        });
-        arcbox_virtio_core::SplitQueue::new(mem, 0, &cfg, true).notify_needed(old_used, new_used)
+        arcbox_virtio_core::SplitQueue::from_borrowed(mem, 0, cfg, true)
+            .notify_needed(old_used, new_used)
     }
 
     /// Writable bytes in the next available RX descriptor chain, without
@@ -584,33 +579,11 @@ impl VirtioVsock {
     /// 1 GiB `docker run -i` pipe on HV moved nothing while small replies
     /// kept flowing.
     pub(super) fn next_rx_capacity(
-        guest_mem: &mut [u8],
-        desc_addr: usize,
-        avail_addr: usize,
-        used_addr: usize,
-        q_size: usize,
-        gpa_base: usize,
+        mem: &arcbox_virtio_core::GuestMemWriter,
+        cfg: &QueueConfig,
     ) -> usize {
-        let cfg = QueueConfig {
-            desc_addr: (desc_addr + gpa_base) as u64,
-            avail_addr: (avail_addr + gpa_base) as u64,
-            used_addr: (used_addr + gpa_base) as u64,
-            size: q_size as u16,
-            ready: true,
-            gpa_base: gpa_base as u64,
-        };
-        // SAFETY: as in `write_to_rx_descriptor` — the queue reads guest RAM
-        // only through this writer while `guest_mem` is not touched directly.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                guest_mem.as_mut_ptr(),
-                guest_mem.len(),
-                gpa_base,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, 0, &cfg, false);
-        let used0 = queue.mem().read_u16(cfg.used_addr as usize + 2);
-        queue.set_last_avail_idx(used0);
+        let mut queue = arcbox_virtio_core::SplitQueue::from_borrowed(mem, 0, cfg, false);
+        queue.set_last_avail_idx(queue.used_idx());
         // The queue is transient, so advancing its cursor consumes nothing.
         let Some(head) = queue.next_avail_head() else {
             return 0;
@@ -624,47 +597,19 @@ impl VirtioVsock {
 
     /// Writes `packet` into the next available RX descriptor chain.
     ///
-    /// `desc_addr`, `avail_addr`, `used_addr` are slice offsets (already
-    /// translated from GPA by subtracting `gpa_base`). Returns `None` when no
-    /// RX descriptor was available (nothing consumed), `Some(0)` when a chain
-    /// was consumed but had no writable capacity (a zero-length used completion
-    /// — the guest still needs an interrupt to reclaim it), or `Some(n)` for
-    /// the number of bytes written.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns `None` when no RX descriptor was available (nothing consumed),
+    /// `Some(0)` when a chain was consumed but had no writable capacity (a
+    /// zero-length used completion — the guest still needs an interrupt to
+    /// reclaim it), or `Some(n)` for the number of bytes written.
     fn write_to_rx_descriptor(
-        guest_mem: &mut [u8],
-        desc_addr: usize,
-        avail_addr: usize,
-        used_addr: usize,
-        q_size: usize,
-        gpa_base: usize,
+        mem: &arcbox_virtio_core::GuestMemWriter,
+        cfg: &QueueConfig,
         packet: &[u8],
     ) -> Option<usize> {
-        // Reconstruct a GPA-based QueueConfig from the offset arguments so the
-        // queue resolves every address through GuestMemWriter exactly once.
-        let cfg = QueueConfig {
-            desc_addr: (desc_addr + gpa_base) as u64,
-            avail_addr: (avail_addr + gpa_base) as u64,
-            used_addr: (used_addr + gpa_base) as u64,
-            size: q_size as u16,
-            ready: true,
-            gpa_base: gpa_base as u64,
-        };
-        // SAFETY: `guest_mem` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `guest_mem` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                guest_mem.as_mut_ptr(),
-                guest_mem.len(),
-                gpa_base,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, 0, &cfg, false);
+        let mut queue = arcbox_virtio_core::SplitQueue::from_borrowed(mem, 0, cfg, false);
         // RX consumes one avail entry per injected packet, tracked by the
         // guest's used.idx; an empty write leaves the entry for the next call.
-        let used0 = queue.mem().read_u16(cfg.used_addr as usize + 2);
-        queue.set_last_avail_idx(used0);
+        queue.set_last_avail_idx(queue.used_idx());
 
         let Some(chain) = queue.pop_avail() else {
             return None; // No available descriptors — nothing consumed.

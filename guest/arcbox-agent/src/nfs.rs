@@ -915,7 +915,7 @@ pub async fn run_nfs_relay(
                 tracing::info!(vsock_port, "NFS vsock relay shutting down");
                 return;
             }
-            result = listener.accept() => match result {
+            result = crate::agent::accept_host_only(&mut listener, "nfs vsock relay") => match result {
                 Ok((stream, _)) => stream,
                 Err(e) => {
                     tracing::warn!(vsock_port, error = %e, "NFS vsock relay accept failed");

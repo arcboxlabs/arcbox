@@ -53,16 +53,7 @@ async fn init_early(args: DaemonArgs, handles: StartupHandles) -> Result<EarlyCo
     validate_explicit_dns_resolver(profile, args.install_dns_resolver, dns_domain.as_str())?;
 
     std::fs::create_dir_all(&layout.data_dir).context("Failed to create data directory")?;
-    std::fs::create_dir_all(&layout.run_dir).context("Failed to create run directory")?;
-    // The gRPC/Docker sockets live in run_dir and are the daemon's only access
-    // control (a connected client gets full sandbox read/write/exec). Restrict
-    // the directory to the owner so the posture doesn't depend on the umask.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&layout.run_dir, std::fs::Permissions::from_mode(0o700))
-            .context("Failed to restrict run directory permissions")?;
-    }
+    ensure_private_runtime_dir(&layout.run_dir)?;
     std::fs::create_dir_all(&layout.log_dir).context("Failed to create log directory")?;
     std::fs::create_dir_all(&layout.data_subdir)
         .context("Failed to create persistent data directory")?;
@@ -87,6 +78,8 @@ async fn init_early(args: DaemonArgs, handles: StartupHandles) -> Result<EarlyCo
         rpc_calls: handles.rpc_calls,
         daemon_lock_slot: handles.daemon_lock,
         container_network_lease_slot: handles.container_network_lease,
+        bound_grpc_socket: handles.bound_grpc_socket,
+        bound_docker_socket: handles.bound_docker_socket,
         system_service: handles.system_service,
         resolver_service: handles.resolver_service,
         dns_service: handles.dns_service,
@@ -126,6 +119,27 @@ fn validate_explicit_dns_resolver(
     Ok(())
 }
 
+/// Ensures `run_dir` exists as a real non-symlink directory with `0o700`
+/// permissions (`V-04`).
+fn ensure_private_runtime_dir(run_dir: &std::path::Path) -> Result<()> {
+    if std::fs::symlink_metadata(run_dir).is_err() {
+        std::fs::create_dir_all(run_dir).context("Failed to create run directory")?;
+    }
+    let meta = std::fs::symlink_metadata(run_dir).context("Failed to inspect run directory")?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "Run directory must be a real directory, not a symlink: {}",
+        run_dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700))
+            .context("Failed to restrict run directory permissions")?;
+    }
+    Ok(())
+}
+
 /// Acquire the daemon lock, consuming the [`EarlyContext`].
 ///
 /// Fast when no stale daemon exists. If a stale daemon holds the lock,
@@ -160,6 +174,8 @@ async fn acquire_lock(early: EarlyContext) -> Result<DaemonContext> {
         shutdown: early.shutdown,
         rpc_calls: early.rpc_calls,
         container_network_lease_slot: early.container_network_lease_slot,
+        bound_grpc_socket: early.bound_grpc_socket,
+        bound_docker_socket: early.bound_docker_socket,
         system_service: early.system_service,
         resolver_service: early.resolver_service,
         dns_service: early.dns_service,
@@ -283,7 +299,13 @@ async fn prepare_assets(ctx: &DaemonContext) -> Result<assets::PreparedAssets> {
 async fn init_runtime(ctx: &DaemonContext) -> Result<Arc<Runtime>> {
     let config = effective_config(ctx)?;
     #[cfg(target_os = "macos")]
-    crate::self_setup::tls::prepare(ctx);
+    let tls_enabled = config.tls.enabled;
+    #[cfg(target_os = "macos")]
+    if tls_enabled {
+        crate::self_setup::tls::prepare(ctx);
+    } else {
+        crate::self_setup::tls::mark_disabled(ctx);
+    }
     let runtime = Arc::new(Runtime::new(config).context("Failed to create runtime")?);
     ctx.setup_state
         .set_effective_backend(runtime.effective_system_vm_backend().ok());
@@ -293,11 +315,15 @@ async fn init_runtime(ctx: &DaemonContext) -> Result<Arc<Runtime>> {
         .set(Arc::clone(&runtime))
         .map_err(|_| anyhow::anyhow!("init_runtime called twice"))?;
     #[cfg(target_os = "macos")]
-    crate::guest_trust::start(ctx, &runtime).await;
+    if tls_enabled {
+        crate::guest_trust::start(ctx, &runtime).await;
+    }
     #[cfg(target_os = "macos")]
     crate::machine_web::start(ctx, &runtime).await;
     #[cfg(target_os = "macos")]
-    crate::https_access::start(ctx, &runtime).await;
+    if tls_enabled {
+        crate::https_access::start(ctx, &runtime).await;
+    }
     // Armed before `init` for the same reason `early_runtime` is published
     // here: the VM reaches its ready state partway through the call below, so
     // a mirror started after it returns would report the VM down across the
@@ -437,5 +463,40 @@ mod tests {
             validate_explicit_dns_resolver(ArcboxProfile::Production, true, DEFAULT_DNS_DOMAIN)
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_runtime_dir_enforces_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        super::ensure_private_runtime_dir(&run_dir).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::ensure_private_runtime_dir(&run_dir).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let linked = dir.path().join("linked-run");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        assert!(super::ensure_private_runtime_dir(&linked).is_err());
     }
 }

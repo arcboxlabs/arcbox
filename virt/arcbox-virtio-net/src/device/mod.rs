@@ -46,6 +46,13 @@ pub struct VirtioNet {
     /// `OnceLock` rather than `Mutex<Option<_>>` so the TX hot path reads
     /// both fields without acquiring a lock.
     pub(super) port: OnceLock<NetPort>,
+    /// Reusable zero-allocation TX batch scratch (`BatchDgram` + staging arena).
+    tx_batch: Mutex<tx_segment::TxBatchScratch>,
+    /// Optional L2 payload MTU (e.g. 1500 for vmnet bridge NICs) at which
+    /// guest TSO super-frames are segmented in software before `send_batch`.
+    /// Left `None` on `primary_net`, whose userspace `splicetcp` datapath
+    /// consumes unsegmented 64 KiB TSO frames directly.
+    pub(super) tx_gso_segment_mtu: Option<u16>,
 }
 
 impl VirtioNet {
@@ -98,6 +105,10 @@ impl VirtioNet {
     /// from vmnet, and standard MTU frames all fit comfortably.
     pub const RX_SCRATCH_SIZE: usize = 65536;
 
+    /// Maximum per-chain TX byte budget (`64 KiB + virtio_net_hdr` + margin).
+    /// Prevents a malicious guest descriptor chain from allocating unbounded memory.
+    pub const MAX_TX_CHAIN_BYTES: usize = 65_600;
+
     /// Ethernet (14) + IPv4 (20) + TCP (20) header length.
     const ETH_IP_TCP_HDR_LEN: u16 = 54;
 
@@ -131,6 +142,8 @@ impl VirtioNet {
             rx_bytes: 0,
             ctx: None,
             port: OnceLock::new(),
+            tx_batch: Mutex::new(tx_segment::TxBatchScratch::new()),
+            tx_gso_segment_mtu: None,
         }
     }
 
@@ -141,6 +154,11 @@ impl VirtioNet {
     /// custom-VMM hot path this stays `None` and no harm is done.
     pub fn bind_ctx(&mut self, ctx: DeviceCtx) {
         self.ctx = Some(ctx);
+    }
+
+    /// Releases the bound `DeviceCtx` before the underlying guest RAM mapping is unmapped.
+    pub fn unbind_ctx(&mut self) {
+        self.ctx = None;
     }
 
     /// Binds the `NetPort` (host fd + TX cursor) for this device.
@@ -176,6 +194,18 @@ impl VirtioNet {
     pub fn tso_negotiated(&self) -> bool {
         self.acked_features & Self::FEATURE_GUEST_TSO4 != 0
             || self.acked_features & Self::FEATURE_GUEST_TSO6 != 0
+    }
+
+    /// Configures software TCPv4/TCPv6 GSO segmentation to `mtu`-byte IP packets
+    /// on TX for L2 backends (such as `vmnet`) that reject oversized frames.
+    pub fn set_tx_gso_segment_mtu(&mut self, mtu: Option<u16>) {
+        self.tx_gso_segment_mtu = mtu;
+    }
+
+    /// Returns the configured TX GSO segmentation MTU, if enabled.
+    #[must_use]
+    pub const fn tx_gso_segment_mtu(&self) -> Option<u16> {
+        self.tx_gso_segment_mtu
     }
 
     /// Creates a new network device with loopback backend.
@@ -232,6 +262,7 @@ impl VirtioNet {
 
 mod hot_path;
 mod tx_rx;
+mod tx_segment;
 mod virtio_device;
 
 #[cfg(test)]

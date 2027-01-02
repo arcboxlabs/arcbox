@@ -149,6 +149,11 @@ mod tests {
         }
     }
 
+    #[allow(
+        unknown_lints,
+        clippy::unused_async_trait_impl,
+        reason = "Fake test CleanupStream implementation is synchronous"
+    )]
     impl CleanupStream for FakeStream {
         fn backend(&self) -> VmBackend {
             *self.backend.lock().unwrap()

@@ -182,24 +182,56 @@ impl FuseDispatcher {
             response.write_error(ctx.unique, libc::EINVAL);
             return;
         }
-
         // SAFETY: FuseRenameIn may sit at an unaligned offset in the VirtIO buffer.
         let rename_in = unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseRenameIn) };
-        let names = &body[size_of::<FuseRenameIn>()..];
+        self.dispatch_rename(
+            ctx,
+            rename_in.newdir,
+            0,
+            &body[size_of::<FuseRenameIn>()..],
+            response,
+        );
+    }
 
-        // Parse old_name\0new_name\0
+    pub(super) fn handle_rename2(
+        &self,
+        ctx: &RequestContext,
+        body: &[u8],
+        response: &mut ResponseBuilder,
+    ) {
+        if body.len() < size_of::<FuseRename2In>() {
+            response.write_error(ctx.unique, libc::EINVAL);
+            return;
+        }
+        // SAFETY: FuseRename2In may sit at an unaligned offset in the VirtIO buffer.
+        let rename_in = unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseRename2In) };
+        self.dispatch_rename(
+            ctx,
+            rename_in.newdir,
+            rename_in.flags,
+            &body[size_of::<FuseRename2In>()..],
+            response,
+        );
+    }
+
+    fn dispatch_rename(
+        &self,
+        ctx: &RequestContext,
+        newdir: u64,
+        flags: u32,
+        names: &[u8],
+        response: &mut ResponseBuilder,
+    ) {
         let parts: Vec<&[u8]> = names.splitn(2, |&b| b == 0).collect();
         if parts.len() < 2 {
             response.write_error(ctx.unique, libc::EINVAL);
             return;
         }
-
         let old_name = OsStr::from_bytes(parts[0]);
         let new_name = OsStr::from_bytes(parts[1].split(|&b| b == 0).next().unwrap_or(&[]));
-
         match self
             .fs
-            .rename(ctx.nodeid, old_name, rename_in.newdir, new_name, 0)
+            .rename(ctx.nodeid, old_name, newdir, new_name, flags)
         {
             Ok(()) => response.write_empty(ctx.unique),
             Err(e) => response.write_error(ctx.unique, e.to_errno()),

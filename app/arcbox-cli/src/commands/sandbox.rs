@@ -8,11 +8,12 @@ use arcbox_connect::sandbox_v1 as pb;
 use arcbox_connect::sandbox_v1::{
     AttachExecutionRequest, CheckpointRequest, CreateSandboxRequest, DeleteSnapshotRequest,
     Execution, ExposePortRequest, FileChunk, InspectSandboxRequest, ListSandboxesRequest,
-    ListSnapshotsRequest, PortProtocol, ReadFileRequest, RemoveSandboxRequest,
-    ResizeExecutionTtyRequest, ResourceLimits, RestoreRequest, SandboxEventKind,
-    SandboxEventsRequest, SandboxState, StartExecutionRequest, StdioChannel, StopSandboxRequest,
-    TerminalSize as ProtoTerminalSize, UnexposePortRequest, WaitExecutionRequest, WriteFileOpen,
-    WriteFileRequest, WriteStdinRequest, execution_event, exit_status, watch_events_response,
+    ListSnapshotsRequest, NetworkMode, NetworkSpec, PortProtocol, ReadFileRequest,
+    RemoveSandboxRequest, ResizeExecutionTtyRequest, ResourceLimits, RestoreRequest,
+    SandboxEventKind, SandboxEventsRequest, SandboxState, StartExecutionRequest, StdioChannel,
+    StopSandboxRequest, TerminalSize as ProtoTerminalSize, UnexposePortRequest,
+    WaitExecutionRequest, WriteFileOpen, WriteFileRequest, WriteStdinRequest, execution_event,
+    exit_status, watch_events_response,
 };
 use arcbox_connect::sandbox_v1::{
     SandboxFilesystemServiceClient, SandboxProcessServiceClient, SandboxServiceClient,
@@ -110,6 +111,76 @@ pub enum TemplateCommands {
     Delete(TemplateDeleteArgs),
 }
 
+/// CLI `--network` mode for sandboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SandboxNetworkMode {
+    /// Enable sandbox networking (public egress allowed; host/private blocked unless allowed).
+    Enabled,
+    /// Disable networking completely (no network device).
+    None,
+}
+
+/// Shared outbound network and egress policy flags for sandbox commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct SandboxNetworkArgs {
+    /// Sandbox network mode (`enabled` or `none`)
+    #[arg(long, value_enum, ignore_case = true, value_name = "MODE")]
+    pub network: Option<SandboxNetworkMode>,
+    /// Allow outbound access to a host loopback port via the virtual gateway (repeatable)
+    #[arg(
+        long = "allow-host-port",
+        value_name = "PORT",
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    pub allow_host_ports: Vec<u16>,
+    /// Allow unrestricted outbound access to the host loopback via the virtual gateway
+    #[arg(long)]
+    pub allow_host: bool,
+    /// Allow outbound access to private, link-local, and local-network address ranges
+    #[arg(long)]
+    pub allow_local_network: bool,
+}
+
+impl SandboxNetworkArgs {
+    /// Validate flag combinations and build the wire [`NetworkSpec`] when any
+    /// network or egress flag was specified. Returns `Ok(None)` when all flags
+    /// were omitted so template or daemon defaults remain intact.
+    pub fn to_proto(&self) -> Result<Option<NetworkSpec>> {
+        let has_allow_rules =
+            self.allow_host || !self.allow_host_ports.is_empty() || self.allow_local_network;
+        if self.network.is_none() && !has_allow_rules {
+            return Ok(None);
+        }
+        if self.network == Some(SandboxNetworkMode::None) && has_allow_rules {
+            anyhow::bail!(
+                "--network none cannot be combined with --allow-host, --allow-host-port, \
+                 or --allow-local-network"
+            );
+        }
+        for &port in &self.allow_host_ports {
+            if port == 0 {
+                anyhow::bail!("--allow-host-port must be between 1 and 65535");
+            }
+        }
+        let mode = match self.network {
+            Some(SandboxNetworkMode::None) => NetworkMode::None,
+            Some(SandboxNetworkMode::Enabled) | None => NetworkMode::Enabled,
+        };
+        Ok(Some(NetworkSpec {
+            mode: mode.into(),
+            allow_host_ports: self
+                .allow_host_ports
+                .iter()
+                .copied()
+                .map(u32::from)
+                .collect(),
+            allow_host: self.allow_host,
+            allow_local_network: self.allow_local_network,
+            ..Default::default()
+        }))
+    }
+}
+
 #[derive(Args)]
 pub struct TemplateBuildArgs {
     /// Template name to register the result under
@@ -135,6 +206,8 @@ pub struct TemplateBuildArgs {
     /// Template labels (key=value, repeatable)
     #[arg(long = "label")]
     pub labels: Vec<String>,
+    #[command(flatten)]
+    pub egress: SandboxNetworkArgs,
     /// Emit the result as JSON
     #[arg(long)]
     pub json: bool,
@@ -203,6 +276,8 @@ pub struct CreateArgs {
     /// Sandbox auto-destruction timeout in seconds (0 = no limit)
     #[arg(long, default_value = "0")]
     pub ttl: u32,
+    #[command(flatten)]
+    pub egress: SandboxNetworkArgs,
 }
 
 #[derive(Args)]
@@ -511,13 +586,17 @@ fn template_build_request(args: &TemplateBuildArgs) -> Result<pb::BuildTemplateR
             "a build source is required: --from-image, --from-dockerfile, or --from-snapshot"
         );
     };
-    let defaults = (args.cpus != 0 || args.memory != 0).then(|| pb::TemplateDefaults {
-        limits: Some(pb::ResourceLimits {
-            vcpus: args.cpus,
-            memory_mib: args.memory,
-            ..Default::default()
-        })
-        .into(),
+    let network = args.egress.to_proto()?;
+    let has_limits = args.cpus != 0 || args.memory != 0;
+    let defaults = (has_limits || network.is_some()).then(|| pb::TemplateDefaults {
+        limits: has_limits
+            .then(|| pb::ResourceLimits {
+                vcpus: args.cpus,
+                memory_mib: args.memory,
+                ..Default::default()
+            })
+            .into(),
+        network: network.into(),
         ..Default::default()
     });
     Ok(pb::BuildTemplateRequest {
@@ -550,17 +629,39 @@ where
     Ok(items)
 }
 
+fn network_mode_name(mode: NetworkMode) -> &'static str {
+    match mode {
+        NetworkMode::Unspecified | NetworkMode::Enabled => "enabled",
+        NetworkMode::None => "none",
+    }
+}
+
+fn network_spec_json(net: &NetworkSpec) -> serde_json::Value {
+    serde_json::json!({
+        "mode": network_mode_name(net.mode.as_known().unwrap_or(NetworkMode::Unspecified)),
+        "allow_host_ports": net.allow_host_ports,
+        "allow_host": net.allow_host,
+        "allow_local_network": net.allow_local_network,
+    })
+}
+
 /// Hand-mapped JSON view (rpc/AGENTS.md: user-facing JSON never comes from
 /// generated shapes).
 fn template_json(t: &pb::Template) -> serde_json::Value {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "name": t.name,
         "version": t.version,
         "digest": t.digest,
         "warm": !t.warm_snapshot_id.is_empty(),
         "size_bytes": t.size_bytes,
         "labels": t.labels.iter().collect::<std::collections::BTreeMap<_, _>>(),
-    })
+    });
+    if let Some(net) = t.defaults.as_option().and_then(|d| d.network.as_option())
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("network".to_string(), network_spec_json(net));
+    }
+    obj
 }
 
 fn print_template(t: &pb::Template, json: bool) -> Result<()> {
@@ -727,16 +828,17 @@ fn exit_code_of(execution: &Execution) -> i32 {
     }
 }
 
-/// Assemble the create request. `limits` is present only when a geometry
-/// flag was given: an absent field inherits the template's default limits,
-/// while a present one — even all-zero — replaces them wholesale
-/// (sandbox.proto contract).
+/// Assemble the create request. `limits` and `network` are present only when
+/// their respective flags were given: an absent field inherits the template's
+/// default, while a present one replaces it wholesale (`sandbox.proto`
+/// contract).
 fn create_request(
     args: &CreateArgs,
     template: String,
     labels: HashMap<String, String>,
-) -> CreateSandboxRequest {
-    CreateSandboxRequest {
+) -> Result<CreateSandboxRequest> {
+    let network = args.egress.to_proto()?;
+    Ok(CreateSandboxRequest {
         id: args.id.clone().unwrap_or_default(),
         labels: labels.into_iter().collect(),
         template,
@@ -747,9 +849,10 @@ fn create_request(
                 ..Default::default()
             })
             .into(),
+        network: network.into(),
         ttl_seconds: args.ttl,
         ..Default::default()
-    }
+    })
 }
 
 async fn execute_create(args: CreateArgs) -> Result<()> {
@@ -757,6 +860,8 @@ async fn execute_create(args: CreateArgs) -> Result<()> {
     let client = SandboxServiceClient::new(transport.clone(), config.clone());
 
     let labels = parse_labels(&args.label)?;
+    // Validate network flag combinations before running any image build work.
+    args.egress.to_proto()?;
 
     // Resolve whichever selector was given to a template reference. An
     // absent selector leaves it empty: the built-in minimal image.
@@ -777,7 +882,7 @@ async fn execute_create(args: CreateArgs) -> Result<()> {
     };
 
     let resp: pb::CreateSandboxResponse = client
-        .create(create_request(&args, template, labels))
+        .create(create_request(&args, template, labels)?)
         .await
         .context("Failed to create sandbox")?
         .into_owned();
@@ -876,19 +981,7 @@ async fn execute_list(args: ListArgs) -> Result<()> {
     Ok(())
 }
 
-async fn execute_inspect(args: InspectArgs) -> Result<()> {
-    let (transport, config) = sandbox_channel();
-    let client = SandboxServiceClient::new(transport.clone(), config.clone());
-
-    let info: pb::SandboxInfo = client
-        .inspect(InspectSandboxRequest {
-            id: args.id.clone(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|error| crate::error::sandbox_request(error, &args.id, "inspection"))?
-        .into_owned();
-
+fn inspect_json(info: &pb::SandboxInfo) -> serde_json::Value {
     let last_exit_status = info
         .last_exit_status
         .as_option()
@@ -897,7 +990,7 @@ async fn execute_inspect(args: InspectArgs) -> Result<()> {
             exit_status::Status::Code(code) => serde_json::json!({ "code": code }),
             exit_status::Status::Signal(signal) => serde_json::json!({ "signal": signal }),
         });
-    let payload = serde_json::json!({
+    serde_json::json!({
         "id": info.id,
         "state": state_name(info.state.as_known().unwrap_or_default()),
         "labels": info.labels,
@@ -914,8 +1007,23 @@ async fn execute_inspect(args: InspectArgs) -> Result<()> {
         "last_exited_at": format_timestamp(info.last_exited_at.as_option()),
         "last_exit_status": last_exit_status,
         "error": info.error,
-    });
+    })
+}
 
+async fn execute_inspect(args: InspectArgs) -> Result<()> {
+    let (transport, config) = sandbox_channel();
+    let client = SandboxServiceClient::new(transport.clone(), config.clone());
+
+    let info: pb::SandboxInfo = client
+        .inspect(InspectSandboxRequest {
+            id: args.id.clone(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| crate::error::sandbox_request(error, &args.id, "inspection"))?
+        .into_owned();
+
+    let payload = inspect_json(&info);
     println!(
         "{}",
         serde_json::to_string_pretty(&payload).context("Failed to serialize sandbox info")?
@@ -1573,6 +1681,7 @@ mod tests {
             cpus: 0,
             memory: 0,
             labels: Vec::new(),
+            egress: SandboxNetworkArgs::default(),
             json: false,
         }
     }
@@ -1588,6 +1697,7 @@ mod tests {
             memory: 0,
             label: Vec::new(),
             ttl: 0,
+            egress: SandboxNetworkArgs::default(),
         }
     }
 
@@ -1666,10 +1776,14 @@ mod tests {
 
     #[test]
     fn create_without_geometry_flags_leaves_limits_absent() {
-        let req = create_request(&create_args(), "web:1".into(), HashMap::new());
+        let req = create_request(&create_args(), "web:1".into(), HashMap::new()).unwrap();
         assert!(
             req.limits.as_option().is_none(),
             "a present limits field would discard the template's default geometry"
+        );
+        assert!(
+            req.network.as_option().is_none(),
+            "a present network field would discard the template's default network"
         );
         assert_eq!(req.template, "web:1");
     }
@@ -1683,10 +1797,152 @@ mod tests {
             },
             String::new(),
             HashMap::new(),
-        );
+        )
+        .unwrap();
         let limits = req.limits.as_option().expect("limits present");
         assert_eq!(limits.vcpus, 2);
         assert_eq!(limits.memory_mib, 0);
+    }
+
+    #[test]
+    fn sandbox_create_cli_parses_egress_flags_and_validates_conflicts() {
+        use clap::Parser as _;
+
+        let cli = crate::commands::Cli::try_parse_from([
+            "abctl",
+            "sandbox",
+            "create",
+            "--network",
+            "enabled",
+            "--allow-host-port",
+            "8080",
+            "--allow-host-port",
+            "5432",
+            "--allow-host",
+            "--allow-local-network",
+        ])
+        .unwrap();
+        let crate::commands::Commands::Sandbox(SandboxCommands::Create(args)) = cli.command else {
+            panic!("expected sandbox create command");
+        };
+        let req = create_request(&args, String::new(), HashMap::new()).unwrap();
+        let net = req.network.as_option().expect("network present");
+        assert_eq!(net.mode.as_known(), Some(NetworkMode::Enabled));
+        assert_eq!(net.allow_host_ports, vec![8080, 5432]);
+        assert!(net.allow_host);
+        assert!(net.allow_local_network);
+
+        // `--network none` alone builds `NetworkMode::None`.
+        let cli_none = crate::commands::Cli::try_parse_from([
+            "abctl",
+            "sandbox",
+            "create",
+            "--network",
+            "none",
+        ])
+        .unwrap();
+        let crate::commands::Commands::Sandbox(SandboxCommands::Create(args_none)) =
+            cli_none.command
+        else {
+            panic!("expected sandbox create command");
+        };
+        let req_none = create_request(&args_none, String::new(), HashMap::new()).unwrap();
+        assert_eq!(
+            req_none.network.as_option().and_then(|n| n.mode.as_known()),
+            Some(NetworkMode::None)
+        );
+
+        // Port 0 and invalid mode names are rejected by clap.
+        assert!(
+            crate::commands::Cli::try_parse_from([
+                "abctl",
+                "sandbox",
+                "create",
+                "--allow-host-port",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::commands::Cli::try_parse_from([
+                "abctl",
+                "sandbox",
+                "create",
+                "--network",
+                "bogus"
+            ])
+            .is_err()
+        );
+
+        // Conflicting `--network none` + egress allow flags return a clear error.
+        for conflict in [
+            SandboxNetworkArgs {
+                network: Some(SandboxNetworkMode::None),
+                allow_host: true,
+                ..Default::default()
+            },
+            SandboxNetworkArgs {
+                network: Some(SandboxNetworkMode::None),
+                allow_host_ports: vec![3000],
+                ..Default::default()
+            },
+            SandboxNetworkArgs {
+                network: Some(SandboxNetworkMode::None),
+                allow_local_network: true,
+                ..Default::default()
+            },
+        ] {
+            let err = conflict.to_proto().unwrap_err().to_string();
+            assert!(err.contains("--network none"), "{err}");
+        }
+    }
+
+    #[test]
+    fn inspect_and_template_json_map_network_fields() {
+        let info = pb::SandboxInfo {
+            id: "sb-1".into(),
+            state: SandboxState::Ready.into(),
+            network: Some(pb::SandboxNetwork {
+                ip_address: "10.200.0.2".into(),
+                gateway: "10.200.0.1".into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let json = inspect_json(&info);
+        assert_eq!(
+            json["network"],
+            serde_json::json!({
+                "ip_address": "10.200.0.2",
+                "gateway": "10.200.0.1",
+            })
+        );
+
+        let req = template_build_request(&TemplateBuildArgs {
+            from_image: Some("alpine".into()),
+            egress: SandboxNetworkArgs {
+                allow_host_ports: vec![9000],
+                allow_local_network: true,
+                ..Default::default()
+            },
+            ..build_args()
+        })
+        .unwrap();
+        let tmpl = pb::Template {
+            name: "web".into(),
+            defaults: req.defaults,
+            ..Default::default()
+        };
+        assert_eq!(
+            template_json(&tmpl)["network"],
+            serde_json::json!({
+                "mode": "enabled",
+                "allow_host_ports": [9000],
+                "allow_host": false,
+                "allow_local_network": true,
+            })
+        );
     }
 
     #[tokio::test]
@@ -1735,5 +1991,24 @@ mod tests {
                 "labels": {"team": "infra"},
             })
         );
+    }
+
+    #[test]
+    fn sandbox_restore_does_not_accept_create_only_egress_flags() {
+        use clap::Parser as _;
+
+        for flag in [
+            vec!["--network", "none"],
+            vec!["--allow-host"],
+            vec!["--allow-host-port", "8080"],
+            vec!["--allow-local-network"],
+        ] {
+            let mut argv = vec!["abctl", "sandbox", "restore", "snap-1"];
+            argv.extend(flag);
+            assert!(
+                crate::commands::Cli::try_parse_from(&argv).is_err(),
+                "restore must reject {argv:?}"
+            );
+        }
     }
 }

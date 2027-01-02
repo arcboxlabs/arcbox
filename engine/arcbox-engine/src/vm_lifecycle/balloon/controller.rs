@@ -571,6 +571,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::unused_async_trait_impl, reason = "FakeDeps is synchronous")]
         async fn open_pressure_watch(&self) -> Result<FakeWatch> {
             self.watches_opened.fetch_add(1, Ordering::SeqCst);
             if !self.watch_supported {

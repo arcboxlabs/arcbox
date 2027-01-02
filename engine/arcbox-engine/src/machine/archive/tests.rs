@@ -4,7 +4,9 @@ use std::path::Path;
 
 use chrono::Utc;
 
-use super::read::{open, sparse_pax_records};
+use super::read::{
+    MAX_MANIFEST_ENTRY_BYTES, extract_data_disk_with_limit, open, sparse_pax_records,
+};
 use super::write::{data_extents, regular_file_header};
 use super::*;
 use crate::error::EngineError;
@@ -179,4 +181,59 @@ fn other_files_are_named_as_not_an_archive() {
         "{err}"
     );
     assert!(extract_data_disk(&other, &dir.path().join("x.img")).is_err());
+}
+
+#[test]
+fn read_manifest_rejects_oversized_manifest_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let bomb = dir.path().join("manifest-bomb.tar.zst");
+    let oversized = vec![b' '; (MAX_MANIFEST_ENTRY_BYTES as usize) + 1024];
+    {
+        let encoder = zstd::stream::write::Encoder::new(File::create(&bomb).unwrap(), 1).unwrap();
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = regular_file_header(0o644, 0, oversized.len() as u64);
+        tar.append_data(&mut header, MANIFEST_ENTRY, oversized.as_slice())
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    let err = read_manifest(&bomb).unwrap_err().to_string();
+    assert!(
+        err.contains("exceeds maximum"),
+        "expected limit error, got: {err}"
+    );
+}
+
+#[test]
+fn extract_data_disk_aborts_and_removes_dest_when_decompressed_limit_exceeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("disk-bomb.tar.zst");
+    // 2 MiB of non-zero payload compresses into a few hundred bytes of zstd.
+    let payload = vec![0x5Au8; 2 * 1024 * 1024];
+    {
+        let encoder =
+            zstd::stream::write::Encoder::new(File::create(&archive).unwrap(), 1).unwrap();
+        let mut tar = tar::Builder::new(encoder);
+        let json = serde_json::to_vec(&manifest()).unwrap();
+        let mut header = regular_file_header(0o644, 0, json.len() as u64);
+        tar.append_data(&mut header, MANIFEST_ENTRY, json.as_slice())
+            .unwrap();
+        let mut header = regular_file_header(0o600, 0, payload.len() as u64);
+        tar.append_data(&mut header, DATA_DISK_ENTRY, payload.as_slice())
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    let dest = dir.path().join("restored-bomb.img");
+    let err = extract_data_disk_with_limit(&archive, &dest, 512 * 1024)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("exceeds maximum decompressed size"),
+        "expected decompression cap error, got: {err}"
+    );
+    assert!(
+        !dest.exists(),
+        "partial output disk must be removed on extraction failure"
+    );
 }

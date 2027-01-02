@@ -308,7 +308,11 @@ impl VmLifecycleManager {
     }
 
     /// Returns the current lifecycle state.
-    #[allow(clippy::unused_async, reason = "public API compatibility")]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn state(&self) -> VmLifecycleState {
         *self.state_rx.borrow()
     }
@@ -325,7 +329,11 @@ impl VmLifecycleManager {
     }
 
     /// Returns true if the VM is running and ready.
-    #[allow(clippy::unused_async, reason = "public API compatibility")]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn is_running(&self) -> bool {
         self.state_rx.borrow().is_ready()
     }
@@ -446,8 +454,19 @@ impl VmLifecycleManager {
         }
     }
 
+    /// Returns the number of host-side active operations currently holding the
+    /// VM out of idle (via [`Self::begin_activity`]).
+    #[must_use]
+    pub fn active_ops(&self) -> usize {
+        self.shared.active_ops.load(Ordering::Acquire)
+    }
+
     /// Enables or disables the Kubernetes lifecycle hold.
-    #[allow(clippy::unused_async, reason = "public API compatibility")]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API compatibility"
+    )]
     pub async fn set_kubernetes_hold(&self, active: bool) {
         // Only a change wakes subscribers; status polls re-assert the value.
         self.shared.kubernetes_hold.send_if_modified(|held| {
@@ -487,6 +506,66 @@ impl VmLifecycleManager {
     pub async fn shutdown(&self) -> Result<()> {
         let (reply, reply_rx) = oneshot::channel();
         self.request(Command::Shutdown { reply }, reply_rx).await
+    }
+
+    /// Atomically stops the VM (if running), runs `reconfigure` inside the
+    /// lifecycle actor turn before any parked `ensure_ready` caller can trigger
+    /// a boot, and starts the reconfigured VM, returning its ready agent CID.
+    ///
+    /// If stopping the current VM fails, `reconfigure` is not invoked and the
+    /// stop error is returned.
+    ///
+    /// # Errors
+    /// Returns an error if the VM fails to stop, `reconfigure` returns an
+    /// error, or the restarted VM fails to become ready.
+    pub async fn reconfigure_and_restart(
+        &self,
+        reconfigure: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<u32> {
+        self.reconfigure_and_restart_inner(None, Box::new(reconfigure))
+            .await
+    }
+
+    /// Like [`Self::reconfigure_and_restart`], with an explicit startup timeout
+    /// for the restarted VM.
+    ///
+    /// # Errors
+    /// Returns an error if the VM fails to stop, `reconfigure` returns an
+    /// error, or the restarted VM fails to become ready within `timeout`.
+    pub async fn reconfigure_and_restart_with_timeout(
+        &self,
+        timeout: Duration,
+        reconfigure: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<u32> {
+        self.reconfigure_and_restart_inner(Some(timeout), Box::new(reconfigure))
+            .await
+    }
+
+    async fn reconfigure_and_restart_inner(
+        &self,
+        timeout: Option<Duration>,
+        reconfigure: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<u32> {
+        if self.shared.config.skip_vm_check {
+            tracing::debug!("reconfigure_and_restart: skipping VM check (test mode)");
+            reconfigure()?;
+            let mock_cid = 3;
+            self.shared
+                .machine_manager
+                .register_mock_machine(&self.shared.machine_name, mock_cid)?;
+            return Ok(mock_cid);
+        }
+
+        let (reply, reply_rx) = oneshot::channel();
+        self.request(
+            Command::ReconfigureAndRestart {
+                timeout,
+                reconfigure,
+                reply,
+            },
+            reply_rx,
+        )
+        .await
     }
 
     /// Forces VM termination, preempting any in-flight boot or graceful stop.

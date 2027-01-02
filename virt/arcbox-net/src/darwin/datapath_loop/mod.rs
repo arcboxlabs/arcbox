@@ -96,6 +96,10 @@ pub struct NetworkDatapath {
     /// resolved from the operator's policy. `None` connects everything
     /// directly.
     pub proxy_env: Option<ProxyEnvironment>,
+    /// Outbound egress policy enforced across TCP, UDP, ICMP, and gateway DNS.
+    pub egress_policy: arcbox_proxy::EgressPolicy,
+    /// When `true`, uses the compact Sandbox packet pool preset on [`FrameClassifier`].
+    pub compact_pool: bool,
     /// Requests from [`DatapathControl`] handles (see [`Self::control`]).
     control_rx: mpsc::UnboundedReceiver<control::Command>,
     control_tx: mpsc::UnboundedSender<control::Command>,
@@ -123,6 +127,7 @@ impl NetworkDatapath {
         cancel: CancellationToken,
         mtu: usize,
     ) -> Self {
+        let egress_policy = egress.egress_policy().clone();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         Self {
             guest_fd,
@@ -140,6 +145,8 @@ impl NetworkDatapath {
             frame_sink: None,
             conn_sink: None,
             proxy_env: None,
+            egress_policy,
+            compact_pool: false,
             control_rx,
             control_tx,
         }
@@ -156,6 +163,19 @@ impl NetworkDatapath {
     /// Tunnels guest egress through `env`'s proxy, honouring its bypass list.
     pub fn set_proxy_env(&mut self, env: ProxyEnvironment) {
         self.proxy_env = Some(env);
+    }
+
+    /// Configures the outbound [`EgressPolicy`](arcbox_proxy::EgressPolicy) on
+    /// both [`HostEgress`] and the [`TcpBridge`] created by [`Self::run`].
+    pub fn set_egress_policy(&mut self, policy: arcbox_proxy::EgressPolicy) {
+        self.egress.set_egress_policy(policy.clone());
+        self.egress_policy = policy;
+    }
+
+    /// Selects the compact Sandbox packet pool (`256` × `2 KiB` + `32` × `64 KiB`)
+    /// when `compact` is `true`.
+    pub fn set_compact_pool(&mut self, compact: bool) {
+        self.compact_pool = compact;
     }
 
     /// Attaches a frame sink for host-to-guest RX injection.
@@ -199,9 +219,12 @@ impl NetworkDatapath {
             frame_sink,
             conn_sink,
             proxy_env,
+            egress_policy,
+            compact_pool,
             mut control_rx,
             control_tx,
         } = self;
+        let dns_forwarder = std::sync::Arc::new(dns_forwarder);
         // Only external handles keep the control channel open.
         drop(control_tx);
         let mut control_open = true;
@@ -216,11 +239,17 @@ impl NetworkDatapath {
         let mut source = FdFrameSource::new(guest_raw_fd);
 
         // Frame classifier — fed frames via the source; it owns no fd.
-        let mut device = FrameClassifier::new(gateway_ip, mtu);
+        let mut device = if compact_pool {
+            FrameClassifier::compact(gateway_ip, mtu)
+        } else {
+            FrameClassifier::new(gateway_ip, mtu)
+        };
         device.set_gateway_mac(gateway_mac);
 
         // TCP shim: handshake synthesizer + fast-path data plane.
         let mut tcp_bridge = TcpBridge::new(gateway_ip);
+        egress.set_egress_policy(egress_policy.clone());
+        tcp_bridge.set_egress_policy(egress_policy);
 
         // Enable large frame mode when using the channel-based FrameSink
         // (no socketpair 2048-byte datagram limit). This sends entire
@@ -299,11 +328,51 @@ impl NetworkDatapath {
         let mut fastpath_tick = tokio::time::interval(Duration::from_millis(20));
         fastpath_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Retransmit cadence for 200 ms-class TCP timers (handshake retries,
+        // download RTO, zero-window persist) when `fastpath_tick` is inactive
+        // (e.g. inline-owned flows, host-EOF tails, or idle-loop handshakes),
+        // so 200 ms timers are not quantized to the 1 s `timer_wheel_tick`.
+        // Gated to 0 Hz when idle or when all flows are quiescent.
+        let mut retransmit_tick = tokio::time::interval(Duration::from_millis(100));
+        retransmit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut prev_retry = false;
+        let mut prev_fast_poll = false;
+        let mut prev_retransmit_tick = false;
+        let mut prev_timer_tick = false;
+        let mut prev_maintenance = false;
+
         tracing::info!("Network datapath started (TCP shim + socket proxy mode)");
 
         loop {
             let awaits_writable = guest_tx.awaits_writable();
             let awaits_retry = guest_tx.awaits_retry();
+            let needs_fast_poll = tcp_bridge.needs_fast_poll();
+            let needs_retransmit_tick = !needs_fast_poll && tcp_bridge.has_retransmit_timers();
+            let needs_timer_tick = !timer_wheel.is_empty() || tcp_bridge.has_pending_timers();
+            let needs_maintenance =
+                egress.has_active_flows() || !tcp_bridge.is_idle() || guest_tx.has_backlog();
+
+            if awaits_retry && !prev_retry {
+                nobufs_retry.reset();
+            }
+            if needs_fast_poll && !prev_fast_poll {
+                fastpath_tick.reset();
+            }
+            if needs_retransmit_tick && !prev_retransmit_tick {
+                retransmit_tick.reset();
+            }
+            if needs_timer_tick && !prev_timer_tick {
+                timer_wheel_tick.reset();
+            }
+            if needs_maintenance && !prev_maintenance {
+                maintenance.reset();
+            }
+            prev_retry = awaits_retry;
+            prev_fast_poll = needs_fast_poll;
+            prev_retransmit_tick = needs_retransmit_tick;
+            prev_timer_tick = needs_timer_tick;
+            prev_maintenance = needs_maintenance;
 
             tokio::select! {
                 biased;
@@ -435,8 +504,8 @@ impl NetworkDatapath {
                     );
                 }
 
-                // Periodic maintenance.
-                _ = timer_wheel_tick.tick() => {
+                // Periodic maintenance — gated to 0 Hz when no timers or flows are active.
+                _ = timer_wheel_tick.tick(), if needs_timer_tick => {
                     // Advance the timer wheel and handle expired flow timers.
                     // TODO: Migrate tcp_bridge SYN gate and egress UDP/ICMP
                     // per-flow timeouts to use timer_wheel.register() instead of
@@ -462,7 +531,7 @@ impl NetworkDatapath {
                     }
                 }
 
-                _ = maintenance.tick() => {
+                _ = maintenance.tick(), if needs_maintenance => {
                     egress.maintenance();
                     guest_tx.log_stats(rx_frames);
                 }
@@ -472,9 +541,13 @@ impl NetworkDatapath {
                 // right away.
                 () = handshake_waker.notified() => {}
 
+                // Bounded 200 ms-class retry latency when fastpath_tick is off
+                // (inline flows, host-EOF tails, or idle-loop handshakes).
+                _ = retransmit_tick.tick(), if needs_retransmit_tick => {}
+
                 // Bounded first-byte latency for polled fast-path sockets;
-                // the common tail's poll_fast_path() does the actual work.
-                _ = fastpath_tick.tick(), if tcp_bridge.fast_path_count() > 0 => {}
+                // gated on active pollable work so quiescent/inline flows run at 0 Hz.
+                _ = fastpath_tick.tick(), if needs_fast_poll => {}
             }
 
             // ── Common tail: run on every iteration regardless of which

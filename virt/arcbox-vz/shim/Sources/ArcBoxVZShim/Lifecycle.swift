@@ -1,9 +1,10 @@
 // VM lifecycle (mirrors src/vm.rs).
 //
-// Every VZVirtualMachine access is issued on the VM's serial queue (VZ
-// asserts queue affinity). Lifecycle calls dispatch the VZ operation via
-// queue.sync — the VZ method itself returns after scheduling, and its
-// completion handler fires later on the same queue, exactly once.
+// Every VZVirtualMachine access — including construction, state precondition
+// checks, lifecycle scheduling, and final release — executes on the VM's
+// serial queue (VZ asserts queue affinity, ABX-415). Lifecycle calls validate
+// preconditions and schedule the VZ operation inside the SAME queue.sync
+// closure to eliminate TOCTOU NSException aborts.
 
 import Virtualization
 
@@ -14,29 +15,84 @@ public typealias ABXStateCallback =
         UnsafeMutableRawPointer?, UnsafeMutablePointer<CChar>?
     ) -> Void
 
-/// Pairs a VZVirtualMachine with its serial queue (mirroring what the Rust
-/// `VirtualMachine` struct holds).
-final class ABXVMBox {
-    let vm: VZVirtualMachine
-    let queue: DispatchQueue
+/// Dispatch-specific key identifying the serial queue of an `ABXQueueBox`.
+private let abxVMQueueKey = DispatchSpecificKey<ObjectIdentifier>()
 
-    init(vm: VZVirtualMachine, queue: DispatchQueue) {
-        self.vm = vm
+/// Owns a queue-affine Virtualization.framework object at an explicit +1
+/// `Unmanaged` retain count so construction, every borrow, and final release
+/// all execute inside `autoreleasepool` on `queue`.
+final class ABXQueueBox<Object: AnyObject> {
+    private var unmanaged: Unmanaged<Object>?
+    let queue: DispatchQueue
+    let queueToken: ObjectIdentifier
+
+    init(queue: DispatchQueue, queueToken: ObjectIdentifier? = nil, make: () -> Object) {
+        let token: ObjectIdentifier
+        if let queueToken {
+            token = queueToken
+        } else {
+            token = ObjectIdentifier(queue)
+            queue.setSpecific(key: abxVMQueueKey, value: token)
+        }
         self.queue = queue
+        self.queueToken = token
+        if DispatchQueue.getSpecific(key: abxVMQueueKey) == token {
+            self.unmanaged = autoreleasepool {
+                Unmanaged.passRetained(make())
+            }
+        } else {
+            self.unmanaged = queue.sync {
+                autoreleasepool {
+                    Unmanaged.passRetained(make())
+                }
+            }
+        }
+    }
+
+    private func borrowObject() -> Object {
+        guard let unmanaged else {
+            fatalError("ABXQueueBox accessed after release")
+        }
+        return unmanaged.takeUnretainedValue()
+    }
+
+    func sync<R>(_ body: (Object) -> R) -> R {
+        if DispatchQueue.getSpecific(key: abxVMQueueKey) == queueToken {
+            return autoreleasepool {
+                body(borrowObject())
+            }
+        }
+        return queue.sync {
+            autoreleasepool {
+                body(borrowObject())
+            }
+        }
+    }
+
+    deinit {
+        guard let unmanaged else { return }
+        self.unmanaged = nil
+        if DispatchQueue.getSpecific(key: abxVMQueueKey) == queueToken {
+            autoreleasepool {
+                unmanaged.release()
+            }
+        } else {
+            queue.sync {
+                autoreleasepool {
+                    unmanaged.release()
+                }
+            }
+        }
     }
 }
+
+/// Pairs a VZVirtualMachine with its serial queue (mirroring what the Rust
+/// `VirtualMachine` struct holds).
+typealias ABXVMBox = ABXQueueBox<VZVirtualMachine>
 
 /// Pairs a balloon device with the owning VM's serial queue (VZ device
 /// objects are queue-affine).
-final class ABXBalloonBox {
-    let device: VZMemoryBalloonDevice
-    let queue: DispatchQueue
-
-    init(device: VZMemoryBalloonDevice, queue: DispatchQueue) {
-        self.device = device
-        self.queue = queue
-    }
-}
+typealias ABXBalloonBox = ABXQueueBox<VZMemoryBalloonDevice>
 
 /// Device-array kinds for `configSetDevices`; values are part of the C ABI
 /// (mirrored by the Rust caller).
@@ -101,30 +157,33 @@ func configSetDevices(
 func vmNew(_ config: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer {
     let cfg = abxBorrow(config, as: VZVirtualMachineConfiguration.self)
     let queue = DispatchQueue(label: "com.arcbox.vz.vm")
-    let vm = VZVirtualMachine(configuration: cfg, queue: queue)
-    return abxRetainedHandle(ABXVMBox(vm: vm, queue: queue))
+    return abxRetainedHandle(
+        ABXVMBox(queue: queue) {
+            VZVirtualMachine(configuration: cfg, queue: queue)
+        }
+    )
 }
 
 /// Raw values match `VZVirtualMachine.State` (stopped=0 … restoring=9); the
 /// Rust `VirtualMachineState` enum mirrors them.
 func vmState(_ box: UnsafeMutableRawPointer) -> Int64 {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync { Int64(vmBox.vm.state.rawValue) }
+    return vmBox.sync { Int64($0.state.rawValue) }
 }
 
 func vmCanStop(_ box: UnsafeMutableRawPointer) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync { vmBox.vm.canStop }
+    return vmBox.sync { $0.canStop }
 }
 
 func vmCanPause(_ box: UnsafeMutableRawPointer) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync { vmBox.vm.canPause }
+    return vmBox.sync { $0.canPause }
 }
 
 func vmCanResume(_ box: UnsafeMutableRawPointer) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync { vmBox.vm.canResume }
+    return vmBox.sync { $0.canResume }
 }
 
 func vmRequestStop(
@@ -132,9 +191,13 @@ func vmRequestStop(
     _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync {
+    return vmBox.sync { vm in
+        guard vm.canRequestStop else {
+            errorOut?.pointee = abxStrdup("VM cannot request stop in state \(vm.state.rawValue)")
+            return false
+        }
         do {
-            try vmBox.vm.requestStop()
+            try vm.requestStop()
             return true
         } catch {
             errorOut?.pointee = abxErrorString(error)
@@ -145,12 +208,17 @@ func vmRequestStop(
 
 func vmStart(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.queue.sync {
-        vmBox.vm.start { result in
+    return vmBox.sync { vm in
+        guard vm.canStart else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
+        vm.start { result in
             switch result {
             case .success:
                 callback(ctx, nil)
@@ -158,34 +226,46 @@ func vmStart(
                 callback(ctx, abxErrorString(error))
             }
         }
+        return true
     }
 }
 
 func vmStop(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.queue.sync {
-        vmBox.vm.stop { error in
+    return vmBox.sync { vm in
+        guard vm.canStop else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
+        vm.stop { error in
             if let error {
                 callback(ctx, abxErrorString(error))
             } else {
                 callback(ctx, nil)
             }
         }
+        return true
     }
 }
 
 func vmPause(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.queue.sync {
-        vmBox.vm.pause { result in
+    return vmBox.sync { vm in
+        guard vm.canPause else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
+        vm.pause { result in
             switch result {
             case .success:
                 callback(ctx, nil)
@@ -193,17 +273,23 @@ func vmPause(
                 callback(ctx, abxErrorString(error))
             }
         }
+        return true
     }
 }
 
 func vmResume(
     _ box: UnsafeMutableRawPointer,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.queue.sync {
-        vmBox.vm.resume { result in
+    return vmBox.sync { vm in
+        guard vm.canResume else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
+        vm.resume { result in
             switch result {
             case .success:
                 callback(ctx, nil)
@@ -211,6 +297,7 @@ func vmResume(
                 callback(ctx, abxErrorString(error))
             }
         }
+        return true
     }
 }
 
@@ -218,19 +305,25 @@ func vmResume(
 func vmSaveState(
     _ box: UnsafeMutableRawPointer,
     _ path: UnsafePointer<CChar>,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     guard #available(macOS 14.0, *) else {
         callback(ctx, abxStrdup("save/restore requires macOS 14"))
-        return
+        return true
     }
     let url = URL(fileURLWithPath: String(cString: path))
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.queue.sync {
-        vmBox.vm.saveMachineStateTo(url: url) { error in
+    return vmBox.sync { vm in
+        guard vm.state == .paused else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
+        vm.saveMachineStateTo(url: url) { error in
             callback(ctx, error.flatMap(abxErrorString))
         }
+        return true
     }
 }
 
@@ -239,55 +332,66 @@ func vmSaveState(
 func vmRestoreState(
     _ box: UnsafeMutableRawPointer,
     _ path: UnsafePointer<CChar>,
+    _ actualStateOut: UnsafeMutablePointer<Int64>?,
     _ ctx: UnsafeMutableRawPointer?,
     _ callback: @escaping ABXStateCallback
-) {
+) -> Bool {
     guard #available(macOS 14.0, *) else {
         callback(ctx, abxStrdup("save/restore requires macOS 14"))
-        return
+        return true
     }
     let url = URL(fileURLWithPath: String(cString: path))
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    vmBox.queue.sync {
-        vmBox.vm.restoreMachineStateFrom(url: url) { error in
+    return vmBox.sync { vm in
+        guard vm.state == .stopped else {
+            actualStateOut?.pointee = Int64(vm.state.rawValue)
+            return false
+        }
+        vm.restoreMachineStateFrom(url: url) { error in
             callback(ctx, error.flatMap(abxErrorString))
         }
+        return true
     }
 }
 
 func vmSocketDeviceCount(_ box: UnsafeMutableRawPointer) -> UInt64 {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync { UInt64(vmBox.vm.socketDevices.count) }
+    return vmBox.sync { UInt64($0.socketDevices.count) }
 }
 
 func vmSocketDeviceAt(
     _ box: UnsafeMutableRawPointer, _ index: UInt64
 ) -> UnsafeMutableRawPointer? {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync {
-        let devices = vmBox.vm.socketDevices
-        guard let device = devices[safe: Int(index)] as? VZVirtioSocketDevice else { return nil }
-        return abxRetainedHandle(ABXSocketDeviceBox(device: device, queue: vmBox.queue))
+    return vmBox.sync { vm in
+        guard let device = vm.socketDevices[safe: Int(index)] as? VZVirtioSocketDevice else {
+            return nil
+        }
+        return abxRetainedHandle(
+            ABXSocketDeviceBox(queue: vmBox.queue, queueToken: vmBox.queueToken) { device }
+        )
     }
 }
 
 func vmBalloonCount(_ box: UnsafeMutableRawPointer) -> UInt64 {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync { UInt64(vmBox.vm.memoryBalloonDevices.count) }
+    return vmBox.sync { UInt64($0.memoryBalloonDevices.count) }
 }
 
 func vmBalloonAt(_ box: UnsafeMutableRawPointer, _ index: UInt64) -> UnsafeMutableRawPointer? {
     let vmBox = abxBorrow(box, as: ABXVMBox.self)
-    return vmBox.queue.sync {
-        guard let device = vmBox.vm.memoryBalloonDevices[safe: Int(index)] else { return nil }
-        return abxRetainedHandle(ABXBalloonBox(device: device, queue: vmBox.queue))
+    return vmBox.sync { vm in
+        guard let device = vm.memoryBalloonDevices[safe: Int(index)] else { return nil }
+        return abxRetainedHandle(
+            ABXBalloonBox(queue: vmBox.queue, queueToken: vmBox.queueToken) { device }
+        )
     }
 }
 
 func balloonTarget(_ box: UnsafeMutableRawPointer) -> UInt64 {
     let balloonBox = abxBorrow(box, as: ABXBalloonBox.self)
-    return balloonBox.queue.sync {
-        guard let device = balloonBox.device as? VZVirtioTraditionalMemoryBalloonDevice else {
+    return balloonBox.sync { rawDevice in
+        guard let device = rawDevice as? VZVirtioTraditionalMemoryBalloonDevice else {
             return 0
         }
         return device.targetVirtualMachineMemorySize
@@ -296,8 +400,8 @@ func balloonTarget(_ box: UnsafeMutableRawPointer) -> UInt64 {
 
 func balloonSetTarget(_ box: UnsafeMutableRawPointer, _ bytes: UInt64) {
     let balloonBox = abxBorrow(box, as: ABXBalloonBox.self)
-    balloonBox.queue.sync {
-        guard let device = balloonBox.device as? VZVirtioTraditionalMemoryBalloonDevice else {
+    balloonBox.sync { rawDevice in
+        guard let device = rawDevice as? VZVirtioTraditionalMemoryBalloonDevice else {
             return
         }
         device.targetVirtualMachineMemorySize = bytes

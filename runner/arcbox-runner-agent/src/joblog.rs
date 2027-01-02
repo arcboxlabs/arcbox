@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -34,6 +34,31 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Read buffer of [`JobLog::pump`]. Runner output is line-ish and bursty;
 /// this is large enough that a chatty build does not syscall per line.
 const PUMP_BUF: usize = 16 * 1024;
+
+/// Typed error returned when a gateway-supplied `job_id` contains path
+/// separators, traversal sequences, leading dashes, or out-of-range characters.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("job id {job_id:?} is not a valid identifier")]
+pub struct InvalidJobId {
+    pub job_id: String,
+}
+
+/// Validates a gateway-supplied `job_id` before it reaches filesystem paths,
+/// container names, or VM names.
+pub fn validate_job_id(job_id: &str) -> std::result::Result<(), InvalidJobId> {
+    let safe = !job_id.is_empty()
+        && job_id.len() <= 128
+        && !job_id.starts_with('-')
+        && job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !safe {
+        return Err(InvalidJobId {
+            job_id: job_id.to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// The job-log directory.
 ///
@@ -151,14 +176,7 @@ impl JobLogs {
     /// character set admits GitHub's `rjob_…` ids and nothing that could
     /// carry a path separator, a `..`, or an unbounded name.
     fn path_for(&self, job_id: &str) -> Result<PathBuf> {
-        let safe = !job_id.is_empty()
-            && job_id.len() <= 128
-            && job_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        if !safe {
-            bail!("job id {job_id:?} is not a usable log file name");
-        }
+        validate_job_id(job_id)?;
         Ok(self.dir.join(format!("{job_id}.log")))
     }
 }
@@ -275,6 +293,8 @@ mod tests {
 
         for bad in [
             "",
+            "-flag",
+            "--evil",
             "..",
             "../..",
             "../../etc/passwd",
@@ -284,7 +304,14 @@ mod tests {
             "rjob.abc",
             &"a".repeat(129),
         ] {
-            assert!(logs.open(bad).is_err(), "{bad:?} was accepted");
+            let err = logs
+                .open(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was accepted"));
+            assert!(
+                err.downcast_ref::<InvalidJobId>().is_some(),
+                "expected InvalidJobId for {bad:?}, got: {err:#}"
+            );
         }
 
         assert!(logs.open("rjob_abc-123").is_ok());

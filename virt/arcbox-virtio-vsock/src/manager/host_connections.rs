@@ -1,9 +1,10 @@
 use std::os::unix::io::{AsRawFd, RawFd};
 
-use crate::VsockHostConnections;
+use crate::addr::{VsockAddr, VsockHostConnections};
+use crate::protocol::{VsockHeader, VsockOp};
 
 use super::{
-    RxOps, VSOCK_SHUTDOWN_F_BOTH, VSOCK_SHUTDOWN_F_RECEIVE, VSOCK_SHUTDOWN_F_SEND,
+    ConnectResult, RxOps, VSOCK_SHUTDOWN_F_BOTH, VSOCK_SHUTDOWN_F_RECEIVE, VSOCK_SHUTDOWN_F_SEND,
     VsockConnectionId, VsockConnectionManager,
 };
 
@@ -26,11 +27,14 @@ impl VsockHostConnections for VsockConnectionManager {
         };
         if let Some(conn) = self.connections.get_mut(&id) {
             conn.connect = true;
+            if let Some(tx) = conn.connect_notify.take() {
+                let _ = tx.send(ConnectResult::Connected);
+            }
             // The daemon may already have written request data into the
             // socketpair while the handshake was in flight; wake the
             // injection driver so it starts watching this fd now.
             self.ring_doorbell();
-            tracing::info!("VsockConnectionManager: connection {:?} now Connected", id,);
+            tracing::debug!("VsockConnectionManager: connection {:?} now Connected", id,);
         } else {
             tracing::warn!(
                 "VsockConnectionManager: mark_connected for unknown connection \
@@ -46,7 +50,7 @@ impl VsockHostConnections for VsockConnectionManager {
             host_port,
             guest_port,
         };
-        self.remove(&id);
+        self.remove_with_result(id, ConnectResult::Refused);
     }
 
     fn update_peer_credit(
@@ -99,17 +103,25 @@ impl VsockHostConnections for VsockConnectionManager {
     }
 
     fn handle_shutdown(&mut self, guest_port: u32, host_port: u32, flags: u32) {
-        // Both bits set (or flags==0, which is spec-invalid but treated as
-        // worst case) → full teardown, matching the default trait impl.
-        if flags == 0 || flags & VSOCK_SHUTDOWN_F_BOTH == VSOCK_SHUTDOWN_F_BOTH {
-            self.remove_connection(guest_port, host_port);
-            return;
-        }
-
         let id = VsockConnectionId {
             host_port,
             guest_port,
         };
+        // Both bits set (or flags==0, which is spec-invalid but treated as
+        // worst case) → confirm with OP_RST and perform full teardown.
+        if flags == 0 || flags & VSOCK_SHUTDOWN_F_BOTH == VSOCK_SHUTDOWN_F_BOTH {
+            if let Some(conn) = self.connections.get(&id) {
+                let rst = VsockHeader::new(
+                    VsockAddr::host(host_port),
+                    VsockAddr::new(conn.guest_cid, guest_port),
+                    VsockOp::Rst,
+                );
+                self.enqueue_control_packet(rst);
+            }
+            self.remove_connection(guest_port, host_port);
+            return;
+        }
+
         if flags & VSOCK_SHUTDOWN_F_RECEIVE != 0 {
             if let Some(conn) = self.connections.get_mut(&id) {
                 conn.mark_peer_no_recv();
@@ -128,7 +140,9 @@ impl VsockHostConnections for VsockConnectionManager {
         // agent sends OP_SHUTDOWN F_SEND, but the daemon-side bridge never
         // learns about it and the Docker CLI waits indefinitely for EOF.
         if flags & VSOCK_SHUTDOWN_F_SEND != 0 {
-            if let Some(conn) = self.connections.get(&id) {
+            let mut should_reset = false;
+            if let Some(conn) = self.connections.get_mut(&id) {
+                conn.mark_peer_no_send();
                 let fd = conn.internal_fd.as_raw_fd();
                 // SAFETY: `fd` is borrowed from an `OwnedFd` held by the
                 // connection map; it remains valid for the duration of this
@@ -149,7 +163,46 @@ impl VsockHostConnections for VsockConnectionManager {
                         );
                     }
                 }
+                if conn.host_no_send() {
+                    // Both send halves are closed; schedule OP_RST teardown
+                    // (which runs after any pending OP_SHUTDOWN(F_SEND)).
+                    should_reset = true;
+                }
             }
+            if should_reset {
+                self.reset_connection(guest_port, host_port);
+            }
+        }
+    }
+
+    fn reject_guest_request(
+        &mut self,
+        guest_cid: u64,
+        guest_port: u32,
+        host_cid: u64,
+        host_port: u32,
+        socket_type: u16,
+    ) {
+        let mut rst = VsockHeader::new(
+            VsockAddr::new(host_cid, host_port),
+            VsockAddr::new(guest_cid, guest_port),
+            VsockOp::Rst,
+        );
+        rst.socket_type = socket_type;
+        self.enqueue_control_packet(rst);
+    }
+
+    fn reset_connection(&mut self, guest_port: u32, host_port: u32) {
+        let id = VsockConnectionId {
+            host_port,
+            guest_port,
+        };
+        if let Some(conn) = self.connections.get_mut(&id) {
+            conn.rx_queue.enqueue(RxOps::RESET);
+            if !self.backend_rxq.contains(&id) {
+                self.backend_rxq.push_back(id);
+            }
+            self.ring_doorbell();
         }
     }
 }

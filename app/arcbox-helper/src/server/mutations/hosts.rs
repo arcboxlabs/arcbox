@@ -1,7 +1,8 @@
 //! `/etc/hosts` alias for the guest-data NFS mount.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use arcbox_helper::HelperError;
 use arcbox_helper::{HOSTS_ALIAS_LINE as MANAGED_LINE, hosts_alias_installed};
@@ -9,35 +10,47 @@ use arcbox_helper::{HOSTS_ALIAS_LINE as MANAGED_LINE, hosts_alias_installed};
 use crate::server::fs_root;
 
 const HOSTS_PATH: &str = "/etc/hosts";
-const HOSTS_TMP_PATH: &str = "/etc/hosts.arcbox.tmp";
 const MARKER: &str = "# managed by arcbox-helper";
+
+/// Serializes `/etc/hosts` read-modify-write updates across concurrent RPCs.
+static HOSTS_LOCK: Mutex<()> = Mutex::new(());
 
 fn hosts_path() -> PathBuf {
     fs_root::resolve(HOSTS_PATH)
 }
 
-fn hosts_tmp_path() -> PathBuf {
-    fs_root::resolve(HOSTS_TMP_PATH)
-}
-
 pub fn install() -> Result<(), HelperError> {
-    let content = read_hosts()?;
-    match with_alias(&content) {
-        Some(updated) => write_hosts(&updated),
-        None => Ok(()),
-    }
+    install_at(&hosts_path(), fs_root::test_root().is_some())
 }
 
 pub fn uninstall() -> Result<(), HelperError> {
-    let content = read_hosts()?;
-    match without_alias(&content) {
-        Some(updated) => write_hosts(&updated),
+    uninstall_at(&hosts_path(), fs_root::test_root().is_some())
+}
+
+pub fn status() -> Result<bool, HelperError> {
+    let _guard = HOSTS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(hosts_alias_installed(&read_hosts_at(
+        &hosts_path(),
+        fs_root::test_root().is_some(),
+    )?))
+}
+
+fn install_at(hosts: &Path, allow_missing: bool) -> Result<(), HelperError> {
+    let _guard = HOSTS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let content = read_hosts_at(hosts, allow_missing)?;
+    match with_alias(&content) {
+        Some(updated) => write_hosts_at(hosts, &updated),
         None => Ok(()),
     }
 }
 
-pub fn status() -> Result<bool, HelperError> {
-    Ok(hosts_alias_installed(&read_hosts()?))
+fn uninstall_at(hosts: &Path, allow_missing: bool) -> Result<(), HelperError> {
+    let _guard = HOSTS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let content = read_hosts_at(hosts, allow_missing)?;
+    match without_alias(&content) {
+        Some(updated) => write_hosts_at(hosts, &updated),
+        None => Ok(()),
+    }
 }
 
 fn with_alias(content: &str) -> Option<String> {
@@ -72,39 +85,30 @@ fn is_managed(line: &str) -> bool {
     line.contains(MARKER)
 }
 
-fn read_hosts() -> Result<String, HelperError> {
-    let path = hosts_path();
-    match fs::read_to_string(&path) {
+fn read_hosts_at(path: &Path, allow_missing: bool) -> Result<String, HelperError> {
+    match fs::read_to_string(path) {
         Ok(s) => Ok(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs_root::test_root().is_some() => {
-            Ok(String::new())
-        }
-        Err(e) => Err(HelperError::io("read", &path, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => Ok(String::new()),
+        Err(e) => Err(HelperError::io("read", path, e)),
     }
 }
 
-fn write_hosts(content: &str) -> Result<(), HelperError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let hosts = hosts_path();
-    let tmp = hosts_tmp_path();
-
+fn write_hosts_at(hosts: &Path, content: &str) -> Result<(), HelperError> {
     if let Some(parent) = hosts.parent() {
         fs::create_dir_all(parent).map_err(|e| HelperError::io("create_dir", parent, e))?;
     }
-
-    fs::write(&tmp, content).map_err(|e| HelperError::io("write", &tmp, e))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
-        .map_err(|e| HelperError::io("chmod", &tmp, e))?;
-    fs::rename(&tmp, &hosts).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        HelperError::io("rename", &hosts, e)
-    })
+    arcbox_atomic_file::write_public(hosts, content.as_bytes())?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MANAGED_LINE, MARKER, with_alias, without_alias};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use arcbox_helper::hosts_alias_installed;
+
+    use super::{MANAGED_LINE, MARKER, install_at, uninstall_at, with_alias, without_alias};
 
     const BASE: &str = "##\n127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n";
 
@@ -140,5 +144,61 @@ mod tests {
         let content = format!("10.0.0.1\tArcBox\n{MANAGED_LINE}\n");
         let removed = without_alias(&content).expect("managed line present");
         assert_eq!(removed, "10.0.0.1\tArcBox\n");
+    }
+
+    #[test]
+    fn atomic_install_and_uninstall_preserve_public_mode_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, BASE).unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+
+        install_at(&hosts, false).unwrap();
+        let after_install = fs::read_to_string(&hosts).unwrap();
+        assert!(hosts_alias_installed(&after_install));
+        assert_eq!(
+            fs::metadata(&hosts).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        uninstall_at(&hosts, false).unwrap();
+        assert_eq!(fs::read_to_string(&hosts).unwrap(), BASE);
+        assert_eq!(
+            fs::metadata(&hosts).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["hosts"]);
+    }
+
+    #[test]
+    fn concurrent_updates_stay_serialized_without_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, BASE).unwrap();
+
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let hosts = &hosts;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        if i % 2 == 0 {
+                            install_at(hosts, false).unwrap();
+                        } else {
+                            uninstall_at(hosts, false).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        install_at(&hosts, false).unwrap();
+        let final_content = fs::read_to_string(&hosts).unwrap();
+        assert!(final_content.starts_with(BASE));
+        assert_eq!(final_content.matches(MANAGED_LINE).count(), 1);
     }
 }

@@ -117,6 +117,12 @@ pub enum Error {
     /// A request violates the host's certificate policy.
     #[error("invalid certificate request: {0}")]
     InvalidRequest(&'static str),
+    /// The user's default macOS Keychain is locked while user interaction is disabled.
+    #[cfg(target_os = "macos")]
+    #[error(
+        "default macOS Keychain is locked (unlock the login Keychain in a GUI session or disable local HTTPS with `[tls] enabled = false`)"
+    )]
+    KeychainLocked,
     /// A Keychain operation failed. No file-backed key is substituted.
     #[cfg(target_os = "macos")]
     #[error("keychain: {0}")]
@@ -143,8 +149,94 @@ impl Error {
 }
 
 #[cfg(target_os = "macos")]
+const OS_STATUS_ERROR_DOMAIN: &str = "NSOSStatusErrorDomain";
+#[cfg(target_os = "macos")]
+const ERR_SEC_AUTH_FAILED: isize = -25293;
+#[cfg(target_os = "macos")]
+const ERR_SEC_INTERACTION_NOT_ALLOWED: isize = -25308;
+#[cfg(target_os = "macos")]
+const ERR_SEC_INTERACTION_REQUIRED: isize = -25337;
+/// Returned by `SecKeyCreateSignature` (`errAuthorizationInternal`) when a file
+/// Keychain is locked while `SecKeychainSetUserInteractionAllowed(false)` is active.
+#[cfg(target_os = "macos")]
+const ERR_AUTHORIZATION_INTERNAL: isize = -60008;
+
+#[cfg(target_os = "macos")]
+fn classify_cf_error(
+    domain: &str,
+    code: isize,
+    keychain_unlocked: Option<bool>,
+    description: &str,
+) -> Error {
+    if domain == OS_STATUS_ERROR_DOMAIN
+        && (matches!(
+            code,
+            ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_INTERACTION_REQUIRED
+        ) || (matches!(code, ERR_SEC_AUTH_FAILED | ERR_AUTHORIZATION_INTERNAL)
+            && keychain_unlocked == Some(false)))
+    {
+        return Error::KeychainLocked;
+    }
+    Error::Security(format!("{description} (domain={domain}, code={code})"))
+}
+
+#[cfg(target_os = "macos")]
 impl From<core_foundation::error::CFError> for Error {
     fn from(error: core_foundation::error::CFError) -> Self {
-        Self::Security(error.to_string())
+        let domain = error.domain().to_string();
+        let code = error.code();
+        let keychain_unlocked = (domain == OS_STATUS_ERROR_DOMAIN
+            && matches!(code, ERR_SEC_AUTH_FAILED | ERR_AUTHORIZATION_INTERNAL))
+        .then(|| KeychainAuthority::default_keychain_is_unlocked().ok())
+        .flatten();
+        classify_cf_error(&domain, code, keychain_unlocked, &error.to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cf_error_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_locked_keychain_osstatus_codes_and_preserves_other_diagnostics() {
+        for code in [
+            ERR_SEC_INTERACTION_NOT_ALLOWED,
+            ERR_SEC_INTERACTION_REQUIRED,
+        ] {
+            assert!(matches!(
+                classify_cf_error(OS_STATUS_ERROR_DOMAIN, code, None, "interaction disallowed"),
+                Error::KeychainLocked
+            ));
+        }
+        for (code, desc) in [
+            (ERR_SEC_AUTH_FAILED, "failed to generate CDSA key"),
+            (
+                ERR_AUTHORIZATION_INTERNAL,
+                "Unable to obtain authorization for this operation",
+            ),
+        ] {
+            assert!(matches!(
+                classify_cf_error(OS_STATUS_ERROR_DOMAIN, code, Some(false), desc),
+                Error::KeychainLocked
+            ));
+            for unlocked in [Some(true), None] {
+                match classify_cf_error(OS_STATUS_ERROR_DOMAIN, code, unlocked, desc) {
+                    Error::Security(message) => {
+                        assert!(message.contains(desc));
+                        assert!(message.contains(&format!("code={code}")));
+                    }
+                    other => panic!("expected Error::Security, got {other:?}"),
+                }
+            }
+        }
+        assert!(matches!(
+            classify_cf_error(
+                "CustomDomain",
+                ERR_SEC_INTERACTION_NOT_ALLOWED,
+                Some(false),
+                "other"
+            ),
+            Error::Security(_)
+        ));
     }
 }

@@ -79,7 +79,7 @@ message Template {
 }
 
 // Default configuration a template applies to sandboxes created from it.
-// `limits`, `cmd`, and `env` can be overridden per sandbox — the
+// `limits`, `cmd`, `env`, and `network` can be overridden per sandbox — the
 // override/merge rules, including the `no_default_cmd`/`no_default_env`
 // explicit-empty flags, live on the CreateSandboxRequest fields.
 // `exposed_ports` and `ready_probe` have no per-create counterpart and
@@ -97,6 +97,9 @@ message TemplateDefaults {
     // How to decide the sandbox is ready for use (unset = READY as soon
     // as the VM accepts executions).
     ReadyProbe ready_probe = 5;
+    // Default network and egress policy (unset = daemon default; replaced
+    // wholesale when CreateSandboxRequest.network is set).
+    NetworkSpec network = 6;
 }
 
 // Readiness probe run inside a sandbox after boot.

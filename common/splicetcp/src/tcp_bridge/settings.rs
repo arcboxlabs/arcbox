@@ -18,10 +18,29 @@ impl TcpBridge {
         proxy_env: arcbox_fakeip::proxy_detect::ProxyEnvironment,
     ) {
         self.dns_log = Some(dns_log);
-        self.egress = std::sync::Arc::new(crate::egress::DefaultEgress::new(
+        self.proxy_env = Some(proxy_env);
+        self.rebuild_default_egress();
+    }
+
+    /// Configures the built-in outbound [`crate::EgressPolicy`], preserving any
+    /// proxy environment previously installed via [`Self::set_proxy_awareness`].
+    pub fn set_egress_policy(&mut self, policy: crate::EgressPolicy) {
+        self.egress_policy = policy;
+        self.rebuild_default_egress();
+    }
+
+    /// Returns the currently configured [`crate::EgressPolicy`].
+    #[must_use]
+    pub fn egress_policy(&self) -> &crate::EgressPolicy {
+        &self.egress_policy
+    }
+
+    fn rebuild_default_egress(&mut self) {
+        self.egress = std::sync::Arc::new(crate::egress::DefaultEgress::with_policy(
             self.gateway_ip,
-            Some(proxy_env),
+            self.proxy_env.clone(),
             SYN_GATE_CONNECT_TIMEOUT_SECS,
+            self.egress_policy.clone(),
         ));
     }
 

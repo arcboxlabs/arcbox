@@ -19,6 +19,12 @@ use serde::de::DeserializeOwned;
 const MAX_FRAME: usize = 16 << 20;
 
 /// Writes `msg` as one frame, with `fd` attached when given.
+///
+/// When `fd` is an `AF_UNIX` socket on macOS, the caller must keep it open
+/// until the peer has finished receiving it (for example, until the peer
+/// closes a one-shot control connection). Closing the sender's last open
+/// descriptor while the socket is still in flight in `SCM_RIGHTS` allows
+/// XNU's `unp_gc()` to flush its receive side during `unp_externalize()`.
 pub fn send<T: Serialize>(
     sock: &UnixStream,
     msg: &T,

@@ -103,7 +103,8 @@ fn l3_rejects_invalid_headers_and_oversized_input() {
     assert!(device.rx_queue.is_empty());
     assert!(device.gated_syns.is_empty());
     assert!(device.intercepted.is_empty());
-    assert_eq!(device.pool.free_count(), 1);
+    assert_eq!(device.pool.small().free_count(), 1);
+    assert_eq!(device.pool.large().free_count(), 1);
 }
 
 #[test]
@@ -186,7 +187,8 @@ fn classification_validates_lengths_before_retention() {
         assert!(device.rx_queue.is_empty());
         assert!(device.gated_syns.is_empty());
         assert!(device.intercepted.is_empty());
-        assert_eq!(device.pool.free_count(), 1);
+        assert_eq!(device.pool.small().free_count(), 1);
+        assert_eq!(device.pool.large().free_count(), 1);
         for frame in [&tcp, &udp] {
             let mut padded = frame[ETH_HEADER_LEN - offset..].to_vec();
             padded.extend_from_slice(&[0xee; 31]);

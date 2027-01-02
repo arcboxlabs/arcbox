@@ -40,6 +40,7 @@ impl GuestNic {
         mtu: usize,
         shared_dns: Option<&arcbox_net::dns::SharedDns>,
         proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+        options: arcbox_net::darwin::guest_nat::GuestNatOptions,
     ) -> Result<Self> {
         use arcbox_net::darwin::guest_nat::{self, GuestNat};
 
@@ -75,7 +76,7 @@ impl GuestNic {
             datapath,
             inbound,
             cancel,
-        } = GuestNat::new(host_fd, mtu, shared_dns, proxy_env);
+        } = GuestNat::with_options(host_fd, mtu, shared_dns, proxy_env, options);
         tracing::info!(
             "Custom network stack: socket proxy (gateway={}, guest={})",
             guest_nat::GATEWAY_IP,

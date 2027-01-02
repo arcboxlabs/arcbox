@@ -1,6 +1,8 @@
 use super::fd::{fd_read, fd_write, set_nonblocking, write_to_guest};
 use super::guest_tx::{DeliveryClass, GuestTx, LOSSY_QUEUE_CAP};
-use super::intercept::build_dns_servfail_response;
+use super::intercept::{
+    build_dns_servfail_response, handle_intercepted_frame, parse_ipv4_udp_datagram,
+};
 use super::*;
 use std::os::fd::{FromRawFd, RawFd};
 
@@ -358,7 +360,7 @@ async fn guest_batch_promotes_handshake_before_following_payload() {
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         let mut params = TcpFrameParams {
             src_ip: guest_ip,
-            dst_ip: Ipv4Addr::LOCALHOST,
+            dst_ip: gateway_ip,
             src_port: 40400,
             dst_port: listener.local_addr().unwrap().port(),
             seq: 1001,
@@ -423,4 +425,565 @@ async fn guest_batch_promotes_handshake_before_following_payload() {
         .unwrap()
         .unwrap();
     result.expect("one guest batch must deliver payload and FIN after handshake promotion");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forged_direct_loopback_syn_from_guest_is_blocked() {
+    use arcbox_packet::ethernet::{SynParams, build_tcp_syn_frame};
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let dst_port = listener.local_addr().unwrap().port();
+    let cancel = CancellationToken::new();
+    let (datapath, guest) = fixture(&cancel);
+    let running = tokio::spawn(datapath.run());
+
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let syn = build_tcp_syn_frame(&SynParams {
+            src_ip: GUEST_IP,
+            dst_ip: Ipv4Addr::LOCALHOST,
+            src_port: 40401,
+            dst_port,
+            seq: 5000,
+            src_mac: GUEST_MAC,
+            dst_mac: GATEWAY_MAC,
+            mss: 1460,
+            wscale: None,
+            sack_permitted: false,
+        });
+        assert_eq!(fd_write(guest.as_raw_fd(), &syn).unwrap(), syn.len());
+
+        let mut frame = [0u8; 1500];
+        let n = guest.recv(&mut frame).await.unwrap();
+        assert!(n >= 54, "expected TCP RST frame, got {n} bytes");
+        assert_ne!(
+            frame[47] & 0x04,
+            0,
+            "forged direct 127.0.0.1 SYN must draw RST, got flags {:#04x}",
+            frame[47]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "host loopback listener must never see forged direct 127.0.0.1 guest SYN"
+        );
+    })
+    .await;
+
+    cancel.cancel();
+    running.await.unwrap().unwrap();
+    result.expect("forged direct loopback SYN check must complete");
+}
+
+/// Builds a raw Ethernet + IPv4 + UDP frame to `GATEWAY_IP:53` for bounds testing.
+fn build_raw_ipv4_udp_frame(
+    ihl_words: u8,
+    ip_total_len: u16,
+    flags_frag: u16,
+    src_port: u16,
+    udp_len: u16,
+    payload: &[u8],
+    trailing_pad: usize,
+) -> Vec<u8> {
+    let ihl_bytes = usize::from(ihl_words).max(5) * 4;
+    let mut frame = Vec::with_capacity(14 + ihl_bytes + 8 + payload.len() + trailing_pad);
+    frame.extend_from_slice(&GATEWAY_MAC);
+    frame.extend_from_slice(&GUEST_MAC);
+    frame.extend_from_slice(&[0x08, 0x00]);
+    let ip_start = frame.len();
+    frame.resize(ip_start + ihl_bytes, 0);
+    frame[ip_start] = 0x40 | (ihl_words & 0x0F);
+    frame[ip_start + 2..ip_start + 4].copy_from_slice(&ip_total_len.to_be_bytes());
+    frame[ip_start + 6..ip_start + 8].copy_from_slice(&flags_frag.to_be_bytes());
+    frame[ip_start + 8] = 64;
+    frame[ip_start + 9] = 17;
+    frame[ip_start + 12..ip_start + 16].copy_from_slice(&GUEST_IP.octets());
+    frame[ip_start + 16..ip_start + 20].copy_from_slice(&GATEWAY_IP.octets());
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&53u16.to_be_bytes());
+    frame.extend_from_slice(&udp_len.to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(payload);
+    frame.resize(frame.len() + trailing_pad, 0);
+    frame
+}
+
+#[tokio::test]
+async fn dns_and_dhcp_intercept_reject_malformed_bounds_without_panicking() {
+    use crate::darwin::classifier::{InterceptedFrame, InterceptedKind};
+    use crate::datapath::FrameBuf;
+
+    // Exact audit crash reproducer: IHL=0 with a 24-byte frame (dns_start=22 < 24,
+    // previously panicked reading frame[ip_start + 15] at index 29).
+    let mut ihl_zero_24 = vec![0u8; 24];
+    ihl_zero_24[12..14].copy_from_slice(&[0x08, 0x00]);
+    ihl_zero_24[14] = 0x40; // IPv4 version=4, IHL=0
+    assert!(parse_ipv4_udp_datagram(&ihl_zero_24).is_none());
+
+    let query = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'a', 0x00,
+        0x00, 0x01, 0x00, 0x01,
+    ];
+    let valid_udp_len = (8 + query.len()) as u16;
+    let valid_ip_len = 20 + valid_udp_len;
+
+    let mut malformed_cases = vec![vec![], vec![0u8; 10], ihl_zero_24];
+    for (ihl, ip_len, frag, udp_len, pad) in [
+        (4, valid_ip_len, 0, valid_udp_len, 0),      // IHL = 16 < 20
+        (15, valid_ip_len, 0, valid_udp_len, 0),     // IHL = 60 > ip_total_len
+        (5, valid_ip_len + 20, 0, valid_udp_len, 0), // ip_total_len > frame.len()
+        (5, u16::MAX, 0, valid_udp_len, 0),          // ip_total_len near u16::MAX
+        (5, 27, 0, valid_udp_len, 0),                // ip_total_len < ihl + 8
+        (5, valid_ip_len, 0, 7, 0),                  // udp_len < 8
+        (5, valid_ip_len, 0, valid_udp_len + 1, 16), // udp_len > ip_end - l4_start
+        (5, valid_ip_len, 1, valid_udp_len, 0),      // fragmented IPv4 frame
+    ] {
+        malformed_cases.push(build_raw_ipv4_udp_frame(
+            ihl, ip_len, frag, 53000, udp_len, &query, pad,
+        ));
+    }
+
+    let cancel = CancellationToken::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel(16);
+    let mut guest_tx = GuestTx::new(None);
+    let mut egress = HostEgress::new(
+        GATEWAY_IP,
+        GATEWAY_MAC,
+        GUEST_IP,
+        reply_tx.clone(),
+        cancel.clone(),
+        1500,
+    );
+    let mut dhcp = DhcpServer::new(crate::dhcp::DhcpConfig::new(
+        GATEWAY_IP,
+        Ipv4Addr::new(255, 255, 255, 0),
+    ));
+    let dns = std::sync::Arc::new(DnsForwarder::new(
+        crate::dns::DnsConfig::default().with_upstream(vec![]),
+    ));
+    let dns_log = crate::darwin::dns_log::DnsResolutionLog::new();
+
+    for bad in malformed_cases {
+        assert!(parse_ipv4_udp_datagram(&bad).is_none());
+        for kind in [InterceptedKind::Dns, InterceptedKind::Dhcp] {
+            let intercepted = InterceptedFrame {
+                frame: FrameBuf::from(bad.clone()),
+                kind,
+            };
+            handle_intercepted_frame(
+                &intercepted,
+                &mut guest_tx,
+                &mut egress,
+                &mut dhcp,
+                &dns,
+                &reply_tx,
+                &dns_log,
+                &cancel,
+                GATEWAY_IP,
+                GATEWAY_MAC,
+                GUEST_MAC,
+                1500,
+            );
+        }
+    }
+    assert!(!guest_tx.has_backlog());
+    assert!(reply_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn dns_intercept_slices_payload_by_udp_len_stripping_ethernet_padding() {
+    use crate::darwin::classifier::{InterceptedFrame, InterceptedKind};
+    use crate::datapath::FrameBuf;
+
+    // Short 17-byte DNS query ("x.") whose Ethernet+IPv4+UDP frame is 59 bytes,
+    // padded with trailing 0x00 bytes on the wire to >= 60 bytes.
+    let query = vec![
+        0xCA, 0xFE, // ID
+        0x01, 0x00, // RD=1
+        0x00, 0x01, // QDCOUNT=1
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // counts
+        0x01, b'x', 0x00, // QNAME "x."
+        0x00, 0x01, // QTYPE A
+        0x00, 0x01, // QCLASS IN
+    ];
+    let udp_len = (8 + query.len()) as u16;
+    let ip_total_len = 20 + udp_len;
+    // Include both IP trailing bytes (ip_total_len + 4) and 16 bytes of L2 0x00 padding:
+    // strict slicing must cut at `l4_start + udp_len`, stripping both!
+    let padded_frame = build_raw_ipv4_udp_frame(5, ip_total_len + 4, 0, 53123, udp_len, &query, 20);
+    assert!(padded_frame.len() > 60);
+    let parsed = parse_ipv4_udp_datagram(&padded_frame).expect("valid padded frame");
+    assert_eq!(parsed.payload, query.as_slice());
+
+    // Strict mock upstream: returns FORMERR if any trailing 0x00 padding leaked.
+    let upstream_sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let upstream_addr = upstream_sock.local_addr().unwrap();
+    let expected_query = query.clone();
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let (n, peer) = upstream_sock.recv_from(&mut buf).await.unwrap();
+        let received = &buf[..n];
+        let reply = if received == expected_query.as_slice() {
+            arcbox_dns::build_response_a(received, Ipv4Addr::new(93, 184, 216, 34), 60).unwrap()
+        } else {
+            // Simulate strict upstream FORMERR on trailing padding bytes.
+            let mut formerr = expected_query[..12].to_vec();
+            formerr[2] = 0x81;
+            formerr[3] = 0x81; // RCODE=1 (FORMERR)
+            formerr
+        };
+        upstream_sock.send_to(&reply, peer).await.unwrap();
+        n
+    });
+
+    let cancel = CancellationToken::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel(16);
+    let mut guest_tx = GuestTx::new(None);
+    let mut egress = HostEgress::new(
+        GATEWAY_IP,
+        GATEWAY_MAC,
+        GUEST_IP,
+        reply_tx.clone(),
+        cancel.clone(),
+        1500,
+    );
+    let mut dhcp = DhcpServer::new(crate::dhcp::DhcpConfig::new(
+        GATEWAY_IP,
+        Ipv4Addr::new(255, 255, 255, 0),
+    ));
+    let dns = std::sync::Arc::new(DnsForwarder::new(
+        crate::dns::DnsConfig::default().with_upstream(vec![upstream_addr]),
+    ));
+    let dns_log = crate::darwin::dns_log::DnsResolutionLog::new();
+
+    let intercepted = InterceptedFrame {
+        frame: FrameBuf::from(padded_frame),
+        kind: InterceptedKind::Dns,
+    };
+    handle_intercepted_frame(
+        &intercepted,
+        &mut guest_tx,
+        &mut egress,
+        &mut dhcp,
+        &dns,
+        &reply_tx,
+        &dns_log,
+        &cancel,
+        GATEWAY_IP,
+        GATEWAY_MAC,
+        GUEST_MAC,
+        1500,
+    );
+
+    let received_len = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received_len,
+        query.len(),
+        "upstream resolver must receive exact DNS payload without Ethernet padding"
+    );
+
+    let reply_frame = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        .await
+        .unwrap()
+        .expect("expected DNS reply frame");
+    let reply_udp = parse_ipv4_udp_datagram(&reply_frame).expect("valid DNS reply UDP frame");
+    assert_eq!(
+        reply_udp.payload[3] & 0x0F,
+        0,
+        "upstream reply must be NOERROR, not FORMERR"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn idle_datapath_loop_sleeps_at_zero_hz_and_resumes_on_packet() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    struct PollCounter<F> {
+        inner: Pin<Box<F>>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<F: Future> Future for PollCounter<F> {
+        type Output = F::Output;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let (datapath, guest) = fixture(&cancel);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let running = tokio::spawn(PollCounter {
+        inner: Box::pin(datapath.run()),
+        polls: Arc::clone(&polls),
+    });
+
+    // Let the datapath initialize and park in `tokio::select!`.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    let idle_polls = polls.load(Ordering::SeqCst);
+    assert!(idle_polls >= 1);
+
+    // Advance virtual time by 120s in 1s steps: neither fastpath_tick (20ms),
+    // timer_wheel_tick (1s), nor maintenance (30s) may wake an idle datapath.
+    for _ in 0..120 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        idle_polls,
+        "idle datapath_loop must run at 0 Hz (zero timer wakeups over 120s)"
+    );
+
+    // Injecting an ARP request wakes the datapath immediately and produces a reply.
+    let mut arp = vec![0u8; 42];
+    arp[0..6].copy_from_slice(&[0xFF; 6]);
+    arp[6..12].copy_from_slice(&GUEST_MAC);
+    arp[12..14].copy_from_slice(&[0x08, 0x06]);
+    arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+    arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    arp[18] = 6;
+    arp[19] = 4;
+    arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+    arp[22..28].copy_from_slice(&GUEST_MAC);
+    arp[28..32].copy_from_slice(&GUEST_IP.octets());
+    arp[38..42].copy_from_slice(&GATEWAY_IP.octets());
+    assert_eq!(fd_write(guest.as_raw_fd(), &arp).unwrap(), arp.len());
+
+    let mut reply = [0u8; 128];
+    let n = guest.recv(&mut reply).await.unwrap();
+    assert!(n >= 42);
+    assert_eq!(&reply[12..14], &[0x08, 0x06]);
+    assert_eq!(&reply[20..22], &[0x00, 0x02], "expected ARP reply");
+    assert!(polls.load(Ordering::SeqCst) > idle_polls);
+
+    // Let the common tail yield and park again, then verify it returns to 0 Hz.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let settled_polls = polls.load(Ordering::SeqCst);
+    for _ in 0..120 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        settled_polls,
+        "datapath_loop must return to 0 Hz after traffic quiesces"
+    );
+
+    cancel.cancel();
+    running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn local_and_cached_dns_replies_send_inline_without_spawning() {
+    use crate::darwin::classifier::{InterceptedFrame, InterceptedKind};
+    use crate::datapath::FrameBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let build_dns_query = |txid: u16, name: &str| {
+        let mut q = Vec::with_capacity(64);
+        q.extend_from_slice(&txid.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0x00);
+        q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let udp_len = (8 + q.len()) as u16;
+        let ip_len = 20 + udp_len;
+        InterceptedFrame {
+            frame: FrameBuf::from(build_raw_ipv4_udp_frame(
+                5, ip_len, 0, 53200, udp_len, &q, 0,
+            )),
+            kind: InterceptedKind::Dns,
+        }
+    };
+
+    let upstream_sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let upstream_addr = upstream_sock.local_addr().unwrap();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let _server = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = upstream_sock.recv_from(&mut buf).await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let reply =
+                arcbox_dns::build_response_a(&buf[..n], Ipv4Addr::new(93, 184, 216, 34), 60)
+                    .unwrap();
+            let _ = upstream_sock.send_to(&reply, peer).await;
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel(16);
+    let mut guest_tx = GuestTx::new(None);
+    let mut egress = HostEgress::new(
+        GATEWAY_IP,
+        GATEWAY_MAC,
+        GUEST_IP,
+        reply_tx.clone(),
+        cancel.clone(),
+        1500,
+    );
+    let mut dhcp = DhcpServer::new(crate::dhcp::DhcpConfig::new(
+        GATEWAY_IP,
+        Ipv4Addr::new(255, 255, 255, 0),
+    ));
+    let dns = Arc::new(DnsForwarder::new(
+        crate::dns::DnsConfig::default().with_upstream(vec![upstream_addr]),
+    ));
+    let claim = arcbox_dns::claims::Claim::generated(
+        "myvm.arcbox.local".parse().unwrap(),
+        "myvm".into(),
+        "test".into(),
+    );
+    dns.registry()
+        .write()
+        .unwrap()
+        .replace(
+            "myvm".into(),
+            claim.into(),
+            Some(Ipv4Addr::new(10, 0, 2, 55).into()),
+        )
+        .unwrap();
+    let dns_log = crate::darwin::dns_log::DnsResolutionLog::new();
+
+    // 1. Local hit MUST enqueue reply synchronously before returning (no await/yield).
+    let mut dispatch = |frame: &InterceptedFrame,
+                        log: &crate::darwin::dns_log::DnsResolutionLog| {
+        handle_intercepted_frame(
+            frame,
+            &mut guest_tx,
+            &mut egress,
+            &mut dhcp,
+            &dns,
+            &reply_tx,
+            log,
+            &cancel,
+            GATEWAY_IP,
+            GATEWAY_MAC,
+            GUEST_MAC,
+            1500,
+        );
+    };
+    dispatch(&build_dns_query(0x1111, "myvm.arcbox.local"), &dns_log);
+    let local_frame = reply_rx
+        .try_recv()
+        .expect("local DNS reply must be sent inline via try_send without spawning");
+    assert_eq!(
+        &parse_ipv4_udp_datagram(&local_frame).unwrap().payload[0..2],
+        &[0x11, 0x11]
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 2. First external query misses cache, queries upstream async, and populates DnsCache.
+    dispatch(&build_dns_query(0x2222, "cached.example.com"), &dns_log);
+    let ext_frame1 = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &parse_ipv4_udp_datagram(&ext_frame1).unwrap().payload[0..2],
+        &[0x22, 0x22]
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Second external query hits DnsCache inline (zero spawn, zero upstream UDP traffic).
+    let fresh_log = crate::darwin::dns_log::DnsResolutionLog::new();
+    dispatch(&build_dns_query(0x7788, "cached.example.com"), &fresh_log);
+    let ext_frame2 = reply_rx
+        .try_recv()
+        .expect("cached DNS reply must be sent inline via try_send without spawning");
+    assert_eq!(
+        &parse_ipv4_udp_datagram(&ext_frame2).unwrap().payload[0..2],
+        &[0x77, 0x88]
+    );
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        1,
+        "DnsCache hit must not contact upstream resolver"
+    );
+    assert_eq!(
+        fresh_log.lookup(Ipv4Addr::new(93, 184, 216, 34)).as_deref(),
+        Some("cached.example.com")
+    );
+}
+
+#[tokio::test]
+async fn handshake_retransmit_fires_without_waiting_for_one_second_timer_wheel() {
+    use arcbox_packet::ethernet::{SynParams, build_tcp_syn_frame};
+    use std::time::Instant;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _accept = tokio::spawn(async move {
+        let _ = listener.accept().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let cancel = CancellationToken::new();
+    let (datapath, guest) = fixture(&cancel);
+    let running = tokio::spawn(datapath.run());
+
+    let syn = build_tcp_syn_frame(&SynParams {
+        src_ip: GUEST_IP,
+        dst_ip: GATEWAY_IP,
+        src_port: 49200,
+        dst_port: port,
+        seq: 1000,
+        src_mac: GUEST_MAC,
+        dst_mac: GATEWAY_MAC,
+        mss: 1460,
+        wscale: None,
+        sack_permitted: false,
+    });
+    assert_eq!(fd_write(guest.as_raw_fd(), &syn).unwrap(), syn.len());
+
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), guest.recv(&mut buf))
+        .await
+        .expect("initial SYN-ACK")
+        .unwrap();
+    assert_eq!(buf[14 + 20 + 13] & 0x12, 0x12);
+    assert!(n >= 54);
+
+    // Do not send the completing ACK: the 200 ms handshake retransmit must
+    // fire via the 100 ms retransmit_tick well before the 1 s timer_wheel_tick.
+    let started = Instant::now();
+    let n2 = tokio::time::timeout(Duration::from_millis(700), guest.recv(&mut buf))
+        .await
+        .expect("SYN-ACK retransmit must fire well under 1 s")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(buf[14 + 20 + 13] & 0x12, 0x12);
+    assert!(n2 >= 54);
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(700),
+        "expected ~200-300 ms handshake retransmit, got {elapsed:?}"
+    );
+
+    cancel.cancel();
+    running.await.unwrap().unwrap();
 }

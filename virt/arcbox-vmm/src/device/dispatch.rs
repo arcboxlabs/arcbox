@@ -179,8 +179,9 @@ impl DeviceManager {
                             tracing::info!("Device {} activated", device_id.0);
                         }
 
-                        // Spawn the net-io worker for the primary VirtioNet device.
+                        // Spawn the RX injection workers for primary and bridge VirtioNet devices.
                         self.maybe_spawn_net_rx_worker(device_id, state);
+                        self.maybe_spawn_bridge_rx_worker(device_id, state);
                     }
 
                     // Handle device reset
@@ -222,26 +223,14 @@ impl DeviceManager {
                                     used_addr: mmio_state.queue_device[qi],
                                     size: mmio_state.queue_num[qi],
                                     ready: mmio_state.queue_ready[qi],
-                                    gpa_base: self.guest_ram_gpa,
+                                    gpa_base: self.guest_ram_gpa(),
                                 }
                             } else {
                                 QueueConfig::default()
                             }
                         };
 
-                        if let (Some(ram_base), ram_size) =
-                            (self.guest_ram_base, self.guest_ram_size)
-                        {
-                            // Build a guest memory slice covering the guest RAM region.
-                            // The host pointer `ram_base` maps to GPA `guest_ram_gpa`.
-                            // All GPA-based indices must subtract `gpa_base` to obtain
-                            // the correct offset within this slice.
-                            //
-                            // SAFETY: `ram_base` is the host mapping returned by
-                            // Virtualization.framework and is valid for `ram_size` bytes.
-                            let guest_mem =
-                                unsafe { std::slice::from_raw_parts_mut(ram_base, ram_size) };
-
+                        if let Some(guest_mem) = self.guest_memory() {
                             // VirtioBlock async path: dispatch to worker thread
                             // instead of blocking the vCPU with synchronous I/O.
                             if device.info.device_type == DeviceType::VirtioBlock {
@@ -254,6 +243,30 @@ impl DeviceManager {
                                     // drains avail, does the I/O, and completes.
                                     handle.ring(queue_idx);
                                 }
+                            } else if device.info.device_type == DeviceType::VirtioFs
+                                && let Some(dispatched) = {
+                                    let workers = self
+                                        .fs_workers
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    workers.get(&device_id).map(|h| {
+                                        h.ring(queue_idx);
+                                    })
+                                }
+                            {
+                                let () = dispatched;
+                            } else if device.info.device_type == DeviceType::VirtioBalloon
+                                && let Some(dispatched) = {
+                                    let workers = self
+                                        .balloon_workers
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    workers.get(&device_id).map(|d| {
+                                        d.ring(queue_idx);
+                                    })
+                                }
+                            {
+                                let () = dispatched;
                             }
                             // VirtioNet TX (queue 1): extract ethernet frames
                             // from guest memory and write to the network host fd.
@@ -281,7 +294,6 @@ impl DeviceManager {
                                 // `drain_tx_queue` now publishes the used ring
                                 // (via SplitQueue, with the StoreLoad barrier) and
                                 // avail_event itself; the VMM only raises the IRQ.
-                                let _ = guest_mem;
 
                                 if net_notify && device.info.irq.is_some() {
                                     {
@@ -292,6 +304,18 @@ impl DeviceManager {
                                     }
                                     self.sync_irq_level(device_id);
                                 }
+                            } else if device.info.device_type == DeviceType::VirtioVsock
+                                && (queue_idx == 0 || queue_idx == 2)
+                            {
+                                // Guest posted fresh RX buffers (queue 0) or refilled the
+                                // event queue (queue 2, clearing post-restore TRANSPORT_RESET);
+                                // wake the 0 Hz vsock-io worker.
+                                self.wake_vsock_rx();
+                            } else if device.info.device_type == DeviceType::VirtioConsole
+                                && queue_idx == 0
+                            {
+                                // Guest posted fresh RX buffers; wake the 0 Hz console-io worker.
+                                self.wake_console_rx();
                             } else {
                                 // Generic process_queue for all other devices.
                                 let mut dev = virtio_dev.lock().map_err(|e| {
@@ -301,7 +325,7 @@ impl DeviceManager {
                                 let is_vsock_tx = device.info.device_type
                                     == DeviceType::VirtioVsock
                                     && queue_idx == 1;
-                                match dev.process_queue(queue_idx, guest_mem, &qcfg) {
+                                match dev.process_queue(queue_idx, &guest_mem, &qcfg) {
                                     Ok(completions) if !completions.is_empty() => {
                                         if is_vsock_tx {
                                             tracing::trace!(

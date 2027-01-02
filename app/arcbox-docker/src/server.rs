@@ -60,6 +60,14 @@ impl DockerApiServer {
 
     /// Binds the Docker API socket, returning the listener to serve on.
     ///
+    /// Enforces `0o600` on the user-owned Unix socket and `0o700` on its
+    /// parent when `bind` creates that directory or when it is the daemon's
+    /// own runtime dir (`<data_dir>/run`), so other local UIDs cannot
+    /// traverse it or connect to the Docker Engine proxy while same-UID access
+    /// keeps working directly and through `/var/run/docker.sock`. Any other
+    /// existing parent (e.g. a project dir passed via `--docker-socket`) keeps
+    /// its mode.
+    ///
     /// Separate from [`Self::serve`] so a caller that spawns the serving task
     /// can still fail startup on a bind error: the daemon's Docker socket is
     /// its primary API, and a background task that only logs the failure
@@ -68,18 +76,44 @@ impl DockerApiServer {
     ///
     /// # Errors
     ///
-    /// Returns an error if the socket cannot be bound.
+    /// Returns an error if the socket cannot be bound or its permissions
+    /// cannot be hardened.
     pub fn bind(&self) -> Result<UnixListener> {
-        // Remove existing socket
-        let _ = std::fs::remove_file(&self.config.socket_path);
+        if let Some(parent) = self.config.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let runtime_dir = self.runtime.config().data_dir.join("run");
+            prepare_private_socket_dir(parent, &runtime_dir)?;
+        }
 
-        // Create parent directory if needed
-        if let Some(parent) = self.config.socket_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        match std::fs::remove_file(&self.config.socket_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(DockerError::Server(format!(
+                    "failed to remove stale socket {}: {e}",
+                    self.config.socket_path.display()
+                )));
+            }
         }
 
         let listener = UnixListener::bind(&self.config.socket_path)
-            .map_err(|e| crate::error::DockerError::Server(e.to_string()))?;
+            .map_err(|e| DockerError::Server(e.to_string()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(e) = std::fs::set_permissions(
+                &self.config.socket_path,
+                std::fs::Permissions::from_mode(0o600),
+            ) {
+                let _ = std::fs::remove_file(&self.config.socket_path);
+                return Err(DockerError::Server(format!(
+                    "failed to restrict permissions on {}: {e}",
+                    self.config.socket_path.display()
+                )));
+            }
+        }
 
         tracing::info!(
             "Docker API server listening on {}",
@@ -207,5 +241,211 @@ impl DockerApiServer {
         tracing::info!("Docker API server drained");
 
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn prepare_private_socket_dir(parent: &Path, runtime_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    match std::fs::symlink_metadata(parent) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent).map_err(|err| {
+                DockerError::Server(format!(
+                    "failed to create socket directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| {
+                    DockerError::Server(format!(
+                        "failed to restrict socket directory {}: {err}",
+                        parent.display()
+                    ))
+                },
+            )?;
+        }
+        Err(e) => {
+            return Err(DockerError::Server(format!(
+                "failed to inspect socket directory {}: {e}",
+                parent.display()
+            )));
+        }
+        Ok(_) => {
+            let meta = std::fs::metadata(parent).map_err(|err| {
+                DockerError::Server(format!(
+                    "failed to inspect socket directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+            if !meta.is_dir() {
+                return Err(DockerError::Server(format!(
+                    "socket parent {} is not a directory",
+                    parent.display()
+                )));
+            }
+            // SAFETY: `geteuid` takes no arguments and always returns the process effective UID.
+            let current_euid = unsafe { libc::geteuid() };
+            if meta.uid() == current_euid && same_dir(parent, runtime_dir) {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |err| {
+                        DockerError::Server(format!(
+                            "failed to restrict socket directory {}: {err}",
+                            parent.display()
+                        ))
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_private_socket_dir(parent: &Path, _runtime_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(parent).map_err(|err| {
+        DockerError::Server(format!(
+            "failed to create socket directory {}: {err}",
+            parent.display()
+        ))
+    })
+}
+
+/// Whether `dir` and `other` name the same directory, after resolving symlinks
+/// when both exist.
+#[cfg(unix)]
+fn same_dir(dir: &Path, other: &Path) -> bool {
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(other)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => dir == other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcbox_core::Config;
+    use arcbox_engine::vm_lifecycle::VmLifecycleConfig;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn test_runtime(data_dir: &Path) -> Arc<Runtime> {
+        let config = Config::for_test(data_dir);
+        let vlc = VmLifecycleConfig {
+            skip_vm_check: true,
+            ..Default::default()
+        };
+        Arc::new(Runtime::with_vm_lifecycle_config(config, vlc).expect("test runtime"))
+    }
+
+    #[tokio::test]
+    async fn bind_creates_private_parent_0700_and_socket_0600() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        let socket_path = run_dir.join("docker.sock");
+        let server = DockerApiServer::new(
+            ServerConfig {
+                socket_path: socket_path.clone(),
+            },
+            test_runtime(tmp.path()),
+        );
+
+        let _listener = server.bind().expect("bind socket");
+
+        let dir_mode = std::fs::metadata(&run_dir)
+            .expect("stat run dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "private runtime dir must be 0700");
+
+        let sock_mode = std::fs::symlink_metadata(&socket_path)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "user-owned docker.sock must be 0600");
+
+        // Same-UID connection works both directly and through a symlink (like /var/run/docker.sock).
+        let link_path = tmp.path().join("var-run-docker.sock");
+        std::os::unix::fs::symlink(&socket_path, &link_path).expect("create symlink");
+        tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .expect("direct same-UID connect");
+        tokio::net::UnixStream::connect(&link_path)
+            .await
+            .expect("symlinked same-UID connect");
+    }
+
+    #[tokio::test]
+    async fn bind_tightens_existing_permissive_parent_and_replaces_stale_socket() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&run_dir).expect("create run dir");
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set permissive 0755");
+        let socket_path = run_dir.join("docker.sock");
+        std::fs::write(&socket_path, b"stale").expect("write stale file");
+
+        let server = DockerApiServer::new(
+            ServerConfig {
+                socket_path: socket_path.clone(),
+            },
+            test_runtime(tmp.path()),
+        );
+        let _listener = server.bind().expect("rebind over stale socket");
+
+        let dir_mode = std::fs::metadata(&run_dir)
+            .expect("stat run dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "existing permissive dir must be tightened to 0700"
+        );
+
+        let sock_mode = std::fs::symlink_metadata(&socket_path)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "rebound socket must be 0600");
+    }
+
+    #[tokio::test]
+    async fn bind_leaves_mode_of_unrelated_existing_parent_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755))
+            .expect("set project 0755");
+        let socket_path = project.join("docker.sock");
+
+        let server = DockerApiServer::new(
+            ServerConfig {
+                socket_path: socket_path.clone(),
+            },
+            test_runtime(&data_dir),
+        );
+        let _listener = server.bind().expect("bind in project dir");
+
+        let dir_mode = std::fs::metadata(&project)
+            .expect("stat project dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o755,
+            "an unrelated existing parent keeps its mode"
+        );
+        let sock_mode = std::fs::symlink_metadata(&socket_path)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "the socket is 0600 regardless");
     }
 }

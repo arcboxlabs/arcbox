@@ -74,14 +74,13 @@ fn main() {
                         assert_eq!(syns[0].frame, frame);
                     } else {
                         let mut retained = 0;
-                        assert!(
-                            classifier
-                                .drain_fast_path(|bytes| {
-                                    assert_eq!(bytes, frame);
-                                    retained += 1;
-                                    Some(Vec::new())
-                                })
-                                .is_empty()
+                        assert_eq!(
+                            classifier.drain_fast_path(|bytes| {
+                                assert_eq!(bytes, frame);
+                                retained += 1;
+                                Some(Vec::new())
+                            }),
+                            Vec::<Vec<u8>>::new()
                         );
                         assert_eq!(retained, 1);
                     }

@@ -261,7 +261,10 @@ mod tests {
             boot_args: "console=ttyS0 quiet".into(),
             vcpus: 2,
             memory_mib: 512,
-            network: ComputerNetworkSpec { mode: "tap".into() },
+            network: ComputerNetworkSpec {
+                mode: "tap".into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }

@@ -21,11 +21,12 @@ use tracing::warn;
 use super::clock::{self, ClockPush};
 use crate::agent::GuestAgentFactory;
 use crate::config::RuntimeConfig;
+use crate::environment::{SandboxEgressContext, SandboxNetworkPolicyHook};
 use crate::error::{ComputerError, Result};
 use crate::sandbox::pause::{PAUSED_ROOTFS_FILE, ResumeFailure, ResumedRuntime};
 use crate::sandbox::reconcile::JournaledLease;
 use crate::sandbox::spec::restore_spec;
-use crate::sandbox::{self, ComputerId, ROOTFS_DISK_ID};
+use crate::sandbox::{self, ComputerId, ROOTFS_DISK_ID, SandboxEgressPolicy};
 use crate::snapshot::SnapshotMeta;
 use crate::snapshot_cow::{CowHandle, CowManager};
 
@@ -45,12 +46,14 @@ pub async fn restore_paused(
     snap_meta: &SnapshotMeta,
     vm_dir: &Path,
     networked: bool,
+    egress_policy: &SandboxEgressPolicy,
+    egress_hook: Option<&dyn SandboxNetworkPolicyHook>,
     config: &RuntimeConfig,
     cow_manager: &CowManager,
     driver: &Arc<dyn VmDriver>,
     network: &dyn GuestNetwork,
     agents: &dyn GuestAgentFactory,
-    clock: ClockPush,
+    _clock: ClockPush,
 ) -> std::result::Result<ResumedRuntime, ResumeFailure> {
     // Incrementally-owned resources for the unwind. The lease is held
     // apart from the NIC because it is owed to the pool from `reserve`
@@ -60,6 +63,7 @@ pub async fn restore_paused(
     let mut nic: Option<NicSpec> = None;
     let mut prepared: Option<Arc<dyn PreparedVm>> = None;
     let mut cow_handle: Option<CowHandle> = None;
+    let mut egress_applied = false;
 
     let attempt: Result<ResumedRuntime> = async {
         // Reserve network metadata, journal it, then materialize the
@@ -95,6 +99,11 @@ pub async fn restore_paused(
             .and_then(|record| sandbox::reconcile::write_state_record(vm_dir, &record))
         };
         journal(None, None, lease.as_ref())?;
+        if let Some(hook) = egress_hook {
+            egress_applied = true;
+            hook.prepare_egress_policy(id, lease.as_ref(), egress_policy)
+                .await?;
+        }
         if let Some(lease) = &lease {
             // The resumed guest keeps the addressing its pause checkpoint
             // baked, exactly as Restore does: an invariant guest pairs
@@ -106,6 +115,15 @@ pub async fn restore_paused(
                     .activate(lease, sandbox::attach_mode(snap_meta.net_invariant))
                     .await?,
             );
+        }
+        if let Some(hook) = egress_hook {
+            let ctx = SandboxEgressContext {
+                sandbox_id: id.clone(),
+                lease: lease.clone(),
+                nic: nic.clone(),
+                policy: egress_policy.clone(),
+            };
+            hook.apply_egress_policy(&ctx).await?;
         }
 
         // A fresh VMM, prepared through the driver (or deferred to the
@@ -180,12 +198,9 @@ pub async fn restore_paused(
         let settled_on_load = snap_meta.net_invariant.then(|| identity.clone()).flatten();
         let agent = agents.connect(Arc::clone(&handle), settled_on_load.as_ref())?;
 
-        // The guest wall clock froze at pause time. Nested, the push runs
-        // detached, mirroring restore and cold boot (CORE-80): vm-agent
-        // re-syncs itself from ptp_kvm on every accepted exec connection.
-        // On the host the push is the only clock source and is awaited
-        // (`ClockPush`).
-        clock::push(id, &agent, clock, "resume").await;
+        // Synchronise the frozen guest wall clock and reseed guest kernel
+        // entropy from the host CSPRNG before handing the resumed VM back (V-08).
+        clock::push_restore_entropy(id, &agent, "resume").await?;
 
         // Re-address the guest only when its snapshot is legacy-addressed.
         // An invariant guest (CORE-81) already holds the fixed link-local
@@ -229,6 +244,7 @@ pub async fn restore_paused(
                 config,
                 cow_manager,
                 network,
+                egress_applied.then_some(egress_hook).flatten(),
                 prepared,
                 cow_handle,
                 lease,
@@ -292,6 +308,7 @@ async fn unwind_resume(
     config: &RuntimeConfig,
     cow_manager: &CowManager,
     network: &dyn GuestNetwork,
+    egress_hook: Option<&dyn SandboxNetworkPolicyHook>,
     prepared: Option<Arc<dyn PreparedVm>>,
     cow_handle: Option<CowHandle>,
     net_lease: Option<NetworkLease>,
@@ -317,6 +334,13 @@ async fn unwind_resume(
         && let Err(error) = network.quarantine(lease).await
     {
         warn!(sandbox_id = %id, error = %error, "resume unwind: network quarantine failed");
+        clean = false;
+    }
+
+    if let Some(hook) = egress_hook
+        && let Err(error) = hook.remove_egress_policy(id).await
+    {
+        warn!(sandbox_id = %id, error = %error, "resume unwind: egress policy cleanup failed");
         clean = false;
     }
 

@@ -20,6 +20,12 @@ use crate::connection::{ConnectionState, VsockConnection};
 use crate::manager::VsockConnectionManager;
 use crate::protocol::{VsockHeader, VsockOp};
 
+/// Result of forwarding a guest `OP_RW` payload to a host socketpair fd.
+struct ForwardWriteResult {
+    written: usize,
+    peer_closed: bool,
+}
+
 /// Forwards `buf` to `fd` with partial-write + `EAGAIN` handling.
 ///
 /// A single `libc::write` on a non-blocking socketpair can return short
@@ -27,8 +33,7 @@ use crate::protocol::{VsockHeader, VsockOp};
 /// implementation dropped the tail in both cases, silently truncating
 /// responses larger than the socket buffer (macOS default ~8 KiB). This
 /// helper loops until all bytes are written, the peer closes the fd, or
-/// the deadline expires. Returns the total number of bytes successfully
-/// delivered.
+/// the deadline expires.
 ///
 /// Runs on the vCPU thread via the BSP's TX handler, so we cap the total
 /// poll wait at a few milliseconds per call — enough to let the client
@@ -36,12 +41,13 @@ use crate::protocol::{VsockHeader, VsockOp};
 /// not stall the guest indefinitely. If the cap is hit we return a short
 /// count; `advance_fwd_cnt` then reflects only what was delivered, and
 /// the guest's credit accounting backs off naturally. See ABX-365.
-fn write_all_with_backoff(fd: i32, buf: &[u8]) -> usize {
+fn write_all_with_backoff(fd: i32, buf: &[u8]) -> ForwardWriteResult {
     const MAX_POLL_RETRIES: u32 = 16;
     const POLL_TIMEOUT_MS: libc::c_int = 2; // total worst case: 32 ms
 
     let mut offset = 0usize;
     let mut eagain_retries = 0u32;
+    let mut peer_closed = false;
 
     while offset < buf.len() {
         // SAFETY: fd is a valid connected socket from the manager;
@@ -62,6 +68,7 @@ fn write_all_with_backoff(fd: i32, buf: &[u8]) -> usize {
             }
             Ordering::Equal => {
                 // Peer closed. Nothing more we can do.
+                peer_closed = true;
                 break;
             }
             Ordering::Less => {
@@ -86,6 +93,13 @@ fn write_all_with_backoff(fd: i32, buf: &[u8]) -> usize {
                         let _ = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
                     }
                     Some(libc::EINTR) => {}
+                    Some(e) if e == libc::EPIPE || e == libc::ECONNRESET => {
+                        tracing::debug!(
+                            "Vsock: write to fd {fd} closed by host peer at offset {offset}: {err}"
+                        );
+                        peer_closed = true;
+                        break;
+                    }
                     _ => {
                         tracing::warn!("Vsock: write to fd {fd} failed at offset {offset}: {err}");
                         break;
@@ -95,7 +109,10 @@ fn write_all_with_backoff(fd: i32, buf: &[u8]) -> usize {
         }
     }
 
-    offset
+    ForwardWriteResult {
+        written: offset,
+        peer_closed,
+    }
 }
 
 /// Vsock device configuration.
@@ -167,6 +184,9 @@ impl VirtioVsock {
     pub const HOST_CID: u64 = HOST_CID;
     /// Reserved CID.
     pub const RESERVED_CID: u64 = RESERVED_CID;
+    /// Maximum per-chain TX byte budget (`64 KiB + virtio_vsock_hdr`).
+    /// Prevents a single malicious descriptor chain from triggering large host allocations.
+    pub const MAX_PKT_CHAIN_BYTES: usize = 65_536 + VsockHeader::SIZE;
 
     /// Creates a new vsock device.
     #[must_use]
@@ -369,20 +389,25 @@ impl VirtioVsock {
         let fwd_cnt = { hdr.fwd_cnt };
         let flags = { hdr.flags };
 
+        let socket_type = { hdr.socket_type };
+
         match hdr.operation() {
             Some(VsockOp::Request) => {
                 tracing::debug!(
-                    "Vsock TX: OP_REQUEST src={}:{} dst={}:{}",
+                    "Vsock TX: unhandled guest OP_REQUEST src={}:{} dst={}:{} — replying OP_RST",
                     src_cid,
                     src_port,
                     dst_cid,
                     dst_port,
                 );
+                if let Some(conns) = connections {
+                    conns.reject_guest_request(src_cid, src_port, dst_cid, dst_port, socket_type);
+                }
             }
             Some(VsockOp::Response) => {
                 // Guest accepted a host-initiated connection.
                 // src_port = guest port, dst_port = host ephemeral port.
-                tracing::info!(
+                tracing::debug!(
                     "Vsock TX: OP_RESPONSE — connection established (guest_port={}, host_port={})",
                     src_port,
                     dst_port,
@@ -399,32 +424,38 @@ impl VirtioVsock {
                     if let Some(fd) = conns.fd_for(src_port, dst_port) {
                         if !payload.is_empty() {
                             let total = payload.len();
-                            let forwarded = write_all_with_backoff(fd, payload);
-                            if forwarded > 0 {
-                                tracing::debug!(
+                            let result = write_all_with_backoff(fd, payload);
+                            if result.written > 0 {
+                                tracing::trace!(
                                     "Vsock TX: OP_RW guest_port={} host_port={} -> fd {fd}, {}/{} bytes",
                                     src_port,
                                     dst_port,
-                                    forwarded,
+                                    result.written,
                                     total,
                                 );
                                 // Advance fwd_cnt by the byte count we actually
                                 // delivered to the host socket. If the write
                                 // loop gave up due to sustained EAGAIN or a
-                                // hard error, `forwarded` will be < total and
+                                // hard error, `written` will be < total and
                                 // guest credit accounting will reflect that
                                 // (fewer acks → guest backs off).
                                 #[allow(clippy::cast_possible_truncation)]
                                 {
-                                    conns.advance_fwd_cnt(src_port, dst_port, forwarded as u32);
+                                    conns.advance_fwd_cnt(
+                                        src_port,
+                                        dst_port,
+                                        result.written as u32,
+                                    );
                                 }
                             }
-                            if forwarded < total {
+                            if result.peer_closed {
+                                conns.reset_connection(src_port, dst_port);
+                            } else if result.written < total {
                                 tracing::warn!(
                                     "Vsock TX: truncated write guest_port={} host_port={}: only {}/{} bytes forwarded (ABX-365)",
                                     src_port,
                                     dst_port,
-                                    forwarded,
+                                    result.written,
                                     total,
                                 );
                             }
@@ -493,7 +524,7 @@ impl VirtioVsock {
     /// When the guest sends data to this port, it will be written to the fd.
     /// When the fd has data, it will be injected into the guest RX queue.
     pub fn add_host_connection(&mut self, guest_port: u32, fd: std::os::unix::io::RawFd) {
-        tracing::info!("Vsock: host connection for guest port {guest_port} -> fd {fd}");
+        tracing::debug!("Vsock: host connection for guest port {guest_port} -> fd {fd}");
         self.host_connections.insert(guest_port, fd);
     }
 
@@ -518,14 +549,30 @@ impl VirtioVsock {
                 .ok_or_else(|| VirtioError::NotReady("TX queue not ready".into()))?;
 
             while let Some((head_idx, chain)) = queue.pop_avail() {
-                let mut data = Vec::new();
+                let descs: Vec<_> = chain.copied().collect();
+                let total_bytes = descs
+                    .iter()
+                    .filter(|d| !d.is_write_only())
+                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+                let Some(total_bytes) = total_bytes.filter(|&n| n <= Self::MAX_PKT_CHAIN_BYTES)
+                else {
+                    tracing::warn!(
+                        "Vsock TX: descriptor chain {} exceeds max packet size ({} bytes), dropping",
+                        head_idx,
+                        Self::MAX_PKT_CHAIN_BYTES
+                    );
+                    raw_packets.push((head_idx, Vec::new()));
+                    continue;
+                };
 
-                for desc in chain {
+                let mut data = Vec::with_capacity(total_bytes);
+                for desc in descs {
                     if !desc.is_write_only() {
                         // Read-only buffers contain the guest-produced packet.
                         let start = desc.addr as usize;
-                        let end = start + desc.len as usize;
-                        if end <= memory.len() {
+                        if let Some(end) = start.checked_add(desc.len as usize)
+                            && end <= memory.len()
+                        {
                             data.extend_from_slice(&memory[start..end]);
                         }
                     }

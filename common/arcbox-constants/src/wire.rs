@@ -91,6 +91,15 @@ pub enum MessageType {
     OpenMachineWebRequest = 0x001B,
     /// Replaces the complete machine web policy.
     ReplaceMachineWebRequest = 0x001C,
+    /// Inject the host's local CA certificate into a container's writable
+    /// rootfs layer inside the guest (payload:
+    /// `arcbox.v1.InjectContainerCaRequest`). Answered with
+    /// [`Self::InjectContainerCaResponse`].
+    InjectContainerCaRequest = 0x001D,
+    /// Reclaim clean guest file page cache after verifying in-guest quiescence
+    /// (payload: `arcbox.v1.ReclaimMemoryRequest`). Answered with
+    /// [`Self::ReclaimMemoryResponse`].
+    ReclaimMemoryRequest = 0x001E,
     /// Ask a distro machine's agent to serve the machine's root over NFSv3
     /// on its bridge NIC (payload: `arcbox.v1.EnsureMachineExportRequest`).
     /// Answered with [`Self::EnsureMachineExportResponse`]. The host daemon
@@ -347,6 +356,12 @@ pub enum MessageType {
     OpenMachineWebResponse = 0x101B,
     /// Acknowledges the complete machine web policy.
     MachineWebAck = 0x101C,
+    /// Answers [`Self::InjectContainerCaRequest`] (payload:
+    /// `arcbox.v1.InjectContainerCaResponse`).
+    InjectContainerCaResponse = 0x101D,
+    /// Answers [`Self::ReclaimMemoryRequest`] (payload:
+    /// `arcbox.v1.ReclaimMemoryResponse`).
+    ReclaimMemoryResponse = 0x101E,
     /// Answers [`Self::EnsureMachineExportRequest`] (payload:
     /// `arcbox.v1.EnsureMachineExportResponse`).
     EnsureMachineExportResponse = 0x10A8,
@@ -515,6 +530,8 @@ impl MessageType {
             0x001A => Some(Self::ReconcileGuestTrustRequest),
             0x001B => Some(Self::OpenMachineWebRequest),
             0x001C => Some(Self::ReplaceMachineWebRequest),
+            0x001D => Some(Self::InjectContainerCaRequest),
+            0x001E => Some(Self::ReclaimMemoryRequest),
             0x00A8 => Some(Self::EnsureMachineExportRequest),
             0x0090 => Some(Self::KubernetesLoadBalancersRequest),
             // Sandbox CRUD requests.
@@ -600,6 +617,8 @@ impl MessageType {
             0x101A => Some(Self::ReconcileGuestTrustResponse),
             0x101B => Some(Self::OpenMachineWebResponse),
             0x101C => Some(Self::MachineWebAck),
+            0x101D => Some(Self::InjectContainerCaResponse),
+            0x101E => Some(Self::ReclaimMemoryResponse),
             0x10A8 => Some(Self::EnsureMachineExportResponse),
             0x1090 => Some(Self::KubernetesLoadBalancersResponse),
             0x1030 => Some(Self::PortBindingsChanged),
@@ -721,16 +740,20 @@ impl MessageType {
         )
     }
 
-    /// Returns true for requests the host sends on a timer rather than on
-    /// someone's behalf. The agent logs them at debug level: at the host's
-    /// poll rate an info line per request would drown `agent.log`.
+    /// Returns true for requests the host sends on a timer (including the
+    /// per-connection `PingRequest` protocol handshake that precedes timer
+    /// RPCs) rather than on someone's behalf. The agent logs them at debug
+    /// level: at the host's poll rate an info line per request would drown
+    /// `agent.log` and `guest_console`.
     #[must_use]
     pub const fn is_periodic_poll(self) -> bool {
         matches!(
             self,
-            Self::KubernetesLoadBalancersRequest
+            Self::PingRequest
+                | Self::KubernetesLoadBalancersRequest
                 | Self::ListGuestWebServicesRequest
                 | Self::ReconcileHttpsAccessRequest
+                | Self::ReclaimMemoryRequest
         )
     }
 }
@@ -787,6 +810,8 @@ mod tests {
             (0x001A, MessageType::ReconcileGuestTrustRequest),
             (0x001B, MessageType::OpenMachineWebRequest),
             (0x001C, MessageType::ReplaceMachineWebRequest),
+            (0x001D, MessageType::InjectContainerCaRequest),
+            (0x001E, MessageType::ReclaimMemoryRequest),
             (0x00A8, MessageType::EnsureMachineExportRequest),
             (0x0090, MessageType::KubernetesLoadBalancersRequest),
             (0x100F, MessageType::MemoryPressureEvent),
@@ -801,6 +826,8 @@ mod tests {
             (0x101A, MessageType::ReconcileGuestTrustResponse),
             (0x101B, MessageType::OpenMachineWebResponse),
             (0x101C, MessageType::MachineWebAck),
+            (0x101D, MessageType::InjectContainerCaResponse),
+            (0x101E, MessageType::ReclaimMemoryResponse),
             (0x10A8, MessageType::EnsureMachineExportResponse),
             (0x1090, MessageType::KubernetesLoadBalancersResponse),
             (0x1001, MessageType::PingResponse),
@@ -955,6 +982,7 @@ mod tests {
         assert!(MessageType::SandboxTemplateBuildRequest.is_sandbox_request());
         assert!(MessageType::SandboxTemplateDeleteRequest.is_sandbox_request());
         assert!(!MessageType::PingRequest.is_sandbox_request());
+        assert!(!MessageType::InjectContainerCaRequest.is_sandbox_request());
         assert!(!MessageType::SandboxCreateResponse.is_sandbox_request());
     }
 
@@ -974,5 +1002,16 @@ mod tests {
         assert!(MessageType::KubernetesLoadBalancersRequest.is_kubernetes_request());
         assert!(!MessageType::PingRequest.is_kubernetes_request());
         assert!(!MessageType::KubernetesStatusResponse.is_kubernetes_request());
+    }
+
+    #[test]
+    fn is_periodic_poll_includes_timer_requests_and_ping_handshake() {
+        assert!(MessageType::PingRequest.is_periodic_poll());
+        assert!(MessageType::KubernetesLoadBalancersRequest.is_periodic_poll());
+        assert!(MessageType::ListGuestWebServicesRequest.is_periodic_poll());
+        assert!(MessageType::ReconcileHttpsAccessRequest.is_periodic_poll());
+        assert!(MessageType::ReclaimMemoryRequest.is_periodic_poll());
+        assert!(!MessageType::EnsureRuntimeRequest.is_periodic_poll());
+        assert!(!MessageType::ShutdownRequest.is_periodic_poll());
     }
 }

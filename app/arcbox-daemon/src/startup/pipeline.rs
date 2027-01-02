@@ -155,7 +155,9 @@ impl RuntimeBooted {
                 services::start_host_services(&self.ctx, &self.runtime, self.control_plane).await?;
             recovery::prepare_host(&self.ctx, &self.runtime, handles.dns_port).await?;
             #[cfg(target_os = "macos")]
-            crate::tls_signer::spawn(&self.ctx, &self.runtime).await;
+            if self.runtime.config().tls.enabled {
+                crate::tls_signer::spawn(&self.ctx, &self.runtime).await;
+            }
             Ok(handles)
         })
         .await?;
@@ -184,6 +186,7 @@ impl RuntimeServicesStarted {
     pub async fn mark_ready(self) -> Result<ReadyDaemon> {
         record_startup_phase("mark_ready", async {
             crate::disk_reclaim::spawn(&self.ctx, &self.runtime);
+            crate::memory_reclaim::spawn(&self.ctx, &self.runtime);
             crate::nfs_mount::spawn(&self.ctx, &self.runtime);
             crate::ssh_agent::spawn(&self.ctx, &self.runtime);
             crate::machine_dns::spawn(&self.ctx, &self.runtime);

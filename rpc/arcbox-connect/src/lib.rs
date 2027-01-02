@@ -41,3 +41,55 @@ pub use arcbox::v1;
 /// crate generates.
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/arcbox_connect.protoset"));
+
+#[cfg(test)]
+mod tests {
+    use buffa::Message;
+
+    use crate::sandbox_v1::{NetworkMode, NetworkSpec, TemplateDefaults};
+
+    #[test]
+    fn sandbox_network_spec_and_template_defaults_round_trip() {
+        let net = NetworkSpec {
+            mode: NetworkMode::Enabled.into(),
+            allow_host_ports: vec![3000, 8080],
+            allow_host: false,
+            allow_local_network: true,
+            ..Default::default()
+        };
+        let defaults = TemplateDefaults {
+            network: Some(net.clone()).into(),
+            ..Default::default()
+        };
+
+        let bytes = defaults.encode_to_vec();
+        let decoded =
+            TemplateDefaults::decode_from_slice(&bytes).expect("decode buffa TemplateDefaults");
+        assert_eq!(decoded.network.as_option(), Some(&net));
+    }
+
+    #[test]
+    fn inject_container_ca_round_trip() {
+        use crate::v1::{InjectContainerCaRequest, InjectContainerCaResponse};
+
+        let req = InjectContainerCaRequest {
+            container_id: "ctr-123".into(),
+            ca_pem: "pem".into(),
+            ca_fingerprint: "sha256:0123".into(),
+            ..Default::default()
+        };
+        let decoded_req = InjectContainerCaRequest::decode_from_slice(&req.encode_to_vec())
+            .expect("decode buffa InjectContainerCaRequest");
+        assert_eq!(decoded_req, req);
+
+        let resp = InjectContainerCaResponse {
+            injected: true,
+            warnings: vec!["warn-1".into()],
+            applied_fingerprint: "sha256:0123".into(),
+            ..Default::default()
+        };
+        let decoded_resp = InjectContainerCaResponse::decode_from_slice(&resp.encode_to_vec())
+            .expect("decode buffa InjectContainerCaResponse");
+        assert_eq!(decoded_resp, resp);
+    }
+}

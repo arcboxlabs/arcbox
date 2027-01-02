@@ -192,7 +192,7 @@ Phases 2a and 2b of CORE-58. Shipped:
 | `sandbox.events()` | typed lifecycle events, keepalives filtered; a mid-stream drop is `ConnectionLostError` |
 | `sandbox.setLifecycle()` | tri-state: omitted = unchanged, `null` = restore default, value = replace |
 | `arcbox.capabilities()` | daemon handshake (version/protocol/features/nested virt, and per run location: backend, availability, pause/resume, whether a pause can run right now and why not), cached per client; `{ refresh: true }` asks again |
-| `create(..., { runLocation })` | `"host"` (its own VM on the Mac) or `"nested"` (Firecracker in the System VM); unset = the daemon's default, the host when it runs host sandboxes |
+| `create(..., { runLocation, network })` | `"host"` (its own VM on the Mac) or `"nested"` (Firecracker in the System VM); unset = the daemon's default, the host when it runs host sandboxes. Outbound egress defaults to `SandboxRestricted` (public Internet only) with opt-in `allowHostPorts`, `allowHost`, `allowLocalNetwork`, or `mode: "none"` |
 | `files` | whole-file read/write; path verbs `stat`/`list`/`mkdir`/`remove`/`move` (typed `FileStat`, `mkdir -p` semantics, `FileNotFoundError` with the path in context) |
 | `files.watch(path)` | typed `FsEvent` stream (renames paired, keepalives filtered); ends cleanly on sandbox stop; a mid-stream drop is `ConnectionLostError` — never auto-reconnected (events cannot be replayed) |
 | `ports.waitForPort(port)` | guest-side listen-table wait (no client polling); expiry → `TimeoutError` naming the `timeoutMs` knob (daemon default 30 s, cap 600 s) |

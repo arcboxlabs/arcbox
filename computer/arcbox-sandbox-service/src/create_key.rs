@@ -1,15 +1,38 @@
 //! Stable identity for sandbox creation requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arcbox_connect::sandbox_v1::{
-    CreateSandboxRequest, Mount, NetworkSpec, ResourceLimits, RestoreRequest,
+    CreateSandboxRequest, Mount, NetworkMode, NetworkSpec, ResourceLimits, RestoreRequest,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const CREATE_KEY_DOMAIN: &[u8] = b"arcbox.sandbox.create-key/v1\0";
 const RESTORE_KEY_DOMAIN: &[u8] = b"arcbox.sandbox.restore-key/v1\0";
+
+#[derive(Serialize)]
+struct CanonicalNetworkSpec {
+    mode: i32,
+    allow_host_ports: BTreeSet<u32>,
+    allow_host: bool,
+    allow_local_network: bool,
+}
+
+impl From<&NetworkSpec> for CanonicalNetworkSpec {
+    fn from(spec: &NetworkSpec) -> Self {
+        let mode = match spec.mode.as_known().unwrap_or(NetworkMode::Unspecified) {
+            NetworkMode::None => NetworkMode::None as i32,
+            NetworkMode::Enabled | NetworkMode::Unspecified => NetworkMode::Enabled as i32,
+        };
+        Self {
+            mode,
+            allow_host_ports: spec.allow_host_ports.iter().copied().collect(),
+            allow_host: spec.allow_host,
+            allow_local_network: spec.allow_local_network,
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct CanonicalCreateRequest<'a> {
@@ -21,7 +44,7 @@ struct CanonicalCreateRequest<'a> {
     working_dir: &'a str,
     user: &'a str,
     mounts: &'a [Mount],
-    network: Option<&'a NetworkSpec>,
+    network: Option<CanonicalNetworkSpec>,
     ttl_seconds: u32,
     ssh_public_key: Option<&'a str>,
     template: &'a str,
@@ -77,7 +100,7 @@ pub fn create_key(request: &CreateSandboxRequest) -> String {
         working_dir,
         user,
         mounts,
-        network: network.as_option(),
+        network: network.as_option().map(CanonicalNetworkSpec::from),
         ttl_seconds: *ttl_seconds,
         ssh_public_key: ssh_public_key.as_deref(),
         template,
@@ -189,6 +212,39 @@ mod tests {
 
         assert_ne!(create_key(&original), create_key(&template_changed));
         assert_ne!(create_key(&original), create_key(&memory_changed));
+
+        // Egress fields change the key, while duplicate/reordered ports canonicalize.
+        let mut with_ports_a = original.clone();
+        with_ports_a.network = Some(NetworkSpec {
+            mode: NetworkMode::Enabled.into(),
+            allow_host_ports: vec![8080, 3000, 8080],
+            allow_host: false,
+            allow_local_network: false,
+            ..Default::default()
+        })
+        .into();
+        let mut with_ports_b = original.clone();
+        with_ports_b.network = Some(NetworkSpec {
+            mode: NetworkMode::Unspecified.into(),
+            allow_host_ports: vec![3000, 8080],
+            allow_host: false,
+            allow_local_network: false,
+            ..Default::default()
+        })
+        .into();
+        assert_eq!(create_key(&with_ports_a), create_key(&with_ports_b));
+        assert_ne!(create_key(&original), create_key(&with_ports_a));
+
+        let mut allow_host = with_ports_b.clone();
+        allow_host.network.as_option_mut().unwrap().allow_host = true;
+        let mut allow_lan = with_ports_b.clone();
+        allow_lan
+            .network
+            .as_option_mut()
+            .unwrap()
+            .allow_local_network = true;
+        assert_ne!(create_key(&with_ports_b), create_key(&allow_host));
+        assert_ne!(create_key(&with_ports_b), create_key(&allow_lan));
     }
 
     #[test]

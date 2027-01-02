@@ -15,9 +15,16 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Literal, final
 
 from arcbox._gen import filesystem_pb2, process_pb2, sandbox_pb2, snapshot_pb2, template_pb2
-from arcbox.errors import ArcBoxError, CommandFailedError, SandboxDiedError
+from arcbox.errors import (
+    ArcBoxError,
+    CommandFailedError,
+    InvalidArgumentError,
+    SandboxDiedError,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from google.protobuf import timestamp_pb2
 
 #: Lifecycle state of a sandbox. See `sandbox.proto` for the state machine.
@@ -274,6 +281,80 @@ class SandboxEvent:
     #: restart. When in doubt, re-derive state from ``info()``. 0 means
     #: the daemon predates sequencing.
     sequence: int = 0
+
+
+@dataclass(frozen=True)
+class NetworkSpec:
+    """Outbound network and egress policy for a sandbox or template default."""
+
+    #: ``False`` disables networking completely (no network device).
+    enabled: bool | None = None
+    #: Host loopback TCP/UDP ports (``1..=65535``) explicitly reachable via
+    #: the sandbox virtual gateway when ``allow_host`` is ``False``.
+    allow_host_ports: tuple[int, ...] = ()
+    #: Allow unrestricted egress to the host loopback via the virtual gateway.
+    allow_host: bool = False
+    #: Allow egress to private, link-local, and local-network address ranges.
+    allow_local_network: bool = False
+
+
+def network_spec_to_proto(
+    *,
+    network: bool | NetworkSpec | None = None,
+    allow_host_ports: Sequence[int] | None = None,
+    allow_host: bool | None = None,
+    allow_local_network: bool | None = None,
+) -> sandbox_pb2.NetworkSpec | None:
+    """Validate and convert network/egress options to the wire message.
+
+    Returns ``None`` when all options were omitted so template or daemon
+    defaults remain intact.
+    """
+    if isinstance(network, NetworkSpec):
+        enabled = network.enabled
+        ports: Sequence[int] = (
+            allow_host_ports if allow_host_ports is not None else network.allow_host_ports
+        )
+        host = allow_host if allow_host is not None else network.allow_host
+        local_net = (
+            allow_local_network if allow_local_network is not None else network.allow_local_network
+        )
+    else:
+        if (
+            network is None
+            and allow_host_ports is None
+            and allow_host is None
+            and allow_local_network is None
+        ):
+            return None
+        enabled = network
+        ports = allow_host_ports or ()
+        host = bool(allow_host)
+        local_net = bool(allow_local_network)
+
+    has_allow_rules = host or local_net or len(ports) > 0
+    if enabled is False and has_allow_rules:
+        raise InvalidArgumentError(
+            "network=False cannot be combined with allow_host, allow_host_ports, "
+            "or allow_local_network"
+        )
+
+    validated_ports: list[int] = []
+    for port in ports:
+        if isinstance(port, bool) or not (1 <= port <= 65535):
+            raise InvalidArgumentError(
+                f"allow_host_ports entry {port!r} must be an integer between 1 and 65535"
+            )
+        validated_ports.append(port)
+
+    return sandbox_pb2.NetworkSpec(
+        mode=(
+            sandbox_pb2.NETWORK_MODE_NONE if enabled is False else sandbox_pb2.NETWORK_MODE_ENABLED
+        ),
+        allow_host_ports=validated_ports,
+        allow_host=host,
+        allow_local_network=local_net,
+    )
 
 
 @dataclass(frozen=True)

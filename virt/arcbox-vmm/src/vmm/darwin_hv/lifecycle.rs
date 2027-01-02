@@ -188,6 +188,70 @@ impl HvMachine {
                     );
                 }
             }
+
+            // Spawn async VirtioFS worker threads (one per shared directory) so
+            // FUSE operations never execute synchronously on a vCPU thread.
+            if let Some(guest_mem) = dm.guest_memory() {
+                let irq_cb = dm.irq_callback_clone().unwrap_or_else(|| {
+                    Arc::new(|_: crate::irq::Irq, _: bool| -> crate::error::Result<()> { Ok(()) })
+                });
+                let fs_infos = std::mem::take(&mut self.hv_fs_devices)
+                    .into_iter()
+                    .filter_map(|(dev_id, tag, fs_arc)| {
+                        let dev = dm.get_registered_device(dev_id)?;
+                        let irq = dev.info.irq?;
+                        let mmio_state = dev.mmio_state.as_ref()?.clone();
+                        Some((dev_id, tag, fs_arc, irq, mmio_state))
+                    })
+                    .collect::<Vec<_>>();
+
+                for (dev_id, tag, fs_arc, irq, mmio_state) in fs_infos {
+                    let completion =
+                        crate::device::IoCompletion::new(mmio_state.clone(), irq, irq_cb.clone());
+                    match crate::device::fs_worker::spawn_fs_worker(
+                        tag.clone(),
+                        fs_arc,
+                        mmio_state,
+                        Arc::clone(&guest_mem),
+                        completion,
+                        self.io_running.clone(),
+                    ) {
+                        Ok((handle, join)) => {
+                            dm.set_fs_worker(dev_id, handle);
+                            self.hv_fs_worker_threads.push(join);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn hv-virtiofs-{tag}: {e}");
+                        }
+                    }
+                }
+
+                // Spawn background Stage-2 page-release worker for VirtioBalloon
+                // so `hv_vm_unmap` + `mmap(MAP_FIXED)` + `hv_vm_map` never stalls vCPUs.
+                if let (Some(dev_id), Some(balloon_arc)) =
+                    (self.hv_balloon_device_id, self.hv_balloon.clone())
+                    && let Some(dev) = dm.get_registered_device(dev_id)
+                    && let (Some(irq), Some(mmio_state)) = (dev.info.irq, dev.mmio_state.clone())
+                {
+                    let completion =
+                        crate::device::IoCompletion::new(mmio_state.clone(), irq, irq_cb);
+                    match super::page_release::spawn_balloon_worker(
+                        balloon_arc,
+                        mmio_state,
+                        guest_mem,
+                        completion,
+                        self.io_running.clone(),
+                    ) {
+                        Ok((doorbell, join)) => {
+                            dm.set_balloon_worker(dev_id, doorbell);
+                            self.hv_balloon_worker = Some(join);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn hv-balloon worker: {e}");
+                        }
+                    }
+                }
+            }
         }
 
         // Wire net-io worker hooks before the Arc is shared.
@@ -435,6 +499,14 @@ impl HvMachine {
         // reference. ABX-364.
         if let Some(ref dm) = self.hv_device_manager {
             dm.clear_blk_workers();
+            dm.clear_fs_workers();
+            dm.clear_balloon_workers();
+            dm.vsock_connections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close();
+            dm.wake_vsock_rx();
+            dm.wake_console_rx();
         }
 
         // Drive every vCPU thread to exit. `hv_vcpus_exit` needs a concrete
@@ -524,15 +596,32 @@ impl HvMachine {
             }
         }
 
+        for t in self.hv_fs_worker_threads.drain(..) {
+            if let Err(e) = t.join() {
+                tracing::warn!("virtiofs worker thread join failed: {e:?}");
+            }
+        }
+
+        if let Some(t) = self.hv_balloon_worker.take() {
+            if let Err(e) = t.join() {
+                tracing::warn!("balloon worker thread join failed: {e:?}");
+            }
+        }
+
         // Join the net RX worker (rx-inject or legacy net-io) for the same
-        // reason: it also holds GuestMemWriter. The thread polls `running`
-        // every POLL_TIMEOUT (1 ms) so it will observe the store above and
-        // exit promptly, but we must still wait for it before unmapping
-        // guest memory.
+        // reason: it also holds GuestMemWriter. `take_net_rx_worker_handle`
+        // wakes a parked `rx-inject` thread immediately (and legacy `net-io`
+        // polls `running` every 1 ms), so it observes `io_running = false` and
+        // exits promptly before guest memory is unmapped.
         if let Some(ref dm) = self.hv_device_manager {
             if let Some(t) = dm.take_net_rx_worker_handle() {
                 if let Err(e) = t.join() {
                     tracing::warn!("net rx worker thread join failed: {e:?}");
+                }
+            }
+            if let Some(t) = dm.take_bridge_rx_worker_handle() {
+                if let Err(e) = t.join() {
+                    tracing::warn!("bridge rx worker thread join failed: {e:?}");
                 }
             }
         }
@@ -555,6 +644,17 @@ impl HvMachine {
             }
         }
 
+        // Atomically clear guest RAM pointers/GuestMemWriter on DeviceManager
+        // now that all vCPU and I/O worker threads have exited and BEFORE guest
+        // RAM is unmapped below, so post-stop calls (e.g. `virtio_debug()`)
+        // safely observe `None` instead of dereferencing unmapped memory.
+        if let Some(ref dm) = self.hv_device_manager {
+            dm.clear_guest_memory();
+        }
+        if let Some(ref dm) = self.device_manager {
+            dm.clear_guest_memory();
+        }
+
         // Cleanup in correct order: DAX → GIC → VM → guest memory.
         //
         // DAX mappers must be drained first because `hv_vm_unmap` must be
@@ -562,7 +662,7 @@ impl HvMachine {
         // + `munmap` for every active mapping and marks the mapper drained so
         // its `Drop` impl becomes a no-op. After this point it is safe to
         // call `hv_vm_destroy` (via `hv_vm.take()`).
-        for mapper in &self.hv_dax_mappers {
+        for mapper in self.hv_dax_mappers.iter().flatten() {
             mapper.drain_all();
         }
         self.hv_dax_mappers.clear();

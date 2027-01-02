@@ -77,19 +77,26 @@ Worker-specific coupling not in the shared doc:
   following FLUSH returns before its data hits disk.
 - Tests must exercise the worker parser/executor, not just shared leaf helpers.
 
-## HVC block fast path is the System VM's data-disk path
+## HVC block fast path is disabled (`ARCBOX_HVC_PROBE` returns `0`)
 
-On HV the agent picks `/dev/arcboxhvc1` (HVC hypercalls,
-`vmm/darwin_hv/hvc_blk.rs`; driver `drivers/arcbox_hvc_blk.c` in
-`arcboxlabs/kernel`) over `/dev/vdb`; `blk_worker.rs` serves only the rootfs
-and the ext4 metadata disk. A block feature the data disk needs must exist in
-**both** the worker and `hvc_blk.rs` + the driver — DISCARD
-(`ARCBOX_HVC_BLK_DISCARD`, 0xC2000005) was missing there while the worker's
-hole punch was correct and unused, so no freed block ever left `docker.img`
-on HV (`docs/disk-reclaim.md`). The driver probes each hypercall with a
-zero-length call at bind time; an unknown function ID must keep falling
-through to `handle_psci` and answer `PSCI_NOT_SUPPORTED`, which is what keeps
-an old host and a new guest (or the reverse) inert rather than broken.
+Per [ADR 0012](../../docs/adr/0012-hv-block-io-runs-off-vcpu-threads.md),
+`vcpu_loop.rs` answers `ARCBOX_HVC_PROBE` (`0xC200_0000`) with `0` and
+`setup.rs` leaves `hvc_blk_fds` empty (`-ENODEV` on unsolicited `0xC200_0001..=5`
+calls), keeping the guest kernel's `drivers/arcbox_hvc_blk.c` inert so no
+`/dev/arcboxhvc*` device is registered and the guest agent mounts the Btrfs
+data disk via `/dev/vdb` (multi-queue async `VirtioBlock` served by
+`blk_worker.rs`, alongside `vda` rootfs and `vdc` ext4 metadata).
+
+WHY: `hvc_blk.rs` runs synchronous `pread`/`pwrite`/`fsync`/`F_PUNCHHOLE`
+directly on the `hv-vcpu-N` thread inside the `HypercallHvc` exit handler. Any
+long host filesystem stall — notably APFS `clonefile()` Copy-on-Write extent
+B-tree stream unsharing on the first 4 KiB write to a large fragmented
+`docker.img` (measured 188.2 s on a 218.5 GB volume on macOS 27.3.1) — pins the
+vCPU thread in XNU outside `hv_vcpu_run`, starving virtual timer interrupts,
+triggering multi-core guest RCU grace-period stalls, and blocking
+`hv_vcpus_exit` during `stop_darwin_hv`. Do not re-enable `ARCBOX_HVC_PROBE`
+unless HVC block I/O is decoupled from vCPU execution threads. Unknown SMCCC
+function IDs must continue falling through to `handle_psci` (`PSCI_NOT_SUPPORTED`).
 
 ## macOS HV Net RX Worker Contract
 
@@ -191,27 +198,40 @@ arithmetic on every guest-programmed value, tests near `u64::MAX`). HV-specific
 coverage: the near-`u64::MAX` ring-address snapshot regression in
 `device/tests.rs` — keep it green.
 
-## Releasing guest RAM (`vmm/darwin_hv/page_release.rs`)
+## Releasing guest RAM (`vmm/darwin_hv/{hv_ram.rs,page_release.rs}`)
 
-Guest RAM is an anonymous mapping exposed to the guest through stage-2
-(`hv_vm_map`). Once the guest has dirtied a page through that mapping, **no
-`madvise` from the host releases it**: `MADV_DONTNEED` and `MADV_FREE_REUSABLE`
-both leave `phys_footprint` untouched, with or without an `hv_vm_unmap` first
-(measured 2026-09-25, macOS 26.4, with a probe that dirtied the range from a
-real vCPU — a host-side `memset` calibration says `MADV_FREE_REUSABLE` works,
-and is the wrong experiment). The one sequence that returns memory is
-`hv_vm_unmap` → `mmap(MAP_FIXED)` a fresh anonymous mapping over the same host
-address → `hv_vm_map` it back: footprint and resident size drop together, the
-range reads back zero, and a later guest write is billed honestly (~40 µs per
-2 MiB). `Stage2Refresh` is that sequence, installed as the balloon device's
-`PageReleaser` in `setup.rs`; the guest's free page reporting drives it with
-no host-side target. Two constraints: ranges are aligned *inward* to the
-16 KiB host page (XNU rounds a misaligned range outward, `hv_vm_unmap`
-refuses sub-page ranges — either would discard the guest's neighbouring 4 KiB
-pages), and `hv_vm_unmap`/`hv_vm_map` on a sub-range of a live mapping is
-fine only when the *same* host address is mapped back; the DAX window's
-no-overlap rule (`setup.rs`) is about mapping a different host range into a
-used IPA.
+Guest RAM on cold-boot HV VMs is backed by independent `2 MiB`
+`hv_vm_allocate` chunks remapped into one contiguous `mmap(PROT_NONE)` host VA
+reservation via `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)` +
+`mach_vm_deallocate(tmp)` (`hv_ram.rs`), wrapped in an `owned: false`
+`vm_memory::MmapRegion` so `HvGuestMem`'s drop guard releases the reservation
+strictly after `hv_vm_destroy`. Using `hv_vm_allocate` eliminates XNU's
+Stage-1 + Stage-2 `2.00x` `phys_footprint` double accounting when both host
+I/O workers (`blk_worker` `preadv`/`pwritev`) and guest vCPUs touch the same
+pages (measured 2027-01-02, macOS 27.2.1: `258 MiB -> 130 MiB` on 128 MiB dual
+writes; `31 ms` init for 16 GiB). Checkpoint-restored VMs keep `MAP_PRIVATE`
+`mem.bin` mappings.
+
+Once the guest has dirtied a page through stage-2, **no `madvise` from the host
+releases it** (on either plain `mmap` or `hv_vm_allocate`): `MADV_DONTNEED`,
+`MADV_FREE`, `MADV_FREE_REUSABLE`, `MADV_ZERO`, and `VM_BEHAVIOR_REUSABLE` all
+leave `phys_footprint` untouched, with or without `hv_vm_unmap` first. And
+**never overwrite a subrange of a single monolithic `hv_vm_allocate` with
+`mmap(MAP_FIXED)`** — the underlying Mach object stays billed until every page
+of that object is unmapped, leaking `100%` of the overwritten footprint
+(`130 MiB -> 386 MiB` on re-touch).
+
+What works is replacing whole `2 MiB` chunks (`page_reporting_order = 9`)
+aligned **inward relative to `ram_base`** (NOT raw host VA, because
+`mmap(PROT_NONE)` is 16 KiB aligned): `hv_vm_unmap` → fresh `2 MiB`
+`hv_vm_allocate` + `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)` +
+`mach_vm_deallocate(tmp)` → `hv_vm_map` (`~55 µs` per 2 MiB; drops
+`phys_footprint` and `rss` together, keeps `1.00x` on re-touch, and preserves
+`mincore` semantics for `checkpoint/save.rs`). Sub-2 MiB and odd-MiB tail
+ranges are skipped cleanly rather than splitting a Mach object. Checkpoint-
+restored `MAP_PRIVATE` VMs use `hv_vm_unmap` → `mmap(MAP_FIXED)` → `hv_vm_map`
+(`MmapFixed` mode, aligned inward to the 16 KiB host page). `Stage2Refresh`
+runs on the dedicated background `"hv-balloon"` thread off vCPU threads.
 
 ## Platform Gaps
 

@@ -23,6 +23,8 @@
 //! Extracted from `arcbox-net` so a host-level proxy can reuse the same TCP
 //! termination and classification plane as the VM datapath.
 
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
+
 pub mod classifier;
 pub mod direct_rx;
 pub mod egress;
@@ -35,8 +37,8 @@ pub mod tcp_bridge;
 pub mod utun;
 
 pub use egress::{
-    AbandonHandle, DefaultEgress, EgressConn, EgressOutcome, EgressResolver, FlowKey, FlowMeta,
-    FlowObserver,
+    AbandonHandle, DefaultEgress, EgressAction, EgressConn, EgressOutcome, EgressPolicy,
+    EgressResolver, FlowKey, FlowMeta, FlowObserver,
 };
 #[cfg(target_os = "macos")]
 pub use frame_source::FdFrameSource;

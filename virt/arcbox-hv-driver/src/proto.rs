@@ -14,18 +14,37 @@ use arcbox_vm_driver::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Payload of [`Request::Boot`].
+///
+/// `spec` is flattened so legacy `{"Boot": <VmSpec>}` frames deserialize with
+/// `egress_policy: None` while new frames carry an optional per-sandbox
+/// [`crate::EgressPolicy`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BootRequest {
+    #[serde(flatten)]
+    pub spec: VmSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_policy: Option<crate::EgressPolicy>,
+}
+
+/// Payload of [`Request::Restore`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub image: CheckpointImage,
+    pub spec: RestoreSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_policy: Option<crate::EgressPolicy>,
+}
+
 /// What the driver asks of the process.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Who are you and where is your VM: answered by [`Response::Hello`].
     Hello,
     /// Boot `spec`; the process has no VM yet.
-    Boot(Box<VmSpec>),
+    Boot(Box<BootRequest>),
     /// Boot the checkpoint `image` with `spec` applied.
-    Restore {
-        image: CheckpointImage,
-        spec: RestoreSpec,
-    },
+    Restore(Box<RestoreRequest>),
     /// Subscribe to [`Event`]s on this connection.
     Watch,
     /// Dial guest vsock `port`: answered by [`Response::Fd`].
@@ -282,5 +301,83 @@ mod tests {
             }
             other => panic!("{other}"),
         }
+    }
+
+    #[test]
+    fn boot_and_restore_requests_preserve_legacy_wire_and_thread_egress_policy() {
+        use arcbox_vm_driver::{BootSpec, CheckpointFormat, CheckpointKind, IsolationSpec};
+
+        let spec = VmSpec {
+            id: VmId::new("sbx-1").unwrap(),
+            cpus: 2,
+            memory_mib: 256,
+            boot: BootSpec::Kernel {
+                image: PathBuf::from("/boot/vmlinux"),
+                cmdline: "console=hvc0".into(),
+                initrd: None,
+            },
+            disks: vec![],
+            nics: vec![],
+            vsock: None,
+            shares: vec![],
+            console: arcbox_vm_driver::ConsoleSpec::Off,
+            balloon: true,
+            entropy: true,
+            dirty_tracking: false,
+            isolation: IsolationSpec::None,
+            rosetta: false,
+            nested_virt: false,
+            debug_console: None,
+        };
+
+        let legacy_boot = serde_json::json!({ "Boot": &spec });
+        let Request::Boot(decoded) = serde_json::from_value(legacy_boot).unwrap() else {
+            panic!("expected Request::Boot");
+        };
+        assert_eq!(decoded.spec, spec);
+        assert_eq!(decoded.egress_policy, None);
+
+        let policy = crate::EgressPolicy::sandbox_restricted()
+            .with_allow_host_ports([3000, 8080])
+            .with_allow_local_network(true);
+        let with_policy = Request::Boot(Box::new(BootRequest {
+            spec,
+            egress_policy: Some(policy.clone()),
+        }));
+        let Request::Boot(round_tripped) =
+            serde_json::from_str(&serde_json::to_string(&with_policy).unwrap()).unwrap()
+        else {
+            panic!("expected Request::Boot");
+        };
+        assert_eq!(round_tripped.egress_policy, Some(policy));
+
+        let image = CheckpointImage {
+            dir: PathBuf::from("/tmp/ckpt"),
+            format: CheckpointFormat::new("arcbox-hv/1"),
+            kind: CheckpointKind::Full,
+        };
+        let restore_spec = RestoreSpec {
+            id: VmId::new("sbx-2").unwrap(),
+            nics: vec![],
+            disks: vec![],
+            isolation: IsolationSpec::None,
+        };
+        let legacy_restore = serde_json::json!({
+            "Restore": { "image": &image, "spec": &restore_spec }
+        });
+        let Request::Restore(decoded_restore) = serde_json::from_value(legacy_restore).unwrap()
+        else {
+            panic!("expected Request::Restore");
+        };
+        assert_eq!(decoded_restore.egress_policy, None);
+
+        assert_eq!(
+            crate::EgressPolicy::default(),
+            crate::EgressPolicy::sandbox_restricted()
+        );
+        assert_eq!(
+            crate::EgressPolicy::parse_cli("disabled").unwrap(),
+            crate::EgressPolicy::Disabled
+        );
     }
 }

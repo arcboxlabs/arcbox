@@ -89,13 +89,7 @@ impl VsockDevice {
         };
         let used = config.used_addr as usize + 2;
         let old_used = mem.read_u16(used);
-        // SAFETY: the slice covers the guest RAM `mem` maps and is used only
-        // for this call, which accesses it under the virtio descriptor
-        // ownership rules; `mem` keeps the mapping alive meanwhile.
-        let Some(ram) = (unsafe { mem.slice_mut(mem.gpa_base(), mem.len()) }) else {
-            return false;
-        };
-        let completions = match VirtioDevice::process_queue(&mut self.vsock, TX, ram, &config) {
+        let completions = match VirtioDevice::process_queue(&mut self.vsock, TX, &mem, &config) {
             Ok(completions) => completions,
             Err(e) => {
                 tracing::warn!("vhost-user vsock TX: {e}");
@@ -140,7 +134,7 @@ impl VsockDevice {
         }
         // Work stuck on a missing buffer waits for the guest's next RX kick,
         // which the re-arm asks for; a buffer posted meanwhile means go on.
-        let starved = !lock(&self.connections).backend_rxq.is_empty();
+        let starved = lock(&self.connections).has_pending_rx();
         let posted = rx.queue_mut().is_some_and(|q| q.enable_notification());
         if starved && !posted {
             tracing::debug!("vhost-user vsock RX: no guest buffer; parked until the guest posts");

@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::guest_query::running_container_snapshot;
 use crate::proxy::ProxyState;
 use arcbox_core::Runtime;
-use arcbox_core::runtime::ContainerNetwork;
+use arcbox_core::runtime::{ContainerNetwork, SnapshotCommit};
 use arcbox_engine::vm_lifecycle::VmLifecycleState;
 use arcbox_error::CommonError;
 use std::future::Future;
@@ -44,10 +44,7 @@ const RETURN_RETRY: Duration = Duration::from_secs(2);
 pub async fn run(runtime: Arc<Runtime>, proxy: Arc<ProxyState>, shutdown: CancellationToken) {
     let vm = runtime.subscribe_system_vm_state();
     let guest = ProxyGuest {
-        state: AppState {
-            runtime: Arc::clone(&runtime),
-            proxy,
-        },
+        state: AppState::new(Arc::clone(&runtime), proxy),
     };
     reconcile_loop(&runtime, &guest, vm, shutdown).await;
 }
@@ -86,9 +83,18 @@ async fn reconcile_loop(
     // just come up — at daemon start as much as after a restart.
     let mut returning = true;
     let mut retirement_pending = true;
+    // Absolute retry deadline for per-binding port bind conflicts so `Running <-> Idle`
+    // lifecycle notifications (both `is_ready() == true`) never reset the backoff timer.
+    let mut next_port_retry_at: Option<tokio::time::Instant> = None;
     loop {
         let delay = if retirement_pending || (ready && returning) {
             RETURN_RETRY
+        } else if ready {
+            next_port_retry_at.map_or(RECONCILE_INTERVAL, |deadline| {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(RECONCILE_INTERVAL)
+            })
         } else {
             RECONCILE_INTERVAL
         };
@@ -109,16 +115,23 @@ async fn reconcile_loop(
         if now_ready && !ready {
             returning = true;
         }
+        if !now_ready {
+            next_port_retry_at = None;
+        }
         ready = now_ready;
         match runtime.retire_system_vm_container_networking().await {
             Ok(retired) => {
                 retirement_pending = false;
-                returning |= retired;
+                if retired {
+                    returning = true;
+                    next_port_retry_at = None;
+                }
             }
             Err(error) => {
                 // Retry failed cleanup even when the lifecycle watch reports a stopped VM.
                 retirement_pending = true;
                 returning = true;
+                next_port_retry_at = None;
                 tracing::debug!(%error, "container host networking retirement deferred");
                 continue;
             }
@@ -133,10 +146,24 @@ async fn reconcile_loop(
                 }
             };
             match reconcile(runtime, guest, interrupted).await {
-                Ok(true) => returning = false,
-                Ok(false) => {}
+                Ok(SnapshotCommit::Committed(summary)) => {
+                    returning = false;
+                    next_port_retry_at = summary
+                        .next_retry_in
+                        .map(|wait| tokio::time::Instant::now() + wait);
+                }
+                Ok(SnapshotCommit::Skipped) => {
+                    if next_port_retry_at.is_some() {
+                        next_port_retry_at = Some(tokio::time::Instant::now() + RETURN_RETRY);
+                    }
+                }
                 // A failed guest query leaves the existing host state intact.
-                Err(e) => tracing::debug!(error = %e, "host networking reconcile skipped"),
+                Err(e) => {
+                    tracing::debug!(error = %e, "host networking reconcile skipped");
+                    if next_port_retry_at.is_some() {
+                        next_port_retry_at = Some(tokio::time::Instant::now() + RETURN_RETRY);
+                    }
+                }
             }
         }
     }
@@ -148,13 +175,13 @@ async fn reconcile(
     runtime: &Runtime,
     guest: &impl Guest,
     interrupted: impl Future<Output = ()> + Send,
-) -> Result<bool> {
+) -> Result<SnapshotCommit> {
     let Some(snapshot) = runtime.capture_container_snapshot().await? else {
-        return Ok(false);
+        return Ok(SnapshotCommit::Skipped);
     };
     let containers = tokio::select! {
         biased;
-        () = interrupted => return Ok(false),
+        () = interrupted => return Ok(SnapshotCommit::Skipped),
         containers = tokio::time::timeout(RECONCILE_INTERVAL, guest.snapshot()) => {
             containers.map_err(|_| CommonError::timeout("container networking snapshot timed out"))??
         },
@@ -178,10 +205,7 @@ mod tests {
 
     fn test_runtime() -> (Arc<Runtime>, NetworkFixture, TempDir) {
         let tmp = TempDir::new().unwrap();
-        let config = Config {
-            data_dir: tmp.path().to_path_buf(),
-            ..Default::default()
-        };
+        let config = Config::for_test(tmp.path());
         let vlc = VmLifecycleConfig {
             skip_vm_check: true,
             ..Default::default()
@@ -276,7 +300,12 @@ mod tests {
 
         // Only "alive" is running in the guest.
         let guest = FakeGuest::running(&["alive"]);
-        assert!(reconcile(&runtime, &guest, pending()).await.unwrap());
+        assert!(
+            reconcile(&runtime, &guest, pending())
+                .await
+                .unwrap()
+                .is_committed()
+        );
 
         let remaining = runtime.registered_container_ids().await;
         assert!(remaining.contains("alive"));
@@ -306,6 +335,7 @@ mod tests {
             reconcile(&runtime, &FakeGuest::running(&[]), pending())
                 .await
                 .unwrap()
+                .is_committed()
         );
 
         assert!(runtime.registered_container_ids().await.is_empty());
@@ -346,7 +376,12 @@ mod tests {
 
         let mut guest = FakeGuest::running(&["known", "restarted"]);
         guest.snapshot.as_mut().unwrap()[0] = network("known", "renamed", "172.17.0.3");
-        assert!(reconcile(&runtime, &guest, pending()).await.unwrap());
+        assert!(
+            reconcile(&runtime, &guest, pending())
+                .await
+                .unwrap()
+                .is_committed()
+        );
 
         assert_eq!(runtime.resolve_registered_container("old").await, None);
         assert_eq!(
@@ -388,7 +423,12 @@ mod tests {
             .await
             .unwrap();
         let skipped = FakeGuest::running(&[]);
-        assert!(!reconcile(&runtime, &skipped, pending()).await.unwrap());
+        assert!(
+            !reconcile(&runtime, &skipped, pending())
+                .await
+                .unwrap()
+                .is_committed()
+        );
         assert_eq!(skipped.queries(), 0);
         for container in [
             network("canonical", "current", "172.17.0.3"),
@@ -404,7 +444,7 @@ mod tests {
         }
         drop(mutation);
         release.notify_one();
-        assert!(!task.await.unwrap().unwrap());
+        assert!(!task.await.unwrap().unwrap().is_committed());
         assert_eq!(runtime.resolve_registered_container("stale").await, None);
         for (name, id, ip) in [
             ("current", "canonical", "172.17.0.3"),
@@ -499,6 +539,7 @@ mod tests {
             reconcile(&runtime, &FakeGuest::running(&["old"]), pending())
                 .await
                 .unwrap()
+                .is_committed()
         );
         let guest = Arc::new(FakeGuest {
             query_gate: Some((Notify::new(), Notify::new())),
@@ -604,6 +645,7 @@ mod tests {
             reconcile(&runtime, &FakeGuest::running(&["old"]), pending())
                 .await
                 .unwrap()
+                .is_committed()
         );
         let guest = Arc::new(FakeGuest {
             query_gate: Some((Notify::new(), Notify::new())),
@@ -754,5 +796,106 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn port_conflict_backs_off_exponentially_preserves_idle_deadline_and_recovers() {
+        let (runtime, _fixture, _tmp) = test_runtime();
+        runtime.install_test_inbound_listener_manager().await;
+
+        let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let bad_port = occupied.local_addr().unwrap().port();
+        let free_probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let good_port = free_probe.local_addr().unwrap().port();
+        drop(free_probe);
+
+        let mut blocked = network("0000blocked", "blocked", "172.17.0.2");
+        blocked.bindings = vec![("127.0.0.1".into(), bad_port, 5432, "tcp".into())];
+        let mut healthy = network("ffffhealthy", "healthy", "172.17.0.3");
+        healthy.bindings = vec![("127.0.0.1".into(), good_port, 80, "tcp".into())];
+
+        let guest = Arc::new(FakeGuest {
+            snapshot: Ok(vec![blocked, healthy]),
+            ..FakeGuest::running(&[])
+        });
+        let (vm_tx, vm) = watch::channel(VmLifecycleState::Running);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn({
+            let (runtime, guest, shutdown) =
+                (Arc::clone(&runtime), Arc::clone(&guest), shutdown.clone());
+            async move { reconcile_loop(&runtime, guest.as_ref(), vm, shutdown).await }
+        });
+
+        // Tick 1 at RETURN_RETRY (2s): commits healthy port + DNS for both, enters 2s backoff.
+        // Use blocking std connect so Tokio's paused clock never auto-advances while awaiting I/O.
+        settle(RETURN_RETRY).await;
+        assert_eq!(guest.queries(), 1);
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, good_port))
+            .expect("healthy container must bind despite earlier conflicting container");
+        assert_eq!(
+            runtime.web_service_dns_address("healthy.arcbox.local"),
+            Some("172.17.0.3".parse().unwrap())
+        );
+        assert_eq!(
+            runtime.web_service_dns_address("blocked.arcbox.local"),
+            Some("172.17.0.2".parse().unwrap())
+        );
+
+        // Tick 2 at +2s: retry fails -> 4s backoff.
+        settle(Duration::from_secs(2)).await;
+        assert_eq!(guest.queries(), 2);
+
+        // Halfway into 4s window (+2s): no 2s spin; send `Running -> Idle` lifecycle edge
+        // and verify the absolute deadline is preserved (fires at +4s total, not +6s).
+        settle(Duration::from_secs(2)).await;
+        assert_eq!(guest.queries(), 2);
+        vm_tx.send_replace(VmLifecycleState::Idle);
+        settle(Duration::from_secs(1)).await;
+        assert_eq!(guest.queries(), 2);
+        settle(Duration::from_secs(1)).await;
+        assert_eq!(guest.queries(), 3);
+
+        // Exponential steps: 8s -> 16s -> 30s cap.
+        settle(Duration::from_secs(7)).await;
+        assert_eq!(guest.queries(), 3);
+        settle(Duration::from_secs(1)).await;
+        assert_eq!(guest.queries(), 4);
+
+        settle(Duration::from_secs(15)).await;
+        assert_eq!(guest.queries(), 4);
+        settle(Duration::from_secs(1)).await;
+        assert_eq!(guest.queries(), 5);
+
+        settle(Duration::from_secs(29)).await;
+        assert_eq!(guest.queries(), 5);
+        settle(Duration::from_secs(1)).await;
+        assert_eq!(guest.queries(), 6);
+
+        // Active mutation at retry deadline skips without busy-spinning, then retries at RETURN_RETRY.
+        let mutation = runtime
+            .begin_container_mutation(runtime.container_network_incarnation().unwrap())
+            .await
+            .unwrap();
+        settle(Duration::from_secs(30)).await;
+        assert_eq!(guest.queries(), 6);
+        settle(Duration::from_millis(500)).await;
+        assert_eq!(guest.queries(), 6);
+        drop(mutation);
+        settle(RETURN_RETRY).await;
+        assert_eq!(guest.queries(), 7);
+
+        // Release external blocker: next retry binds the port and restores 30s steady-state cadence.
+        drop(occupied);
+        settle(Duration::from_secs(30)).await;
+        assert_eq!(guest.queries(), 8);
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, bad_port))
+            .expect("conflicting port must recover once released");
+        settle(Duration::from_secs(29)).await;
+        assert_eq!(guest.queries(), 8);
+
+        shutdown.cancel();
+        task.await.unwrap();
+        runtime.stop_port_forwarding_all().await;
     }
 }

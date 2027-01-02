@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use arcbox_hv::{HvVm, MemoryPermission};
+use arcbox_hv::{HvVm, IpaGranule, MemoryPermission};
 use linux_loader::loader::{KernelLoader as LinuxKernelLoader, pe::PE};
 use vm_fdt::FdtWriter;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryRegion};
@@ -18,6 +18,16 @@ use crate::vmm::darwin_hv::pl031::{PL031_BASE, PL031_FDT_SPI, PL031_SIZE};
 const APB_PCLK_PHANDLE: u32 = 2;
 
 use super::*;
+
+/// Builds the host FUSE [`arcbox_fs::FsConfig`] for a guest `VirtioFS` share.
+fn hv_fs_server_config(dir: &crate::vmm::SharedDirConfig) -> arcbox_fs::FsConfig {
+    arcbox_fs::FsConfig {
+        tag: dir.tag.clone(),
+        source: dir.host_path.to_string_lossy().into_owned(),
+        read_only: dir.read_only,
+        ..arcbox_fs::FsConfig::default()
+    }
+}
 
 /// Fills `buf` with fresh entropy from the host CSPRNG for the FDT boot seeds
 /// (`rng-seed`, `kaslr-seed`). Fails fast: a weak or absent boot seed is a real
@@ -42,10 +52,45 @@ impl HvMachine {
 
         let ram_size = self.config.memory_size as usize;
 
-        // --- 1. Allocate guest RAM via vm-memory's mmap abstraction ---
-        // This allocates anonymous memory and provides type-safe GPA access.
-        // A resumed checkpoint maps its RAM image copy-on-write instead, so
-        // only the pages the guest touches are read.
+        // --- 1. Create Hypervisor.framework VM & allocate guest RAM ---
+        // Declare `guest_mem_slot` BEFORE `vm` so on any early error return
+        // inside `initialize_darwin_hv`, Rust drops `vm` (`hv_vm_destroy`)
+        // strictly BEFORE `guest_mem_slot` (`mach_vm_deallocate` / `munmap`),
+        // while still creating the HV VM before `hv_vm_allocate`.
+        let mut guest_mem_slot: Option<HvGuestMem> = None;
+
+        // Use 40-bit IPA for up to ~1 TB guest physical address space,
+        // which accommodates RAM + MMIO + GIC regions.
+        //
+        // Guest kernels use 4 KiB pages, but the framework maps guest memory
+        // with a 16 KiB stage-2 granule by default, so one host page backs
+        // four guest pages. In that configuration 4 KiB guests have read
+        // whole 16 KiB host pages of kernel memory back as zeros after macOS
+        // compressed the VM's memory under pressure (arcbox#723,
+        // onexay/msl#42). A 4 KiB granule translates at the guest's own page
+        // size. `ARCBOX_IPA_GRANULE=16k` or `default` selects the old
+        // granule, for comparison.
+        let granule = match std::env::var("ARCBOX_IPA_GRANULE").as_deref() {
+            Ok("16k") => Some(IpaGranule::Size16KiB),
+            Ok("default") => None,
+            _ => Some(IpaGranule::Size4KiB),
+        };
+        let (vm, granule) = HvVm::with_ipa_size_and_granule(40, granule)
+            .map_err(|e| VmmError::Device(format!("hv_vm_create failed: {e}")))?;
+        tracing::info!(
+            granule = match granule {
+                Some(IpaGranule::Size4KiB) => "4 KiB",
+                Some(IpaGranule::Size16KiB) => "16 KiB",
+                None => "framework default (macOS before 26)",
+            },
+            "hypervisor VM stage-2 granule"
+        );
+
+        // Cold boots allocate guest RAM via 2 MiB `hv_vm_allocate` chunks
+        // remapped into one contiguous host VA range, preventing XNU
+        // Stage-1 + Stage-2 `2.00x` `phys_footprint` accounting while keeping
+        // `Stage2Refresh` 100% reclaimable. A resumed checkpoint maps its RAM
+        // image copy-on-write instead, so only guest-touched pages are read.
         #[cfg(feature = "gic")]
         let restored = self
             .hv_restore
@@ -54,23 +99,15 @@ impl HvMachine {
             .transpose()?;
         #[cfg(not(feature = "gic"))]
         let restored = None;
-        let guest_mem = match restored {
+        let guest_mem = guest_mem_slot.insert(match restored {
             Some(mem) => mem,
-            None => {
-                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(RAM_BASE_IPA), ram_size)])
-                    .map_err(|e| VmmError::Memory(format!("guest memory allocation failed: {e}")))?
-            }
-        };
+            None => HvGuestMem::allocate_hv(ram_size)?,
+        });
         tracing::debug!(
-            "Allocated {} MB guest RAM via vm-memory",
+            hv_allocated = guest_mem.hv_chunk_bounds().is_some(),
+            "Allocated {} MB guest RAM",
             ram_size / (1024 * 1024)
         );
-
-        // --- 2. Create Hypervisor.framework VM ---
-        // Use 40-bit IPA for up to ~1 TB guest physical address space,
-        // which accommodates RAM + MMIO + GIC regions.
-        let vm = HvVm::with_ipa_size(40)
-            .map_err(|e| VmmError::Device(format!("hv_vm_create failed: {e}")))?;
 
         // --- 3. Map guest RAM into HV IPA space ---
         // Get the host virtual address for the mmap'd region and map it
@@ -113,14 +150,20 @@ impl HvMachine {
         // `HvDaxMapper::setup_mapping`. If the guest touches the window
         // before SETUPMAPPING lands it faults — which is the correct DAX
         // contract.
+        let dax_share_count = self.config.shared_dirs.iter().filter(|d| d.dax).count();
         let dax_base = crate::dax::dax_window_base(RAM_BASE_IPA, ram_size as u64);
-        let dax_size = crate::dax::dax_window_total(self.config.shared_dirs.len()) as usize;
-        tracing::info!(
-            "DAX window reserved: IPA {:#x}..{:#x} ({}MB, on-demand)",
-            dax_base,
-            dax_base + dax_size as u64,
-            dax_size / (1024 * 1024),
-        );
+        let dax_size = crate::dax::dax_window_total(dax_share_count) as usize;
+        if dax_size > 0 {
+            tracing::info!(
+                "DAX window reserved: IPA {:#x}..{:#x} ({}MB across {} share(s), on-demand)",
+                dax_base,
+                dax_base + dax_size as u64,
+                dax_size / (1024 * 1024),
+                dax_share_count,
+            );
+        } else {
+            tracing::info!("VirtioFS DAX disabled for all shares (0MB IPA reserved)");
+        }
 
         // --- 4. Initialize GIC (macOS 15+) ---
         #[cfg(feature = "gic")]
@@ -281,8 +324,10 @@ impl HvMachine {
         }
 
         // VirtioFS shared directories — create FsServer handler for each share.
-        // Each VirtioFS device gets its own DAX window slice so devm_request_mem_region
-        // doesn't collide. Total DAX space is split equally among shares.
+        // Only shares that explicitly opt in (`dir.dax == true`) receive a
+        // disjoint DAX window slice, `HvDaxMapper`, and `FUSE_MAP_ALIGNMENT`.
+        // Host-data shares (`/Users`, `/private/*`, Distro `-m`) keep DAX off
+        // so host-executed Mach-O pages can never be mapped into Stage-2.
         let per_share_dax = crate::dax::DAX_WINDOW_PER_SHARE;
         let mut dax_offset: u64 = 0;
 
@@ -292,62 +337,70 @@ impl HvMachine {
                 num_queues: 1,
                 queue_size: 1024,
                 shared_dir: dir.host_path.to_string_lossy().into_owned(),
+                dax: dir.dax,
             };
 
-            let server_config = arcbox_fs::FsConfig {
-                tag: dir.tag.clone(),
-                source: dir.host_path.to_string_lossy().into_owned(),
-                ..arcbox_fs::FsConfig::default()
-            };
+            let server_config = hv_fs_server_config(dir);
             let mut server = arcbox_fs::FsServer::new(server_config);
             server
                 .start()
                 .map_err(|e| VmmError::Device(format!("FsServer start failed: {e}")))?;
 
-            // Wire a per-share DAX mapper with the correct base IPA.
-            // Each share's DAX window is a disjoint slice of the global DAX
-            // region. Using a shared mapper would cause all shares to map
-            // into share 0's window, corrupting guest page tables.
-            //
-            // Keep a concrete `Arc<HvDaxMapper>` on `Vmm` alongside the
-            // trait-object form handed to `FsServer`, so observability code
-            // (ABX-362) and integration tests can read the per-share
-            // `DaxStats` counters directly.
-            let this_dax_base = dax_base + dax_offset;
-            let concrete_mapper =
-                std::sync::Arc::new(crate::dax::HvDaxMapper::new(this_dax_base, per_share_dax));
-            let share_mapper: std::sync::Arc<dyn arcbox_fs::DaxMapper> = concrete_mapper.clone();
-            server.set_dax_mapper(share_mapper);
-            self.hv_dax_mappers.push(concrete_mapper);
+            let dax_slice = if dir.dax {
+                // Wire a per-share DAX mapper with a disjoint base IPA.
+                // Keep a concrete `Arc<HvDaxMapper>` at the share's exact
+                // `config.shared_dirs` slot so `dax_stats(share_idx)` keeps
+                // 1:1 indexing across mixed DAX / non-DAX share lists.
+                let this_dax_base = dax_base + dax_offset;
+                let concrete_mapper =
+                    std::sync::Arc::new(crate::dax::HvDaxMapper::new(this_dax_base, per_share_dax));
+                let share_mapper: std::sync::Arc<dyn arcbox_fs::DaxMapper> =
+                    concrete_mapper.clone();
+                server.set_dax_mapper(share_mapper);
+                self.hv_dax_mappers.push(Some(concrete_mapper));
+                dax_offset += per_share_dax;
+                Some((this_dax_base, per_share_dax))
+            } else {
+                self.hv_dax_mappers.push(None);
+                None
+            };
 
             let handler: std::sync::Arc<dyn arcbox_virtio::fs::FuseRequestHandler> =
                 std::sync::Arc::new(server);
 
             let fs_dev = arcbox_virtio::fs::VirtioFs::with_handler(fs_config, handler);
             let name = format!("virtiofs-{}", dir.tag);
-            let (fs_device_id, _fs_arc) = device_manager.register_virtio_device(
+            let (fs_device_id, fs_arc) = device_manager.register_virtio_device(
                 DeviceType::VirtioFs,
                 name,
                 fs_dev,
                 &mut memory_manager,
                 &irq_chip,
             )?;
+            self.hv_fs_devices
+                .push((fs_device_id, dir.tag.clone(), fs_arc));
 
-            // Configure per-device SHM region (non-overlapping DAX window slice).
-            if let Some(dev) = device_manager.get_registered_device(fs_device_id) {
-                if let Some(ref mmio_arc) = dev.mmio_state {
-                    if let Ok(mut state) = mmio_arc.write() {
-                        state.shm_regions.push((this_dax_base, per_share_dax));
-                        tracing::info!(
-                            "VirtioFS '{}': DAX window at IPA {:#x}, size {}MB",
-                            dir.tag,
-                            this_dax_base,
-                            per_share_dax / (1024 * 1024),
-                        );
+            if let Some((this_dax_base, slice_len)) = dax_slice {
+                // Configure per-device SHM region (non-overlapping DAX window slice).
+                if let Some(dev) = device_manager.get_registered_device(fs_device_id) {
+                    if let Some(ref mmio_arc) = dev.mmio_state {
+                        if let Ok(mut state) = mmio_arc.write() {
+                            state.shm_regions.push((this_dax_base, slice_len));
+                            tracing::info!(
+                                "VirtioFS '{}': DAX window at IPA {:#x}, size {}MB",
+                                dir.tag,
+                                this_dax_base,
+                                slice_len / (1024 * 1024),
+                            );
+                        }
                     }
                 }
+            } else {
+                tracing::info!(
+                    "VirtioFS '{}': DAX disabled (FUSE_READ/WRITE only)",
+                    dir.tag,
+                );
             }
-            dax_offset += per_share_dax;
         }
 
         // Block devices — capture raw_fd for async I/O worker.
@@ -385,23 +438,11 @@ impl HvMachine {
             }
         }
 
-        // Build the HVC fast-path device table from all block devices.
-        // device_idx 0 = first block device (vda), 1 = second (vdb), etc.
-        self.hvc_blk_fds = Arc::new(
-            self.hv_blk_devices
-                .iter()
-                .map(
-                    |&(_, raw_fd, blk_size, capacity_sectors, read_only, _, _)| {
-                        super::hvc_blk::HvcBlkDevice {
-                            raw_fd,
-                            blk_size,
-                            capacity_sectors,
-                            read_only,
-                        }
-                    },
-                )
-                .collect(),
-        );
+        // Keep the HVC block table empty while `ARCBOX_HVC_PROBE` returns `0`
+        // (`vcpu_loop.rs`) so even unsolicited `ARCBOX_HVC_BLK_*` hypercalls
+        // immediately fail with `-ENODEV` instead of running synchronous host
+        // I/O on a vCPU thread or bypassing `blk_worker`'s `FlushBarrier`.
+        self.hvc_blk_fds = Arc::new(Vec::new());
 
         // Network (TSO-enabled) with custom socket-proxy datapath.
         // Creates a SOCK_DGRAM socketpair: one end feeds the VirtioNet device
@@ -429,9 +470,11 @@ impl HvMachine {
             // Set up the network datapath (reuses VZ path's entire stack).
             self.create_hv_network_datapath(&mut device_manager, primary_net_id)?;
 
-            // Bridge NIC (NIC2): vmnet for host→container L3 routing.
+            // Bridge NIC (NIC2): vmnet for host→container L3 routing. Only
+            // attach it when the spec requested one (a MAC is set); host
+            // sandboxes attach only the primary UserNat NIC (`render.rs`).
             #[cfg(feature = "vmnet")]
-            {
+            if self.config.bridge_nic_mac.is_some() {
                 if let Err(e) =
                     self.create_hv_bridge_nic(&mut device_manager, &mut memory_manager, &irq_chip)
                 {
@@ -482,9 +525,9 @@ impl HvMachine {
         // `set_balloon_target` is the traditional inflate path on top.
         if self.config.balloon {
             let balloon_dev = arcbox_virtio::balloon::VirtioBalloon::with_releaser(Box::new(
-                page_release::Stage2Refresh,
+                page_release::Stage2Refresh::for_guest_mem(guest_mem),
             ));
-            let (_balloon_id, balloon_arc) = device_manager.register_virtio_device(
+            let (balloon_id, balloon_arc) = device_manager.register_virtio_device(
                 DeviceType::VirtioBalloon,
                 "virtio-balloon",
                 balloon_dev,
@@ -492,6 +535,7 @@ impl HvMachine {
                 &irq_chip,
             )?;
             self.hv_balloon = Some(balloon_arc);
+            self.hv_balloon_device_id = Some(balloon_id);
             tracing::info!("Added memory balloon device (HV)");
         }
 
@@ -514,7 +558,7 @@ impl HvMachine {
         let (kernel_entry, fdt_addr) = if restoring {
             (0, 0)
         } else {
-            self.load_boot_image(&guest_mem, &device_manager)?
+            self.load_boot_image(guest_mem, &device_manager)?
         };
 
         // --- 11. Store managers ---
@@ -526,10 +570,10 @@ impl HvMachine {
         self.event_loop = Some(event_loop);
 
         // Store HV-specific state in the Vmm struct for lifecycle management.
-        // GuestMemoryMmap must outlive the HvVm since the mapped memory must
-        // remain valid for the entire VM lifetime.
+        // Guest memory must outlive `hv_vm` since the mapped memory must remain
+        // valid for the entire VM lifetime.
         self.hv_vm = Some(vm);
-        self.hv_guest_mem = Some(guest_mem);
+        self.hv_guest_mem = guest_mem_slot;
         #[cfg(feature = "gic")]
         {
             self.hv_gic = gic;
@@ -812,5 +856,164 @@ impl HvMachine {
         );
 
         Ok((kernel_entry, fdt_addr.raw_value()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::vmm::SharedDirConfig;
+
+    #[test]
+    fn shared_dir_read_only_propagates_to_hv_fs_server() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let rw_cfg = hv_fs_server_config(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "rw".into(),
+            read_only: false,
+            dax: false,
+        });
+        assert!(!rw_cfg.read_only);
+
+        let ro_cfg = hv_fs_server_config(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "ro".into(),
+            read_only: true,
+            dax: false,
+        });
+        assert!(ro_cfg.read_only);
+        assert_eq!(ro_cfg.tag, "ro");
+
+        let mut server = arcbox_fs::FsServer::new(ro_cfg);
+        server.start().unwrap();
+        let handler: Arc<dyn arcbox_virtio::fs::FuseRequestHandler> = Arc::new(server);
+        let mut fs = arcbox_virtio::fs::VirtioFs::with_handler(
+            arcbox_virtio::fs::FsConfig {
+                tag: "ro".into(),
+                num_queues: 1,
+                queue_size: 1024,
+                shared_dir: dir.path().to_string_lossy().into_owned(),
+                dax: false,
+            },
+            handler,
+        );
+
+        // FUSE_INIT (opcode 26)
+        let mut init = Vec::new();
+        for v in [56u32, 26] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        init.extend_from_slice(&1u64.to_le_bytes());
+        init.resize(40, 0);
+        for v in [7u32, 31, 128 << 10, 0] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        let init_reply = fs.process_request(&init).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(init_reply[4..8].try_into().unwrap()),
+            0,
+            "FUSE_INIT must succeed on read-only HV share"
+        );
+
+        // FUSE_MKDIR (opcode 9) must be rejected with -EROFS.
+        let name = b"denied\0";
+        let len = (40 + 8 + name.len()) as u32;
+        let mut mkdir = Vec::new();
+        mkdir.extend_from_slice(&len.to_le_bytes());
+        mkdir.extend_from_slice(&9u32.to_le_bytes());
+        mkdir.extend_from_slice(&2u64.to_le_bytes());
+        mkdir.extend_from_slice(&1u64.to_le_bytes());
+        mkdir.resize(40, 0);
+        mkdir.extend_from_slice(&0o755u32.to_le_bytes());
+        mkdir.extend_from_slice(&0u32.to_le_bytes());
+        mkdir.extend_from_slice(name);
+        let mkdir_reply = fs.process_request(&mkdir).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(mkdir_reply[4..8].try_into().unwrap()),
+            -libc::EROFS,
+            "read-only HV VirtioFS share must reject mutations with EROFS"
+        );
+        assert!(!dir.path().join("denied").exists());
+    }
+
+    #[test]
+    fn non_dax_hv_share_omits_map_alignment_and_rejects_setup_mapping_with_enosys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data.txt"), b"hello").unwrap();
+
+        let cfg = hv_fs_server_config(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "users".into(),
+            read_only: false,
+            dax: false,
+        });
+        let mut server = arcbox_fs::FsServer::new(cfg);
+        server.start().unwrap();
+        // Deliberately do NOT attach a DaxMapper (mirrors `dir.dax == false`).
+        let handler: Arc<dyn arcbox_virtio::fs::FuseRequestHandler> = Arc::new(server);
+        let mut fs = arcbox_virtio::fs::VirtioFs::with_handler(
+            arcbox_virtio::fs::FsConfig {
+                tag: "users".into(),
+                num_queues: 1,
+                queue_size: 1024,
+                shared_dir: dir.path().to_string_lossy().into_owned(),
+                dax: false,
+            },
+            handler,
+        );
+
+        // FUSE_INIT advertising FUSE_MAP_ALIGNMENT from the guest must NOT enable DAX.
+        let mut init = Vec::new();
+        for v in [56u32, 26] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        init.extend_from_slice(&1u64.to_le_bytes());
+        init.resize(40, 0);
+        for v in [
+            7u32,
+            38,
+            128 << 10,
+            arcbox_virtio::fs::FUSE_MAP_ALIGNMENT | 1,
+        ] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        let init_reply = fs.process_request(&init).unwrap();
+        assert_eq!(i32::from_le_bytes(init_reply[4..8].try_into().unwrap()), 0);
+        let out_flags = u32::from_le_bytes(init_reply[28..32].try_into().unwrap());
+        let map_alignment = u16::from_le_bytes(init_reply[46..48].try_into().unwrap());
+        assert_eq!(out_flags & arcbox_virtio::fs::FUSE_MAP_ALIGNMENT, 0);
+        assert_eq!(map_alignment, 0);
+
+        // An unsolicited FUSE_SETUPMAPPING (opcode 48) must fail with Linux -ENOSYS.
+        let setup_in = arcbox_fs::fuse::FuseSetupMappingIn {
+            fh: arcbox_fs::fuse::FUSE_NO_FH,
+            foffset: 0,
+            len: 4096,
+            flags: arcbox_fs::fuse::FUSE_SETUPMAPPING_FLAG_READ,
+            moffset: 0,
+        };
+        let len = (40 + std::mem::size_of::<arcbox_fs::fuse::FuseSetupMappingIn>()) as u32;
+        let mut req = Vec::with_capacity(len as usize);
+        req.extend_from_slice(&len.to_le_bytes());
+        req.extend_from_slice(&(arcbox_fs::fuse::FuseOpcode::SetupMapping as u32).to_le_bytes());
+        req.extend_from_slice(&2u64.to_le_bytes());
+        req.extend_from_slice(&1u64.to_le_bytes());
+        req.resize(40, 0);
+        // SAFETY: `FuseSetupMappingIn` is a repr(C) POD struct.
+        req.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&raw const setup_in).cast::<u8>(),
+                std::mem::size_of::<arcbox_fs::fuse::FuseSetupMappingIn>(),
+            )
+        });
+        let reply = fs.process_request(&req).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(reply[4..8].try_into().unwrap()),
+            -arcbox_virtio::fs::linux_errno(libc::ENOSYS),
+            "non-DAX HV share must reject unsolicited FUSE_SETUPMAPPING with ENOSYS"
+        );
     }
 }

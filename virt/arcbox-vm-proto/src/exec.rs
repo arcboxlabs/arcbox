@@ -15,7 +15,7 @@
 //! | 0x02 | Host→Agent  | raw stdin bytes                            |
 //! | 0x03 | Host→Agent  | `[u16 LE width][u16 LE height]`            |
 //! | 0x04 | Host→Agent  | empty — signals stdin EOF                  |
-//! | 0x05 | Host→Agent  | `[i64 LE secs][u32 LE nanos]` — clock sync |
+//! | 0x05 | Host→Agent  | `[i64 LE secs][u32 LE nanos]` (12 B) or with `[32 B entropy]` (44 B) — clock sync |
 //! | 0x06 | Host→Agent  | JSON `NetReconfigCommand` — re-address eth0 |
 //! | 0x07 | Host→Agent  | `[i32 LE signal]` — deliver to workload    |
 //! | 0x08 | Host→Agent  | JSON [`WaitPortReq`] — wait for a listener |
@@ -49,10 +49,23 @@ pub const MSG_STDIN: u8 = 0x02;
 pub const MSG_RESIZE: u8 = 0x03;
 /// Signal EOF on the process's stdin. Empty payload.
 pub const MSG_EOF: u8 = 0x04;
-/// Synchronise the guest clock to the host (after snapshot restore, and as
-/// the cold-boot agent-readiness gate).
-/// Payload: `[i64 LE unix_seconds][u32 LE nanos]` (12 bytes).
+/// Synchronise the guest clock to the host and optionally reseed guest entropy.
+///
+/// Sent after snapshot restore and as the cold-boot agent-readiness gate.
+/// Payload: `[i64 LE unix_seconds][u32 LE nanos]` ([`CLOCK_SYNC_LEN`] = 12
+/// bytes) or `[i64 LE unix_seconds][u32 LE nanos][32 bytes entropy]`
+/// ([`CLOCK_SYNC_WITH_ENTROPY_LEN`] = 44 bytes).
 pub const MSG_CLOCK_SYNC: u8 = 0x05;
+
+/// Byte length of the base [`MSG_CLOCK_SYNC`] timestamp payload
+/// (`[i64 LE unix_seconds][u32 LE nanos]`).
+pub const CLOCK_SYNC_LEN: usize = 12;
+/// Byte length of the optional host OS entropy suffix appended to
+/// [`MSG_CLOCK_SYNC`] on snapshot restore.
+pub const CLOCK_SYNC_ENTROPY_LEN: usize = 32;
+/// Byte length of a [`MSG_CLOCK_SYNC`] payload carrying both the timestamp
+/// and host entropy (`CLOCK_SYNC_LEN + CLOCK_SYNC_ENTROPY_LEN`).
+pub const CLOCK_SYNC_WITH_ENTROPY_LEN: usize = CLOCK_SYNC_LEN + CLOCK_SYNC_ENTROPY_LEN;
 /// Re-address the guest network after a fresh-network snapshot restore.
 /// Payload: JSON [`NetReconfigCommand`](crate::boot::NetReconfigCommand).
 pub const MSG_NET_RECONFIG: u8 = 0x06;
@@ -128,9 +141,141 @@ pub struct WaitPortReq {
     pub timeout_ms: u64,
 }
 
+/// Decoded [`MSG_CLOCK_SYNC`] frame payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSyncPayload {
+    /// Host wall-clock time in Unix seconds.
+    pub secs: i64,
+    /// Sub-second nanosecond part (`0..1_000_000_000`).
+    pub nanos: u32,
+    /// Optional 32 bytes of fresh host OS entropy to mix into and reseed
+    /// the guest kernel CSPRNG after snapshot restore.
+    pub entropy: Option<[u8; CLOCK_SYNC_ENTROPY_LEN]>,
+}
+
+/// Encode a 12-byte [`MSG_CLOCK_SYNC`] timestamp payload without host entropy.
+#[must_use]
+pub fn encode_clock_sync(secs: i64, nanos: u32) -> [u8; CLOCK_SYNC_LEN] {
+    let mut buf = [0u8; CLOCK_SYNC_LEN];
+    buf[..8].copy_from_slice(&secs.to_le_bytes());
+    buf[8..CLOCK_SYNC_LEN].copy_from_slice(&nanos.to_le_bytes());
+    buf
+}
+
+/// Encode a 44-byte [`MSG_CLOCK_SYNC`] payload with timestamp and 32-byte host entropy.
+#[must_use]
+pub fn encode_clock_sync_with_entropy(
+    secs: i64,
+    nanos: u32,
+    entropy: &[u8; CLOCK_SYNC_ENTROPY_LEN],
+) -> [u8; CLOCK_SYNC_WITH_ENTROPY_LEN] {
+    let mut buf = [0u8; CLOCK_SYNC_WITH_ENTROPY_LEN];
+    buf[..8].copy_from_slice(&secs.to_le_bytes());
+    buf[8..CLOCK_SYNC_LEN].copy_from_slice(&nanos.to_le_bytes());
+    buf[CLOCK_SYNC_LEN..].copy_from_slice(entropy);
+    buf
+}
+
+/// Decode a [`MSG_CLOCK_SYNC`] frame payload.
+///
+/// Accepts the 12-byte timestamp-only payload (`entropy == None`) and the
+/// 44-byte restore payload (`entropy == Some(..)`). Rejects payloads
+/// shorter than [`CLOCK_SYNC_LEN`] or carrying a truncated/malformed
+/// suffix (any length other than 12 or 44).
+#[must_use]
+pub fn decode_clock_sync(payload: &[u8]) -> Option<ClockSyncPayload> {
+    let entropy = match payload.len() {
+        CLOCK_SYNC_LEN => None,
+        CLOCK_SYNC_WITH_ENTROPY_LEN => {
+            let mut seed = [0u8; CLOCK_SYNC_ENTROPY_LEN];
+            seed.copy_from_slice(&payload[CLOCK_SYNC_LEN..CLOCK_SYNC_WITH_ENTROPY_LEN]);
+            Some(seed)
+        }
+        _ => return None,
+    };
+    let mut secs_bytes = [0u8; 8];
+    secs_bytes.copy_from_slice(&payload[..8]);
+    let mut nanos_bytes = [0u8; 4];
+    nanos_bytes.copy_from_slice(&payload[8..CLOCK_SYNC_LEN]);
+    Some(ClockSyncPayload {
+        secs: i64::from_le_bytes(secs_bytes),
+        nanos: u32::from_le_bytes(nanos_bytes),
+        entropy,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_sync_12_byte_round_trip() {
+        assert_eq!(CLOCK_SYNC_LEN, 12);
+        let frame = encode_clock_sync(1_700_000_000, 123_456_789);
+        assert_eq!(frame.len(), CLOCK_SYNC_LEN);
+
+        let decoded = decode_clock_sync(&frame).expect("valid 12-byte clock sync");
+        assert_eq!(
+            decoded,
+            ClockSyncPayload {
+                secs: 1_700_000_000,
+                nanos: 123_456_789,
+                entropy: None,
+            }
+        );
+
+        let negative = encode_clock_sync(-42, 999_999_999);
+        assert_eq!(
+            decode_clock_sync(&negative),
+            Some(ClockSyncPayload {
+                secs: -42,
+                nanos: 999_999_999,
+                entropy: None,
+            })
+        );
+    }
+
+    #[test]
+    fn clock_sync_44_byte_with_entropy_round_trip() {
+        assert_eq!(CLOCK_SYNC_ENTROPY_LEN, 32);
+        assert_eq!(CLOCK_SYNC_WITH_ENTROPY_LEN, 44);
+
+        let mut entropy = [0u8; CLOCK_SYNC_ENTROPY_LEN];
+        for (idx, byte) in entropy.iter_mut().enumerate() {
+            *byte = (idx as u8).wrapping_mul(7).wrapping_add(0xA5);
+        }
+
+        let frame = encode_clock_sync_with_entropy(1_725_000_001, 42, &entropy);
+        assert_eq!(frame.len(), CLOCK_SYNC_WITH_ENTROPY_LEN);
+        // The leading 12 bytes remain byte-identical to a legacy timestamp-only
+        // payload so pre-existing snapshot agents parse the timestamp prefix.
+        assert_eq!(
+            &frame[..CLOCK_SYNC_LEN],
+            &encode_clock_sync(1_725_000_001, 42)
+        );
+
+        let decoded = decode_clock_sync(&frame).expect("valid 44-byte clock sync");
+        assert_eq!(
+            decoded,
+            ClockSyncPayload {
+                secs: 1_725_000_001,
+                nanos: 42,
+                entropy: Some(entropy),
+            }
+        );
+    }
+
+    #[test]
+    fn clock_sync_rejects_malformed_lengths() {
+        for bad_len in [0usize, 1, 8, 11, 13, 28, 43, 45, 64] {
+            let buf = vec![0x5Au8; bad_len];
+            assert_eq!(
+                decode_clock_sync(&buf),
+                None,
+                "length {bad_len} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn start_command_decodes_with_only_cmd() {

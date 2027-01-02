@@ -32,8 +32,17 @@ impl PreparedAssets {
     ) -> Result<()> {
         ensure_boot_assets(config, setup_state).await?;
         let data_dir = config.data_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            ensure_agent_binary_fallback(&data_dir, self.bundle_seed)
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            ensure_agent_binary_fallback(&data_dir, self.bundle_seed)?;
+            arcbox_engine::machine::prepare_guest_shares(
+                &data_dir,
+                arcbox_engine::GuestShareRole::DistroMachine,
+            )?;
+            arcbox_engine::machine::prepare_guest_shares(
+                &data_dir,
+                arcbox_engine::GuestShareRole::SystemVm,
+            )?;
+            Ok(())
         })
         .await
         .context("System agent preparation task panicked")?
@@ -70,6 +79,11 @@ async fn prepare_with_seed(
         let bundle_seed = seed(&data_dir).context("bundle seed failed")?;
         let agent = ensure_agent_binary_fallback(&data_dir, bundle_seed)
             .context("cached agent preparation failed")?;
+        arcbox_engine::machine::prepare_guest_shares(
+            &data_dir,
+            arcbox_engine::GuestShareRole::DistroMachine,
+        )
+        .context("agent share preparation failed")?;
         Ok(PreparedAssets { agent, bundle_seed })
     })
     .await
@@ -542,5 +556,24 @@ mod tests {
 
         let staged_agent = dir.path().join("bin/arcbox-agent");
         assert_eq!(fs::read(staged_agent).unwrap(), b"bundle-agent");
+        let agent_share_bin =
+            arcbox_constants::paths::share_agent_dir(dir.path()).join("bin/arcbox-agent");
+        assert_eq!(fs::read(agent_share_bin).unwrap(), b"bundle-agent");
+        let system_share = arcbox_constants::paths::share_system_dir(dir.path());
+        assert_eq!(
+            fs::read(system_share.join("bin/arcbox-agent")).unwrap(),
+            b"bundle-agent"
+        );
+        let version = arcbox_image::boot_assets::boot_asset_version();
+        assert_eq!(
+            fs::read(system_share.join(format!("boot/{version}/manifest.json"))).unwrap(),
+            b"cached"
+        );
+        assert!(!system_share.join(format!("boot/{version}/kernel")).exists());
+        assert!(
+            !system_share
+                .join(format!("boot/{version}/rootfs.erofs"))
+                .exists()
+        );
     }
 }

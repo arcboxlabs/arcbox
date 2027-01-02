@@ -299,7 +299,7 @@ impl VirtioConsole {
     /// Returns an error if a queue address lies below the guest RAM base.
     pub fn process_rx_queue(
         &mut self,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<bool> {
         if !queue_config.ready || queue_config.size == 0 {
@@ -310,17 +310,8 @@ impl VirtioConsole {
             return Ok(false);
         }
 
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, 0, queue_config, false);
+        let mut queue =
+            arcbox_virtio_core::SplitQueue::from_borrowed(memory, 0, queue_config, false);
         // Every chain taken below is returned in this call, so the avail
         // cursor is the guest's used.idx, and the device keeps no queue
         // state a checkpoint would have to carry.
@@ -447,7 +438,7 @@ impl VirtioDevice for VirtioConsole {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
         // Queue 0 = RX (host→guest), Queue 1 = TX (guest→host).
@@ -460,21 +451,11 @@ impl VirtioDevice for VirtioConsole {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, false);
+        let mut queue =
+            arcbox_virtio_core::SplitQueue::from_borrowed(memory, queue_idx, queue_config, false);
         // TX posts exactly one used entry per consumed avail entry, so the avail
         // cursor tracks the guest's current used.idx (which SplitQueue seeded).
-        let start = queue.mem().read_u16(queue_config.used_addr as usize + 2);
-        queue.set_last_avail_idx(start);
+        queue.set_last_avail_idx(queue.used_idx());
 
         // Mirror guest output to the attached backend (e.g. the debug-console
         // Unix socket) in addition to the `guest_console` tracing target, so an
@@ -710,11 +691,14 @@ mod tests {
         };
 
         let mut console = VirtioConsole::new(ConsoleConfig::default());
+        // SAFETY: `mem` outlives `writer` and is only accessed between calls.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) };
         // No input yet → nothing to inject.
-        assert!(!console.process_rx_queue(&mut mem, &qc).unwrap());
+        assert!(!console.process_rx_queue(&writer, &qc).unwrap());
 
         console.queue_input(b"hello").unwrap();
-        let injected = console.process_rx_queue(&mut mem, &qc).unwrap();
+        let injected = console.process_rx_queue(&writer, &qc).unwrap();
         assert!(injected);
         assert_eq!(&mem[BUF..BUF + 5], b"hello");
 
@@ -731,7 +715,7 @@ mod tests {
 
         // Input fully consumed; a second call is a no-op (no fresh avail entries).
         assert_eq!(console.rx_available(), 0);
-        assert!(!console.process_rx_queue(&mut mem, &qc).unwrap());
+        assert!(!console.process_rx_queue(&writer, &qc).unwrap());
 
         // A console restored from a checkpoint is a fresh device on the same
         // rings: it must fill the next buffer the guest posts (descriptor 1
@@ -743,7 +727,10 @@ mod tests {
         mem[AVAIL + 2..AVAIL + 4].copy_from_slice(&2u16.to_le_bytes());
         let mut restored = VirtioConsole::new(ConsoleConfig::default());
         restored.queue_input(b"again").unwrap();
-        assert!(restored.process_rx_queue(&mut mem, &qc).unwrap());
+        // SAFETY: `mem` outlives `writer2` and is not accessed concurrently.
+        let writer2 =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) };
+        assert!(restored.process_rx_queue(&writer2, &qc).unwrap());
         assert_eq!(&mem[BUF..BUF + 5], b"hello");
         assert_eq!(&mem[BUF + 16..BUF + 21], b"again");
         assert_eq!(u16::from_le_bytes([mem[USED + 2], mem[USED + 3]]), 2);

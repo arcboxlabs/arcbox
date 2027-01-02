@@ -4,6 +4,8 @@
 //! mmap. All methods accept guest physical addresses (GPAs) and
 //! translate them to host offsets by subtracting `gpa_base`.
 
+use std::sync::atomic::{AtomicU16, Ordering, fence};
+
 /// Raw pointer wrapper for guest physical memory access.
 ///
 /// Backed by the VM-lifetime mmap of guest RAM, or by a mapping the writer
@@ -101,17 +103,73 @@ impl GuestMemWriter {
         unsafe { Some(std::slice::from_raw_parts(self.ptr.add(off), len)) }
     }
 
-    /// Reads a little-endian `u16` from the given GPA. Returns 0 on
-    /// out-of-bounds access.
-    pub fn read_u16(&self, gpa: usize) -> u16 {
-        let Some(off) = self.gpa_to_offset(gpa, 2) else {
-            return 0;
-        };
-        // SAFETY: `gpa_to_offset` validated bounds within the allocation.
-        unsafe {
-            let p = self.ptr.add(off);
-            u16::from_le_bytes([*p, *p.add(1)])
+    /// Atomically loads a little-endian `u16` from the given GPA using `order`.
+    ///
+    /// Returns `None` on out-of-bounds access. Uses [`AtomicU16`] when the
+    /// translated host address is 2-byte aligned (always true for
+    /// VirtIO-spec-compliant rings) and falls back to volatile byte reads
+    /// otherwise to avoid unaligned-atomic UB on adversarial guest GPAs.
+    pub fn load_u16(&self, gpa: usize, order: Ordering) -> Option<u16> {
+        let off = self.gpa_to_offset(gpa, 2)?;
+        // SAFETY: `gpa_to_offset` verified `[off, off + 2)` lies within the
+        // live guest RAM allocation.
+        let p = unsafe { self.ptr.add(off) };
+        if p.align_offset(std::mem::align_of::<AtomicU16>()) == 0 {
+            #[allow(clippy::cast_ptr_alignment)]
+            let atomic_ptr = p.cast::<u16>();
+            // SAFETY: `align_offset == 0` verified 2-byte alignment and
+            // `gpa_to_offset` verified 2 readable bytes of guest RAM;
+            // `AtomicU16` has the same size and alignment as `u16`.
+            let raw = unsafe { AtomicU16::from_ptr(atomic_ptr).load(order) };
+            Some(u16::from_le(raw))
+        } else {
+            // SAFETY: `gpa_to_offset` verified both byte offsets are in bounds.
+            let b0 = unsafe { std::ptr::read_volatile(p) };
+            // SAFETY: `off + 1 < self.len`.
+            let b1 = unsafe { std::ptr::read_volatile(p.add(1)) };
+            if order != Ordering::Relaxed {
+                fence(order);
+            }
+            Some(u16::from_le_bytes([b0, b1]))
         }
+    }
+
+    /// Atomically stores a little-endian `u16` to the given GPA using `order`.
+    ///
+    /// No-op on out-of-bounds access. Uses [`AtomicU16`] when the translated
+    /// host address is 2-byte aligned and falls back to volatile byte writes
+    /// otherwise to avoid unaligned-atomic UB on adversarial guest GPAs.
+    pub fn store_u16(&self, gpa: usize, val: u16, order: Ordering) {
+        let Some(off) = self.gpa_to_offset(gpa, 2) else {
+            return;
+        };
+        // SAFETY: `gpa_to_offset` verified `[off, off + 2)` lies within the
+        // live guest RAM allocation.
+        let p = unsafe { self.ptr.add(off) };
+        if p.align_offset(std::mem::align_of::<AtomicU16>()) == 0 {
+            #[allow(clippy::cast_ptr_alignment)]
+            let atomic_ptr = p.cast::<u16>();
+            // SAFETY: `align_offset == 0` verified 2-byte alignment and
+            // `gpa_to_offset` verified 2 writable bytes of guest RAM;
+            // `AtomicU16` has the same size and alignment as `u16`.
+            unsafe { AtomicU16::from_ptr(atomic_ptr).store(val.to_le(), order) };
+        } else {
+            if order != Ordering::Relaxed {
+                fence(order);
+            }
+            let bytes = val.to_le_bytes();
+            // SAFETY: `gpa_to_offset` verified both byte offsets are in bounds.
+            unsafe {
+                std::ptr::write_volatile(p, bytes[0]);
+                std::ptr::write_volatile(p.add(1), bytes[1]);
+            }
+        }
+    }
+
+    /// Atomically reads a little-endian `u16` from the given GPA with
+    /// `Acquire` ordering. Returns 0 on out-of-bounds access.
+    pub fn read_u16(&self, gpa: usize) -> u16 {
+        self.load_u16(gpa, Ordering::Acquire).unwrap_or(0)
     }
 
     /// Reads a little-endian `u32` from the given GPA. Returns 0 on
@@ -132,19 +190,10 @@ impl GuestMemWriter {
         }
     }
 
-    /// Writes a little-endian `u16` to the given GPA. No-op on
-    /// out-of-bounds access.
+    /// Atomically writes a little-endian `u16` to the given GPA with
+    /// `Release` ordering. No-op on out-of-bounds access.
     pub fn write_u16(&self, gpa: usize, val: u16) {
-        let Some(off) = self.gpa_to_offset(gpa, 2) else {
-            return;
-        };
-        let bytes = val.to_le_bytes();
-        // SAFETY: `gpa_to_offset` validated bounds within the allocation.
-        unsafe {
-            let p = self.ptr.add(off);
-            *p = bytes[0];
-            *p.add(1) = bytes[1];
-        }
+        self.store_u16(gpa, val, Ordering::Release);
     }
 
     /// Writes a little-endian `u32` to the given GPA. No-op on
@@ -192,5 +241,37 @@ impl GuestMemWriter {
     /// Returns the GPA base address of the guest memory region.
     pub fn gpa_base(&self) -> usize {
         self.gpa_base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_u16_aligned_unaligned_and_oob() {
+        let mut buf = vec![0u8; 16];
+        let base = 0x1000usize;
+        // SAFETY: `buf` outlives `writer` in this single-threaded test.
+        let writer = unsafe { GuestMemWriter::new(buf.as_mut_ptr(), buf.len(), base) };
+
+        // Aligned atomic round-trip (little-endian wire representation).
+        writer.write_u16(base + 2, 0x1234);
+        assert_eq!(writer.read_u16(base + 2), 0x1234);
+        assert_eq!(writer.load_u16(base + 2, Ordering::Acquire), Some(0x1234));
+        assert_eq!(&buf[2..4], &[0x34, 0x12]);
+
+        // Unaligned (odd offset) falls back to volatile byte access without UB.
+        writer.store_u16(base + 5, 0xABCD, Ordering::Release);
+        assert_eq!(writer.load_u16(base + 5, Ordering::Acquire), Some(0xABCD));
+        assert_eq!(&buf[5..7], &[0xCD, 0xAB]);
+
+        // Out-of-bounds and near-usize::MAX GPAs fail safely.
+        assert_eq!(writer.load_u16(base - 2, Ordering::Acquire), None);
+        assert_eq!(writer.load_u16(base + 15, Ordering::Acquire), None);
+        assert_eq!(writer.load_u16(usize::MAX, Ordering::Acquire), None);
+        assert_eq!(writer.read_u16(base + 15), 0);
+        writer.write_u16(base + 15, 0xFFFF);
+        assert_eq!(buf[15], 0);
     }
 }

@@ -91,6 +91,7 @@ impl LifecycleShared {
             if cancelled.is_cancelled() {
                 return Err(EngineError::Vm("storage recovery boot cancelled".into()));
             }
+            self.machine_manager.check_agent_connections_open()?;
             let manager = Arc::clone(&self.machine_manager);
             let name = self.machine_name.clone();
             let probe = tokio::task::spawn_blocking(move || manager.connect_agent(&name))
@@ -201,6 +202,7 @@ impl LifecycleShared {
     /// agent readiness + clock sync — the tail of `boot` without the
     /// create/drift step, since the machine record and disks are unchanged.
     async fn reboot(&self, timeout: Duration) -> Result<()> {
+        self.machine_manager.check_agent_connections_open()?;
         self.prepare_storage()?;
         let mm = Arc::clone(&self.machine_manager);
         let name = self.machine_name.clone();
@@ -222,6 +224,7 @@ impl LifecycleShared {
     /// The boot body: drift check, optional (re)create, start loop with
     /// recovery retries, then agent readiness.
     async fn boot(&self, create_hint: bool, timeout: Duration) -> Result<()> {
+        self.machine_manager.check_agent_connections_open()?;
         self.prepare_storage()?;
         let existing_machine = self.machine_manager.get(&self.machine_name);
         let machine_exists = existing_machine.is_some();
@@ -333,6 +336,7 @@ impl LifecycleShared {
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
+            self.machine_manager.check_agent_connections_open()?;
             // The record keeps the configured backend; this start boots the
             // one the host can run.
             let started = match self
@@ -356,6 +360,7 @@ impl LifecycleShared {
                     return Err(e);
                 }
                 Err(e) => {
+                    self.machine_manager.check_agent_connections_open()?;
                     if is_not_found_error(&e) {
                         tracing::warn!(
                             "default machine disappeared before start; recreating and retrying"
@@ -410,6 +415,7 @@ impl LifecycleShared {
     }
 
     fn prepare_storage(&self) -> Result<()> {
+        crate::machine::shares::reconcile_system_storage_manifests_to_host(&self.data_dir)?;
         let directory = self.data_dir.join(arcbox_constants::paths::host::DATA);
         if let Err(error) = arcbox_storage::prepare_pair(
             &directory.join(&self.data_image_filename),
@@ -431,6 +437,10 @@ impl LifecycleShared {
             })?;
             return Err(EngineError::config(error.to_string()));
         }
+        crate::machine::prepare_guest_shares(
+            &self.data_dir,
+            crate::machine::GuestShareRole::SystemVm,
+        )?;
         Ok(())
     }
     /// Creates the default machine with EROFS rootfs and no initramfs.
@@ -578,7 +588,7 @@ impl LifecycleShared {
         );
 
         let guest_manifest = arcbox_storage::manifest_path(
-            &std::path::Path::new("/arcbox/data").join(&self.data_image_filename),
+            &std::path::Path::new("/arcbox/storage").join(&self.data_image_filename),
         );
         cmdline = cmdline
             .split_whitespace()
@@ -687,7 +697,7 @@ impl LifecycleShared {
     /// The agent wait itself. With `ends_with_vm` the blocking probe also
     /// returns once the VM stopped on its own, so the thread does not outlive
     /// a [`Self::wait_for_agent`] that already failed.
-    async fn probe_agent(&self, timeout: Duration, ends_with_vm: bool) -> Result<()> {
+    pub(super) async fn probe_agent(&self, timeout: Duration, ends_with_vm: bool) -> Result<()> {
         // Per-boot correlation id: stamped on every readiness RPC so the host's
         // wait logs and the guest's RPC-dispatch logs can be matched for one boot.
         let boot_id = uuid::Uuid::new_v4().to_string();
@@ -720,6 +730,7 @@ impl LifecycleShared {
             let mut last_readiness_err: Option<String> = None;
 
             while std::time::Instant::now() < deadline {
+                mm.check_agent_connections_open()?;
                 if ends_with_vm && let Some(reset) = mm.vm_self_stopped(&machine_name) {
                     return Err(stopped_before_agent_error(reset));
                 }
@@ -748,6 +759,7 @@ impl LifecycleShared {
                                 crate::agent_client::AgentClient::check_agent_protocol(&resp)?;
                             }
                             Err(e) => {
+                                mm.check_agent_connections_open()?;
                                 tracing::debug!("agent not answering ping yet: {e}");
                                 last_readiness_err = Some(e.to_string());
                                 std::thread::sleep(poll_interval);
@@ -762,13 +774,17 @@ impl LifecycleShared {
                         match agent.watch_readiness_blocking(false, remaining, &boot_id_blocking) {
                             Ok(_) => return Ok(AgentProbe::Ready),
                             Err(e) => {
+                                mm.check_agent_connections_open()?;
                                 tracing::debug!("agent not ready yet: {e}");
                                 last_readiness_err = Some(e.to_string());
                             }
                         }
                     }
                     Ok(agent) => return Ok(AgentProbe::Watch(agent)),
-                    Err(e) => tracing::debug!("Agent connection failed: {e}"),
+                    Err(e) => {
+                        mm.check_agent_connections_open()?;
+                        tracing::debug!("Agent connection failed: {e}");
+                    }
                 }
 
                 std::thread::sleep(poll_interval);
@@ -790,6 +806,7 @@ impl LifecycleShared {
                 let mut next_agent = Some(first_agent);
                 let mut last_readiness_err: Option<String> = None;
                 loop {
+                    self.machine_manager.check_agent_connections_open()?;
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         return Err(agent_timeout_error(last_readiness_err.as_deref()));
@@ -801,6 +818,7 @@ impl LifecycleShared {
                         None => match self.machine_manager.connect_agent(&self.machine_name) {
                             Ok(agent) => agent,
                             Err(e) => {
+                                self.machine_manager.check_agent_connections_open()?;
                                 tracing::debug!("agent reconnect failed: {e}");
                                 tokio::time::sleep(Duration::from_millis(25)).await;
                                 continue;
@@ -823,6 +841,7 @@ impl LifecycleShared {
                             crate::agent_client::AgentClient::check_agent_protocol(&resp)?;
                         }
                         Ok(Err(e)) => {
+                            self.machine_manager.check_agent_connections_open()?;
                             tracing::debug!("agent not answering ping yet: {e}");
                             last_readiness_err = Some(e.to_string());
                             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -843,6 +862,7 @@ impl LifecycleShared {
                     match agent.watch_readiness(false, remaining, &boot_id).await {
                         Ok(_) => break,
                         Err(e) => {
+                            self.machine_manager.check_agent_connections_open()?;
                             tracing::debug!("agent not ready yet: {e}");
                             last_readiness_err = Some(e.to_string());
                             tokio::time::sleep(Duration::from_millis(25)).await;

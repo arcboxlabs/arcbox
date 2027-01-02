@@ -3,6 +3,156 @@ use super::*;
 mod rotation;
 mod signing_identity;
 
+unsafe extern "C" {
+    fn SecKeychainLock(keychain: SecKeychainRef) -> core_foundation::base::OSStatus;
+    fn SecKeychainDelete(keychain_or_array: SecKeychainRef) -> core_foundation::base::OSStatus;
+}
+
+#[test]
+fn isolated_keychain_unlock_status_reflects_lock_and_unlock_transitions() {
+    use security_framework::os::macos::keychain::{CreateOptions, KeychainSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("isolated-status.keychain-db");
+    let mut keychain = CreateOptions::new()
+        .password("arcbox-status-test")
+        .create(&path)
+        .unwrap();
+    struct DeleteOnDrop(SecKeychain);
+    impl Drop for DeleteOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` owns a valid `SecKeychainRef` created for this test.
+            let _ = unsafe { SecKeychainDelete(self.0.as_concrete_TypeRef()) };
+        }
+    }
+    keychain.set_settings(&KeychainSettings::new()).unwrap();
+    let mut guard = DeleteOnDrop(keychain);
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+
+    assert!(KeychainAuthority::is_keychain_unlocked(&guard.0).unwrap());
+
+    // SAFETY: `guard.0` owns a valid `SecKeychainRef` throughout the call.
+    let lock_code = unsafe { SecKeychainLock(guard.0.as_concrete_TypeRef()) };
+    assert_eq!(lock_code, errSecSuccess);
+    assert!(!KeychainAuthority::is_keychain_unlocked(&guard.0).unwrap());
+
+    guard.0.unlock(Some("arcbox-status-test")).unwrap();
+    assert!(KeychainAuthority::is_keychain_unlocked(&guard.0).unwrap());
+}
+
+fn open_isolated_authority(
+    keychain: &SecKeychain,
+    label: &str,
+) -> Result<KeychainAuthority, Error> {
+    KeychainAuthority::require_keychain_unlocked(keychain)?;
+    let key = match ItemSearchOptions::new()
+        .keychains(std::slice::from_ref(keychain))
+        .key_class(KeyClass::private())
+        .label(label)
+        .load_refs(true)
+        .limit(Limit::All)
+        .search()
+    {
+        Ok(items) => match unique_item(items)? {
+            Some(SearchResult::Ref(Reference::Key(key))) => key,
+            Some(_) => return Err(Error::InvalidAuthority("expected a key")),
+            None => {
+                let mut options = GenerateKeyOptions::default();
+                options
+                    .set_key_type(KeyType::ec())
+                    .set_size_in_bits(256)
+                    .set_label(label)
+                    .set_location(Location::FileKeychain(keychain.clone()));
+                SecKey::new(&options)?
+            }
+        },
+        Err(error) if error.code() == errSecItemNotFound => {
+            let mut options = GenerateKeyOptions::default();
+            options
+                .set_key_type(KeyType::ec())
+                .set_size_in_bits(256)
+                .set_label(label)
+                .set_location(Location::FileKeychain(keychain.clone()));
+            SecKey::new(&options)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let public = public_key_bytes(&key)?;
+    let key = KeychainKey { key, public };
+    let cert = authority::parameters().self_signed(&key)?;
+    let certificate = SecCertificate::from_der(cert.der())?;
+    let der = certificate.to_der();
+    let public = PublicAuthority::try_from(der.clone())?;
+    let issuer = Issuer::from_ca_cert_der(&der.into(), key)?;
+    Ok(KeychainAuthority {
+        issuer,
+        certificate,
+        public,
+    })
+}
+
+#[test]
+fn isolated_authority_signing_blocks_while_locked_and_recovers_after_unlock() {
+    use crate::CertificateRequest;
+    use security_framework::os::macos::keychain::{CreateOptions, KeychainSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("isolated-sign.keychain-db");
+    let mut keychain = CreateOptions::new()
+        .password("arcbox-sign-test")
+        .create(&path)
+        .unwrap();
+    struct DeleteOnDrop(SecKeychain);
+    impl Drop for DeleteOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` owns a valid `SecKeychainRef` created for this test.
+            let _ = unsafe { SecKeychainDelete(self.0.as_concrete_TypeRef()) };
+        }
+    }
+    keychain.set_settings(&KeychainSettings::new()).unwrap();
+    let mut guard = DeleteOnDrop(keychain);
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+
+    // 1. Unlocked start: create CA in isolated file Keychain and sign a valid `.local` CSR.
+    let authority = open_isolated_authority(&guard.0, "dev.arcbox.local-ca.test.isolated").unwrap();
+    let first_pending = CertificateRequest::new("web.arcbox.local").unwrap();
+    let first_csr = VerifiedCertificateRequest::try_from(first_pending.der()).unwrap();
+    let first_leaf = authority
+        .sign_with_keychain(&first_csr, &guard.0)
+        .expect("unlocked Keychain signs leaf CSR");
+    first_pending
+        .complete(first_leaf, authority.public())
+        .expect("issued leaf validates against public root");
+
+    // 2. Mid-run Keychain lock: both re-opening and signing with the preserved `KeychainAuthority`
+    //    short-circuit with `Error::KeychainLocked` before invoking CDSA private-key operations.
+    // SAFETY: `guard.0` owns a valid `SecKeychainRef` throughout the call.
+    let lock_code = unsafe { SecKeychainLock(guard.0.as_concrete_TypeRef()) };
+    assert_eq!(lock_code, errSecSuccess);
+
+    assert!(matches!(
+        open_isolated_authority(&guard.0, "dev.arcbox.local-ca.test.isolated"),
+        Err(Error::KeychainLocked)
+    ));
+    let locked_pending = CertificateRequest::new("locked.arcbox.local").unwrap();
+    let locked_csr = VerifiedCertificateRequest::try_from(locked_pending.der()).unwrap();
+    assert!(matches!(
+        authority.sign_with_keychain(&locked_csr, &guard.0),
+        Err(Error::KeychainLocked)
+    ));
+
+    // 3. Keychain re-unlock: the preserved `KeychainAuthority` handle immediately signs new CSRs.
+    guard.0.unlock(Some("arcbox-sign-test")).unwrap();
+    let resumed_pending = CertificateRequest::new("resumed.arcbox.local").unwrap();
+    let resumed_csr = VerifiedCertificateRequest::try_from(resumed_pending.der()).unwrap();
+    let resumed_leaf = authority
+        .sign_with_keychain(&resumed_csr, &guard.0)
+        .expect("re-unlocked Keychain resumes signing with preserved authority");
+    resumed_pending
+        .complete(resumed_leaf, authority.public())
+        .expect("resumed leaf validates against public root");
+}
+
 #[test]
 fn identity_lookup_rejects_multiple_matches() {
     let certificate = authority::parameters()

@@ -63,6 +63,16 @@ pub enum GuestConfigError {
 /// Persistent Btrfs mount that owns sandbox images, snapshots, and VM state.
 pub const SANDBOX_DATA_DIR: &str = "/var/lib/arcbox/sandbox";
 
+/// Directory inside [`SANDBOX_DATA_DIR`] (same `@sandboxes` Btrfs subvolume)
+/// that backs [`JAILER_CHROOT_BASE`] via a symlink.
+///
+/// Keeping [`JAILER_CHROOT_BASE`] short (`/var/jail`) preserves the 52-byte
+/// `AF_UNIX` socket `id_budget` (`>= 41` bytes for `inst-<uuid v7>`), while
+/// symlinking it here keeps snapshot `mem`/`vmstate` sources and jailer
+/// chroot destinations on the exact same `vfsmount` and Btrfs subvolume so
+/// `hard_link` staging succeeds without `EXDEV`.
+pub const SANDBOX_JAIL_DIR: &str = "/var/lib/arcbox/sandbox/jail";
+
 /// Guest-specific VMM configuration defaults.
 ///
 /// These differ from [`RuntimeConfig::default()`] which targets the host-side
@@ -203,9 +213,11 @@ pub fn load() -> GuestConfig {
 
 #[cfg(test)]
 mod tests {
+    use arcbox_constants::paths::JAILER_CHROOT_BASE;
+
     use super::{
-        GUEST_DMSETUP, GuestConfig, SANDBOX_DATA_DIR, guest_defaults, guest_dmsetup_candidates,
-        with_guest_environment,
+        GUEST_DMSETUP, GuestConfig, SANDBOX_DATA_DIR, SANDBOX_JAIL_DIR, guest_defaults,
+        guest_dmsetup_candidates, with_guest_environment,
     };
 
     #[test]
@@ -215,6 +227,23 @@ mod tests {
         assert_eq!(config.runtime.firecracker.data_dir, SANDBOX_DATA_DIR);
         assert!(
             std::path::Path::new(&config.runtime.defaults.rootfs).starts_with(SANDBOX_DATA_DIR)
+        );
+        assert!(
+            std::path::Path::new(SANDBOX_JAIL_DIR).starts_with(SANDBOX_DATA_DIR),
+            "jailer backing dir must stay on the same @sandboxes Btrfs subvolume"
+        );
+        let jailer = config
+            .runtime
+            .firecracker
+            .jailer
+            .as_ref()
+            .expect("guest defaults enable jailer mode");
+        assert_eq!(jailer.uid, 0);
+        assert_eq!(jailer.gid, 0);
+        assert_eq!(jailer.chroot_base_dir.as_deref(), Some(JAILER_CHROOT_BASE));
+        assert!(
+            arcbox_fc_driver::jail::id_budget(&config.adapters.binary, JAILER_CHROOT_BASE) >= 41,
+            "jailer chroot base must retain enough AF_UNIX id_budget for 41-byte control-plane ids"
         );
     }
 

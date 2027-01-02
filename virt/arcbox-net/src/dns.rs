@@ -12,7 +12,6 @@
 mod cache;
 mod upstream;
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -174,7 +173,7 @@ pub struct DnsForwarder {
     registry: Arc<RwLock<Registry>>,
     /// Response cache. Interior mutability keeps resolver I/O independent of
     /// the registry lock, so upstream forwarding cannot block local queries.
-    cache: std::sync::Mutex<HashMap<cache::DnsCacheKey, cache::CacheEntry>>,
+    cache: std::sync::Mutex<cache::DnsCache>,
     /// Live upstream list; re-loaded from the system resolver file when it
     /// changes.
     upstream: upstream::Upstreams,
@@ -195,7 +194,7 @@ impl DnsForwarder {
             config,
             local_hosts: Arc::default(),
             registry,
-            cache: std::sync::Mutex::new(HashMap::new()),
+            cache: std::sync::Mutex::new(cache::DnsCache::new()),
             upstream,
         }
     }
@@ -374,19 +373,31 @@ impl DnsForwarder {
         }
         self.upstream.current()
     }
+}
 
-    /// Handles a DNS query packet (synchronous, blocks on upstream forwarding).
-    ///
-    /// Returns the response packet.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the query cannot be processed.
-    pub fn handle_query(&self, data: &[u8]) -> Result<Vec<u8>> {
-        // Parse the query
-        let query = DnsQuery::parse(data)?;
+/// Non-blocking resolution outcome for [`DnsForwarder::resolve_fast_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DnsFastPath {
+    /// Local record, conflict/reserved response, or cache hit ready inline.
+    Immediate { response: Vec<u8>, from_cache: bool },
+    /// Instance namespace delegated to `127.0.0.1:port`, bypassing cache and
+    /// rechecking `revision` on completion.
+    ForwardInstance { port: u16, revision: u64 },
+    /// Cache/local miss; forward asynchronously to `upstreams`.
+    ForwardUpstream { upstreams: Vec<SocketAddr> },
+}
 
-        let (response, remote) = {
+impl DnsForwarder {
+    /// Evaluates local authorities and [`DnsCache`](cache::DnsCache)
+    /// synchronously without performing network I/O.
+    pub(crate) fn resolve_fast_path(&self, data: &[u8]) -> DnsFastPath {
+        let Ok(query) = DnsQuery::parse(data) else {
+            return DnsFastPath::ForwardUpstream {
+                upstreams: self.upstream(),
+            };
+        };
+
+        let (local_response, remote_instance) = {
             let registry = self.registry.read().expect("DNS registry lock poisoned");
             let lookup = self.lookup(&registry, &query.name);
             let remote = match &lookup {
@@ -402,36 +413,87 @@ impl DnsForwarder {
             };
             (self.lookup_response(data, &query, false, lookup), remote)
         };
-        if let Some(response) = response {
-            return Ok(response);
+
+        if let Some(response) = local_response {
+            return DnsFastPath::Immediate {
+                response,
+                from_cache: false,
+            };
         }
-        if let Some((port, revision)) = remote {
-            let response =
-                Self::forward_to(data, &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))])?;
-            let registry = self.registry.read().expect("DNS registry lock poisoned");
-            return match self.lookup(&registry, &query.name) {
-                Lookup::Instance {
-                    authority,
-                    revision: current_revision,
-                } if authority.target == (InstanceTarget::Other { port })
-                    && current_revision == revision =>
-                {
-                    Ok(response)
-                }
-                _ => Err(NetError::Dns(
-                    "instance authority changed during DNS forwarding".into(),
-                )),
+        if let Some((port, revision)) = remote_instance {
+            return DnsFastPath::ForwardInstance { port, revision };
+        }
+
+        // Refresh upstreams before consulting the cache so a resolver file
+        // change clears stale entries before any hit is served.
+        let upstreams = self.upstream();
+        if let Some(response) = self.check_cache(&query) {
+            return DnsFastPath::Immediate {
+                response,
+                from_cache: true,
             };
         }
 
-        // Check cache
-        if let Some(cached) = self.check_cache(&query) {
-            return Ok(cached);
-        }
+        DnsFastPath::ForwardUpstream { upstreams }
+    }
 
-        // Forward to upstream (synchronous for simplicity)
-        // In production, this would be async
-        self.forward_query(data)
+    /// Validates and caches an upstream DNS response for `query_data`.
+    pub(crate) fn record_upstream_response(&self, query_data: &[u8], response: &[u8]) {
+        if let Ok(query) = DnsQuery::parse(query_data) {
+            self.cache_response(&query, response);
+        }
+    }
+
+    /// Verifies that an instance-forwarded DNS query is still owned by the
+    /// same loopback authority (`port`, `revision`) after forwarding finishes.
+    pub(crate) fn verify_instance_authority(
+        &self,
+        query_data: &[u8],
+        port: u16,
+        revision: u64,
+    ) -> bool {
+        let Ok(query) = DnsQuery::parse(query_data) else {
+            return false;
+        };
+        let registry = self.registry.read().expect("DNS registry lock poisoned");
+        matches!(
+            self.lookup(&registry, &query.name),
+            Lookup::Instance {
+                authority,
+                revision: current_revision,
+            } if authority.target == (InstanceTarget::Other { port })
+                && current_revision == revision
+        )
+    }
+
+    /// Handles a DNS query packet (synchronous, blocks on upstream forwarding).
+    ///
+    /// Returns the response packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query cannot be processed.
+    pub fn handle_query(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let _ = DnsQuery::parse(data)?;
+        match self.resolve_fast_path(data) {
+            DnsFastPath::Immediate { response, .. } => Ok(response),
+            DnsFastPath::ForwardInstance { port, revision } => {
+                let response =
+                    Self::forward_to(data, &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))])?;
+                if self.verify_instance_authority(data, port, revision) {
+                    Ok(response)
+                } else {
+                    Err(NetError::Dns(
+                        "instance authority changed during DNS forwarding".into(),
+                    ))
+                }
+            }
+            DnsFastPath::ForwardUpstream { upstreams } => {
+                let response = Self::forward_to(data, &upstreams)?;
+                self.record_upstream_response(data, &response);
+                Ok(response)
+            }
+        }
     }
 
     /// Builds a response for a local hostname.
@@ -512,6 +574,7 @@ impl DnsForwarder {
     /// datagram not from that upstream, and the reply's transaction ID must
     /// echo the query's — together closing the off-path cache-poisoning window
     /// an unconnected `recv_from` (which accepted any sender's bytes) left open.
+    #[cfg(test)]
     fn forward_query(&self, data: &[u8]) -> Result<Vec<u8>> {
         let response = Self::forward_to(data, &self.upstream())?;
         if let Ok(query) = DnsQuery::parse(data) {
@@ -1359,5 +1422,38 @@ mod tests {
                 target == InstanceTarget::Current
             );
         }
+    }
+
+    #[test]
+    fn test_resolve_fast_path_distinguishes_local_and_cached_hits() {
+        let upstream = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53));
+        let forwarder = DnsForwarder::new(DnsConfig::default().with_upstream(vec![upstream]));
+        register(&forwarder, "app", IpAddr::V4(Ipv4Addr::new(10, 0, 2, 12)));
+
+        let local_q = build_test_query("app.arcbox.local");
+        assert!(matches!(
+            forwarder.resolve_fast_path(&local_q),
+            DnsFastPath::Immediate {
+                from_cache: false,
+                ..
+            }
+        ));
+
+        let ext_q = build_test_query("fast.example.com");
+        assert_eq!(
+            forwarder.resolve_fast_path(&ext_q),
+            DnsFastPath::ForwardUpstream {
+                upstreams: vec![upstream],
+            }
+        );
+        let ext_resp = build_test_response(&ext_q, Ipv4Addr::new(93, 184, 216, 34), 60);
+        forwarder.record_upstream_response(&ext_q, &ext_resp);
+        assert!(matches!(
+            forwarder.resolve_fast_path(&ext_q),
+            DnsFastPath::Immediate {
+                from_cache: true,
+                ..
+            }
+        ));
     }
 }

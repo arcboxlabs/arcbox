@@ -7,10 +7,34 @@
 //! [`ComputerError::Paused`] so the daemon's transparent auto-resume applies.
 
 use super::*;
-use crate::agent::DirWatch;
+use crate::agent::{DirWatch, FileReader, FileWriter};
 use crate::file_proto::FileStatDto;
 
 impl ComputerManager {
+    /// Open a 64 KiB streaming file reader from inside an alive sandbox (`V-09`).
+    pub async fn open_computer_file_reader(
+        &self,
+        id: &ComputerId,
+        path: &str,
+    ) -> Result<FileReader> {
+        let agent = self.require_alive_agent(id)?;
+        agent.files().open_read(path).await
+    }
+
+    /// Open a 64 KiB streaming file writer into an alive sandbox (`V-09`).
+    ///
+    /// `mode == 0` preserves existing file permissions on overwrite and
+    /// defaults newly created files to `0o644` inside `vm-agent`.
+    pub async fn open_computer_file_writer(
+        &self,
+        id: &ComputerId,
+        path: &str,
+        mode: u32,
+    ) -> Result<FileWriter> {
+        let agent = self.require_alive_agent(id)?;
+        agent.files().open_write(path, mode).await
+    }
+
     /// Read a file from inside an alive sandbox.
     pub async fn read_computer_file(&self, id: &ComputerId, path: &str) -> Result<Vec<u8>> {
         let agent = self.require_alive_agent(id)?;

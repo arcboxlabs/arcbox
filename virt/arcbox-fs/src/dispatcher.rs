@@ -18,6 +18,7 @@
     // the production code. The suppression is intentional for binary compat.
     clippy::ref_as_ptr,
     clippy::unnecessary_cast,
+    clippy::useless_conversion,
     clippy::significant_drop_tightening,
     clippy::needless_pass_by_ref_mut
 )]
@@ -30,16 +31,20 @@ mod mapping_xattr;
 mod nodes;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hardening;
+#[cfg(test)]
+mod tests_read_only;
 mod types;
 
 use crate::error::{FsError, Result};
 use crate::fuse::{
     FATTR_ATIME, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_SIZE, FATTR_UID, FUSE_NO_FH,
-    FuseAccessIn, FuseAttr, FuseAttrOut, FuseCreateIn, FuseDirent, FuseEntryOut, FuseFallocateIn,
-    FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetxattrIn, FuseGetxattrOut, FuseInHeader,
-    FuseLinkIn, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseMknodIn, FuseOpcode, FuseOpenIn,
-    FuseOpenOut, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRenameIn, FuseSetattrIn,
-    FuseSetxattrIn, FuseStatfsOut, FuseWriteIn, FuseWriteOut,
+    FuseAccessIn, FuseAttr, FuseAttrOut, FuseBatchForgetIn, FuseCreateIn, FuseDirent, FuseEntryOut,
+    FuseFallocateIn, FuseFlushIn, FuseForgetIn, FuseForgetOne, FuseFsyncIn, FuseGetxattrIn,
+    FuseGetxattrOut, FuseInHeader, FuseLinkIn, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseMknodIn,
+    FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader, FuseReadIn, FuseReleaseIn, FuseRename2In,
+    FuseRenameIn, FuseSetattrIn, FuseSetxattrIn, FuseStatfsOut, FuseWriteIn, FuseWriteOut,
 };
 use crate::passthrough::PassthroughFs;
 
@@ -95,6 +100,33 @@ impl FuseDispatcher {
         self.dax_mapper = Some(mapper);
     }
 
+    /// Returns whether this dispatcher enforces host-side read-only mode.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.config.read_only
+    }
+
+    const fn is_mutating_opcode(opcode: FuseOpcode) -> bool {
+        matches!(
+            opcode,
+            FuseOpcode::Setattr
+                | FuseOpcode::Symlink
+                | FuseOpcode::Mknod
+                | FuseOpcode::Mkdir
+                | FuseOpcode::Unlink
+                | FuseOpcode::Rmdir
+                | FuseOpcode::Rename
+                | FuseOpcode::Rename2
+                | FuseOpcode::Link
+                | FuseOpcode::Write
+                | FuseOpcode::Setxattr
+                | FuseOpcode::Removexattr
+                | FuseOpcode::Create
+                | FuseOpcode::Fallocate
+                | FuseOpcode::CopyFileRange
+        )
+    }
+
     /// Dispatches a FUSE request and returns the response.
     ///
     /// # Errors
@@ -129,6 +161,11 @@ impl FuseDispatcher {
             ctx.unique
         );
 
+        if self.config.read_only && Self::is_mutating_opcode(opcode) {
+            response.write_error(ctx.unique, libc::EROFS);
+            return Ok(response.finish());
+        }
+
         // Dispatch to handler
         match opcode {
             // FUSE_INIT is intercepted by FuseSession::handle_init in arcbox-virtio-fs
@@ -138,6 +175,7 @@ impl FuseDispatcher {
             FuseOpcode::Destroy => self.handle_destroy(&ctx, &mut response),
             FuseOpcode::Lookup => self.handle_lookup(&ctx, body, &mut response),
             FuseOpcode::Forget => self.handle_forget(&ctx, body, &mut response),
+            FuseOpcode::BatchForget => self.handle_batch_forget(body, &mut response),
             FuseOpcode::Getattr => self.handle_getattr(&ctx, body, &mut response),
             FuseOpcode::Setattr => self.handle_setattr(&ctx, body, &mut response),
             FuseOpcode::Readlink => self.handle_readlink(&ctx, &mut response),
@@ -147,6 +185,7 @@ impl FuseDispatcher {
             FuseOpcode::Rmdir => self.handle_rmdir(&ctx, body, &mut response),
             FuseOpcode::Symlink => self.handle_symlink(&ctx, body, &mut response),
             FuseOpcode::Rename => self.handle_rename(&ctx, body, &mut response),
+            FuseOpcode::Rename2 => self.handle_rename2(&ctx, body, &mut response),
             FuseOpcode::Link => self.handle_link(&ctx, body, &mut response),
             FuseOpcode::Open => self.handle_open(&ctx, body, &mut response),
             FuseOpcode::Read => self.handle_read(&ctx, body, &mut response),
@@ -163,12 +202,23 @@ impl FuseDispatcher {
             FuseOpcode::Access => self.handle_access(&ctx, body, &mut response),
             FuseOpcode::Create => self.handle_create(&ctx, body, &mut response),
             FuseOpcode::Getxattr => self.handle_getxattr(&ctx, body, &mut response),
+            FuseOpcode::Listxattr => self.handle_listxattr(&ctx, body, &mut response),
             FuseOpcode::Setxattr => self.handle_setxattr(&ctx, body, &mut response),
             FuseOpcode::Removexattr => self.handle_removexattr(&ctx, body, &mut response),
             FuseOpcode::Lseek => self.handle_lseek(&ctx, body, &mut response),
             FuseOpcode::Fallocate => self.handle_fallocate(&ctx, body, &mut response),
             FuseOpcode::SetupMapping => self.handle_setup_mapping(&ctx, body, &mut response),
             FuseOpcode::RemoveMapping => self.handle_remove_mapping(&ctx, body, &mut response),
+            FuseOpcode::Ioctl => {
+                // Linux FUSE probes ioctl support and caches `no_ioctl` on
+                // ENOSYS; routine userland `isatty`/ioctl probes are expected.
+                tracing::debug!(
+                    "FUSE: unsupported opcode {:?} ({}), returning ENOSYS",
+                    opcode,
+                    header.opcode
+                );
+                response.write_error(ctx.unique, libc::ENOSYS);
+            }
             _ => {
                 tracing::warn!(
                     "FUSE: unsupported opcode {:?} ({}), returning ENOSYS",

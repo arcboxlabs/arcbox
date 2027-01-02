@@ -71,12 +71,13 @@ impl NatEngine {
     #[must_use]
     pub fn new(config: &NatEngineConfig) -> Self {
         Self {
-            conntrack: ConnTrackTable::new(
+            conntrack: ConnTrackTable::with_max_entries(
                 config.external_ip,
                 config.port_range_start,
                 config.port_range_end,
                 config.fast_cache_size,
                 config.connection_timeout_secs,
+                config.conntrack_size,
             ),
             external_ip: config.external_ip,
             internal_prefix: Ipv4Addr::new(192, 168, 64, 0),
@@ -319,6 +320,7 @@ impl NatEngine {
         }
 
         // Record packet and mark reply seen
+        entry.mark_reply_seen();
         entry.record_packet(packet.len() as u64);
 
         Ok(NatResult::Translated)
@@ -345,6 +347,13 @@ impl NatEngine {
     #[must_use]
     pub fn connection_count(&self) -> usize {
         self.conntrack.len()
+    }
+
+    /// Returns true if at least one connection is currently tracked (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub fn has_active_connections(&self) -> bool {
+        !self.conntrack.is_empty()
     }
 }
 
@@ -451,6 +460,36 @@ mod tests {
 
         // Destination should be restored to original
         assert_eq!(&inbound[30..34], &[192, 168, 64, 100]);
+
+        // Reply must promote the conntrack entry to Established (assured).
+        let key = ConnTrackKey::new(
+            Ipv4Addr::new(192, 168, 64, 100),
+            Ipv4Addr::new(8, 8, 8, 8),
+            12345,
+            80,
+            6,
+        );
+        let tracked = engine.conntrack_mut().lookup(&key).unwrap();
+        assert!(tracked.reply_seen());
+        assert_eq!(tracked.state(), super::super::ConnState::Established);
+    }
+
+    #[test]
+    fn test_nat_engine_enforces_conntrack_size() {
+        let config = NatEngineConfig::new(Ipv4Addr::new(10, 0, 0, 1)).with_conntrack_size(2);
+        let mut engine = NatEngine::new(&config);
+        engine.set_internal_network(Ipv4Addr::new(192, 168, 64, 0), 24);
+        assert!(!engine.has_active_connections());
+
+        for port in 1000..1005u16 {
+            let mut pkt = create_test_packet([192, 168, 64, 10], [8, 8, 8, 8], port, 80, 6);
+            assert_eq!(
+                engine.translate(&mut pkt, NatDirection::Outbound).unwrap(),
+                NatResult::Translated
+            );
+            assert!(engine.connection_count() <= 2);
+        }
+        assert!(engine.has_active_connections());
     }
 
     #[test]

@@ -591,3 +591,114 @@ fn lookup_rejects_path_traversal_names() {
     fs.lookup(PassthroughFs::ROOT_INODE, OsStr::new("normal.txt"))
         .expect("a safe name must resolve normally");
 }
+
+#[test]
+fn fallocate_never_truncates_honors_keep_size_and_checks_bounds() {
+    use crate::fuse::falloc_flags::FALLOC_FL_KEEP_SIZE;
+    use crate::fuse::open_flags::O_RDWR;
+
+    let (temp, fs) = setup_test_fs();
+    let path = temp.path().join("falloc.bin");
+    let initial = vec![0xABu8; 1024];
+    std::fs::write(&path, &initial).unwrap();
+
+    let (inode, _) = fs
+        .lookup(PassthroughFs::ROOT_INODE, OsStr::new("falloc.bin"))
+        .unwrap();
+
+    // Read-only handle rejects fallocate with EBADF.
+    let ro_fh = fs.open(inode, 0).unwrap();
+    assert_eq!(
+        fs.fallocate(ro_fh, 0, 0, 2048).unwrap_err().to_errno(),
+        libc::EBADF
+    );
+    fs.release(ro_fh).unwrap();
+
+    let fh = fs.open(inode, O_RDWR).unwrap();
+
+    // Overflowing u64 or signed off_t is rejected with EFBIG; zero length is EINVAL.
+    assert_eq!(
+        fs.fallocate(fh, 0, 0, 0).unwrap_err().to_errno(),
+        libc::EINVAL
+    );
+    assert_eq!(
+        fs.fallocate(fh, 0, u64::MAX - 15, 32)
+            .unwrap_err()
+            .to_errno(),
+        libc::EFBIG
+    );
+    assert_eq!(
+        fs.fallocate(fh, 0, i64::MAX as u64, 16)
+            .unwrap_err()
+            .to_errno(),
+        libc::EFBIG
+    );
+
+    // Smaller range must NEVER truncate existing 1024-byte file.
+    fs.fallocate(fh, 0, 0, 128).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+
+    // FALLOC_FL_KEEP_SIZE beyond EOF must preserve logical size at 1024 bytes.
+    fs.fallocate(fh, FALLOC_FL_KEEP_SIZE, 0, 4096).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024);
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+
+    // Default mode beyond EOF extends file size while keeping initial bytes intact.
+    fs.fallocate(fh, 0, 512, 2048).unwrap();
+    let grown = std::fs::read(&path).unwrap();
+    assert_eq!(grown.len(), 2560);
+    assert_eq!(&grown[..1024], &initial[..]);
+
+    #[cfg(target_os = "macos")]
+    {
+        use crate::fuse::falloc_flags::{FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_PUNCH_HOLE};
+        assert_eq!(
+            fs.fallocate(fh, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 512)
+                .unwrap_err()
+                .to_errno(),
+            libc::EOPNOTSUPP
+        );
+        assert_eq!(
+            fs.fallocate(fh, FALLOC_FL_COLLAPSE_RANGE, 0, 512)
+                .unwrap_err()
+                .to_errno(),
+            libc::EOPNOTSUPP
+        );
+    }
+
+    fs.release(fh).unwrap();
+}
+
+#[test]
+fn concurrent_pread_pwrite_on_shared_handle_preserves_disjoint_slices() {
+    use crate::fuse::open_flags::O_RDWR;
+    use std::sync::Arc;
+
+    let (_temp, fs) = setup_test_fs();
+    let fs = Arc::new(fs);
+    let (_, _, fh) = fs
+        .create(
+            PassthroughFs::ROOT_INODE,
+            OsStr::new("striped.bin"),
+            0o644,
+            O_RDWR,
+        )
+        .unwrap();
+
+    let threads: Vec<_> = (0u8..8)
+        .map(|tid| {
+            let fs = Arc::clone(&fs);
+            std::thread::spawn(move || {
+                let off = u64::from(tid) * 512;
+                let block = vec![tid + 1; 512];
+                fs.write(fh, off, &block, 0).unwrap();
+                assert_eq!(fs.read(fh, off, 512).unwrap(), block);
+            })
+        })
+        .collect();
+
+    for t in threads {
+        t.join().unwrap();
+    }
+    fs.release(fh).unwrap();
+}

@@ -7,10 +7,13 @@
 //! triggers the IRQ — a single thread owns the whole queue (the
 //! libkrun/virtio-queue model).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::device::{IoCompletion, VirtioMmioState};
+
+mod handle;
+pub use handle::{BlkQueueWorker, BlkWorkerHandle, FlushBarrier, GuestMemWriter};
 
 /// A single block I/O request parsed from a VirtIO descriptor chain.
 pub struct BlkWorkItem {
@@ -20,12 +23,14 @@ pub struct BlkWorkItem {
     pub request_type: BlkRequestType,
     /// Starting sector for read/write.
     pub sector: u64,
-    /// Data buffers: (GPA, length, is_write_only).
+    /// Data buffers: (GPA, length, is_write_only) with the trailing 1-byte
+    /// status stripped.
     /// For reads: write-only buffers to fill with disk data.
     /// For writes: read-only buffers containing data to write to disk.
     pub buffers: Vec<(u64, u32, bool)>,
-    /// GPA of the status byte (last byte of last writable descriptor).
-    pub status_gpa: u64,
+    /// GPA of the status byte (last byte of last writable descriptor), or
+    /// `None` if the guest omitted a writable status descriptor.
+    pub status_gpa: Option<u64>,
     /// Total byte length across all data descriptors (excluding header/status).
     pub total_data_len: u32,
 }
@@ -45,105 +50,6 @@ pub enum BlkRequestType {
     /// layout as DISCARD, but the device must guarantee the zero read.
     WriteZeroes,
 }
-
-// ============================================================================
-// Guest Memory Writer
-// ============================================================================
-
-/// Safe wrapper around a raw guest memory pointer for the worker thread.
-///
-/// The pointer is valid for the lifetime of the VM. The worker only writes
-/// to device-owned descriptor buffers and the used ring — regions that the
-/// VirtIO spec guarantees the guest will not touch until completion.
-///
-/// All public methods accept guest physical addresses (GPAs) and translate
-/// them to slice offsets by subtracting `gpa_base`.
-pub struct GuestMemWriter {
-    ptr: *mut u8,
-    len: usize,
-    /// GPA of the start of guest RAM. Subtracted from every GPA argument
-    /// to obtain the host pointer offset within `ptr..ptr+len`.
-    gpa_base: usize,
-}
-
-// SAFETY: The pointer originates from a VM-lifetime mmap. The worker
-// thread writes only to descriptor buffers (device-owned) and the used
-// ring (with Release fences). No concurrent mutation from the guest is
-// possible for device-owned buffers per the VirtIO spec.
-unsafe impl Send for GuestMemWriter {}
-unsafe impl Sync for GuestMemWriter {}
-
-impl GuestMemWriter {
-    /// Creates a new writer from the DeviceManager's guest memory.
-    ///
-    /// `ptr` must point to the host mapping of guest RAM, which starts
-    /// at GPA `gpa_base`. `len` is the size of that mapping in bytes.
-    ///
-    /// # Safety
-    /// `ptr` must be valid for `len` bytes for the lifetime of the VM.
-    pub unsafe fn new(ptr: *mut u8, len: usize, gpa_base: usize) -> Self {
-        Self { ptr, len, gpa_base }
-    }
-
-    /// Translates a GPA to a host pointer offset, returning `None` if the
-    /// GPA falls below `gpa_base` (invalid) or the range exceeds the
-    /// mapped region.
-    fn gpa_to_offset(&self, gpa: usize, access_len: usize) -> Option<usize> {
-        let off = gpa.checked_sub(self.gpa_base)?;
-        let end = off.checked_add(access_len)?;
-        if end > self.len {
-            return None;
-        }
-        Some(off)
-    }
-
-    /// Returns a mutable slice into guest memory at the given GPA range.
-    ///
-    /// # Safety
-    /// Caller must ensure no other reference (mutable or shared) to the
-    /// same GPA range exists for the lifetime of the returned slice.
-    /// In practice, VirtIO descriptor ownership guarantees this — each
-    /// descriptor buffer is exclusive to the device that owns it.
-    #[allow(clippy::mut_from_ref)] // intentional: unsafe fn documents the aliasing contract
-    pub unsafe fn slice_mut(&self, gpa: usize, len: usize) -> Option<&mut [u8]> {
-        let off = self.gpa_to_offset(gpa, len)?;
-        // SAFETY: `gpa_to_offset` validated bounds within the allocation.
-        unsafe { Some(std::slice::from_raw_parts_mut(self.ptr.add(off), len)) }
-    }
-
-    pub fn slice(&self, gpa: usize, len: usize) -> Option<&[u8]> {
-        let off = self.gpa_to_offset(gpa, len)?;
-        // SAFETY: `gpa_to_offset` validated bounds within the allocation.
-        unsafe { Some(std::slice::from_raw_parts(self.ptr.add(off), len)) }
-    }
-
-    fn write_byte(&self, gpa: usize, val: u8) {
-        let Some(off) = self.gpa_to_offset(gpa, 1) else {
-            return;
-        };
-        // SAFETY: `gpa_to_offset` validated bounds within the allocation.
-        unsafe { *self.ptr.add(off) = val };
-    }
-
-    /// Raw host pointer to the start of the guest RAM mapping.
-    pub(crate) fn ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    /// Total length of the guest RAM mapping in bytes.
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    /// GPA that maps to the start of the host mapping.
-    pub(crate) fn gpa_base(&self) -> usize {
-        self.gpa_base
-    }
-}
-
-// ============================================================================
-// Worker Context
-// ============================================================================
 
 /// Shared context for the block I/O worker thread.
 pub struct BlkWorkerContext {
@@ -177,10 +83,6 @@ pub struct BlkWorkerContext {
 // SAFETY: All fields are either Send+Sync or raw pointers wrapped in
 // GuestMemWriter which is Send+Sync.
 unsafe impl Send for BlkWorkerContext {}
-
-// ============================================================================
-// Worker Loop
-// ============================================================================
 
 /// Main loop for the block I/O worker thread.
 ///
@@ -239,20 +141,21 @@ fn drain_queue(ctx: &BlkWorkerContext) {
 
     // SAFETY: the VM-lifetime guest RAM mapping. This worker is the sole writer
     // of the queue's used ring and only touches device-owned descriptor buffers.
-    let mem = std::sync::Arc::new(unsafe {
+    let mem = unsafe {
         arcbox_virtio::GuestMemWriter::new(
             ctx.guest_mem.ptr(),
             ctx.guest_mem.len(),
             ctx.guest_mem.gpa_base(),
         )
-    });
-    let mut queue = arcbox_virtio::SplitQueue::new(mem, ctx.queue_idx, &cfg, true);
+    };
+    let mut queue = arcbox_virtio::SplitQueue::from_borrowed(&mem, ctx.queue_idx, &cfg, true);
     // Every chain popped below is completed before this drain returns, so
     // between drains the avail cursor equals the used index, which lives in
     // guest memory. Deriving it here leaves the queue no host-side state: a
     // VM restored from a memory checkpoint resumes the queue where it was.
     queue.set_last_avail_idx(queue.used_idx());
 
+    let mut should_notify = false;
     loop {
         while let Some(chain) = queue.pop_avail() {
             let (head, len) = match parse_chain(ctx, &chain) {
@@ -261,15 +164,16 @@ fn drain_queue(ctx: &BlkWorkerContext) {
                 // leaked, rather than wedging the ring.
                 None => (chain.head_idx, 0),
             };
-            if queue.push_used(head, len) {
-                ctx.completion.complete();
-            }
+            should_notify |= queue.push_used(head, len);
         }
         // Re-arm notifications and re-check: loop if the guest added more (and
         // suppressed its kick) while we were draining.
         if !queue.enable_notification() {
             break;
         }
+    }
+    if should_notify {
+        ctx.completion.complete();
     }
 }
 
@@ -279,7 +183,8 @@ fn drain_queue(ctx: &BlkWorkerContext) {
 /// reserved for the status code.
 fn parse_chain(ctx: &BlkWorkerContext, chain: &arcbox_virtio::DescChain) -> Option<BlkWorkItem> {
     let header = chain.descriptors.first()?;
-    let hdr = ctx.guest_mem.slice(header.addr as usize, 16)?;
+    let hdr_gpa = usize::try_from(header.addr).ok()?;
+    let hdr = ctx.guest_mem.slice(hdr_gpa, 16)?;
     let req_type = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
     let sector = u64::from_le_bytes(hdr[8..16].try_into().ok()?);
     let request_type = match req_type {
@@ -292,18 +197,33 @@ fn parse_chain(ctx: &BlkWorkerContext, chain: &arcbox_virtio::DescChain) -> Opti
         _ => BlkRequestType::Unsupported,
     };
 
-    let mut buffers = Vec::new();
-    let mut status_gpa = 0u64;
+    let mut buffers: Vec<(u64, u32, bool)> = chain
+        .descriptors
+        .iter()
+        .skip(1)
+        .filter(|d| d.len > 0)
+        .map(|d| (d.addr, d.len, d.is_write()))
+        .collect();
+
+    // Strip the trailing 1-byte status from the last non-empty writable
+    // descriptor. When data and status share a single writable descriptor
+    // (`len > 1`), this preserves the data slice's sector alignment.
+    let status_gpa =
+        if let Some((addr, len, _)) = buffers.iter_mut().rev().find(|(_, l, w)| *w && *l > 0) {
+            let status_addr = (*addr).checked_add(u64::from(*len) - 1)?;
+            *len -= 1;
+            Some(status_addr)
+        } else {
+            None
+        };
+    buffers.retain(|&(_, len, _)| len > 0);
+
     let mut total_data_len = 0u32;
-    for desc in chain.descriptors.iter().skip(1) {
-        let is_write = desc.is_write();
-        buffers.push((desc.addr, desc.len, is_write));
-        if is_write && desc.len > 0 {
-            status_gpa = desc.addr + u64::from(desc.len) - 1;
-        }
-        if desc.len > 1 {
-            total_data_len += desc.len;
-        }
+    for &(_, len, _) in &buffers {
+        total_data_len = total_data_len.checked_add(len)?;
+    }
+    if status_gpa.is_some() {
+        let _ = total_data_len.checked_add(1)?;
     }
 
     Some(BlkWorkItem {
@@ -319,6 +239,14 @@ fn parse_chain(ctx: &BlkWorkerContext, chain: &arcbox_virtio::DescChain) -> Opti
 /// Processes a single block I/O work item, returning its `(head_idx, bytes)`
 /// used-ring completion.
 fn process_item(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> (u16, u32) {
+    let Some(status_gpa) = item.status_gpa else {
+        tracing::warn!(
+            "blk request missing writable status descriptor (head={})",
+            item.head_idx
+        );
+        return (item.head_idx, 0);
+    };
+
     // WRITE_ZEROES mutates data like a write, so a following Flush must wait for
     // it. DISCARD is advisory and excluded from the flush barrier.
     let is_io = matches!(
@@ -327,19 +255,14 @@ fn process_item(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> (u16, u32) {
     );
 
     if is_io {
-        ctx.flush_barrier.in_flight.fetch_add(1, Ordering::Relaxed);
+        ctx.flush_barrier.enter_io();
     }
 
     let status = match item.request_type {
         BlkRequestType::Read => process_read(ctx, item),
         BlkRequestType::Write => process_write(ctx, item),
         BlkRequestType::Flush => {
-            // Wait for all in-flight I/O across all queues to complete.
-            // This is a spin-wait; in practice flush is rare and in-flight
-            // drains quickly once no new I/O is submitted.
-            while ctx.flush_barrier.in_flight.load(Ordering::Acquire) > 0 {
-                std::hint::spin_loop();
-            }
+            ctx.flush_barrier.wait_idle();
             process_flush(ctx)
         }
         BlkRequestType::GetId => process_get_id(ctx, item),
@@ -349,31 +272,130 @@ fn process_item(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> (u16, u32) {
     };
 
     if is_io {
-        ctx.flush_barrier.in_flight.fetch_sub(1, Ordering::Release);
+        ctx.flush_barrier.exit_io();
     }
 
-    // Write status byte.
-    ctx.guest_mem.write_byte(item.status_gpa as usize, status);
+    // Write status byte only to the validated writable status GPA.
+    if let Ok(gpa) = usize::try_from(status_gpa) {
+        ctx.guest_mem.write_byte(gpa, status);
+    }
 
     // Compute total bytes for the used ring entry; the worker loop publishes it.
     let total_bytes = if status == 0 {
-        item.total_data_len + 1 // data + status byte
+        item.total_data_len.saturating_add(1) // data + status byte
     } else {
         1 // just status byte
     };
     (item.head_idx, total_bytes)
 }
 
-/// Reads using preadv — single syscall for scatter-gather buffers.
+/// Maximum `iovec` entries per `preadv` / `pwritev` syscall (`IOV_MAX` on
+/// macOS, kernel `UIO_MAXIOV = 1024` on Linux).
+#[cfg(target_os = "macos")]
+const MAX_IOV_SEGMENTS: usize = libc::IOV_MAX as usize;
+#[cfg(not(target_os = "macos"))]
+const MAX_IOV_SEGMENTS: usize = 1024;
+
+/// Executes `preadv` across `iovecs` in chunks of at most [`MAX_IOV_SEGMENTS`].
+fn preadv_chunked(
+    raw_fd: i32,
+    iovecs: &[libc::iovec],
+    start_offset: u64,
+) -> std::io::Result<usize> {
+    let chunk_limit = MAX_IOV_SEGMENTS.max(1);
+    let mut total_read = 0usize;
+    let mut cur_offset = start_offset;
+    for chunk in iovecs.chunks(chunk_limit) {
+        let chunk_expected = chunk
+            .iter()
+            .try_fold(0usize, |acc, iov| acc.checked_add(iov.iov_len))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let off = libc::off_t::try_from(cur_offset)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        let n = loop {
+            // SAFETY: `raw_fd` is a valid open file descriptor and every `iov`
+            // in `chunk` points to validated device-owned guest memory.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let rc = unsafe { libc::preadv(raw_fd, chunk.as_ptr(), chunk.len() as i32, off) };
+            if rc >= 0 {
+                break rc as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        };
+        total_read += n;
+        if n != chunk_expected {
+            break;
+        }
+        cur_offset = cur_offset
+            .checked_add(chunk_expected as u64)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    }
+    Ok(total_read)
+}
+
+/// Executes `pwritev` across `iovecs` in chunks of at most [`MAX_IOV_SEGMENTS`].
+fn pwritev_chunked(
+    raw_fd: i32,
+    iovecs: &[libc::iovec],
+    start_offset: u64,
+) -> std::io::Result<usize> {
+    let chunk_limit = MAX_IOV_SEGMENTS.max(1);
+    let mut total_written = 0usize;
+    let mut cur_offset = start_offset;
+    for chunk in iovecs.chunks(chunk_limit) {
+        let chunk_expected = chunk
+            .iter()
+            .try_fold(0usize, |acc, iov| acc.checked_add(iov.iov_len))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let off = libc::off_t::try_from(cur_offset)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        let n = loop {
+            // SAFETY: `raw_fd` is a valid open file descriptor and every `iov`
+            // in `chunk` points to validated guest memory.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let rc = unsafe { libc::pwritev(raw_fd, chunk.as_ptr(), chunk.len() as i32, off) };
+            if rc >= 0 {
+                break rc as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        };
+        total_written += n;
+        if n != chunk_expected {
+            break;
+        }
+        cur_offset = cur_offset
+            .checked_add(chunk_expected as u64)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    }
+    Ok(total_written)
+}
+
+/// Reads using preadv — chunked by `IOV_MAX` for large scatter-gather lists.
 fn process_read(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
     let mut iovecs: Vec<libc::iovec> = Vec::new();
+    let mut expected_len = 0usize;
     for &(gpa, len, is_write) in &item.buffers {
-        if !is_write || len <= 1 {
+        if !is_write || len == 0 {
             continue;
         }
+        let Ok(gpa_usize) = usize::try_from(gpa) else {
+            return 1;
+        };
+        let Some(next_expected) = expected_len.checked_add(len as usize) else {
+            return 1;
+        };
+        expected_len = next_expected;
         // SAFETY: VirtIO descriptor buffers are device-owned — no concurrent access
         // to the same GPA range from other workers or the guest.
-        let buf = unsafe { ctx.guest_mem.slice_mut(gpa as usize, len as usize) };
+        let buf = unsafe { ctx.guest_mem.slice_mut(gpa_usize, len as usize) };
         let Some(buf) = buf else {
             tracing::warn!("blk read: GPA {:#x} len {} out of bounds", gpa, len);
             return 1;
@@ -386,7 +408,6 @@ fn process_read(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
     if iovecs.is_empty() {
         return 0;
     }
-    let expected_len = iovecs.iter().map(|iov| iov.iov_len).sum::<usize>();
     let Ok((byte_offset, _)) = arcbox_virtio::blk::checked_io_byte_range(
         item.sector,
         expected_len,
@@ -396,41 +417,43 @@ fn process_read(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
         tracing::warn!("blk read: range out of capacity at sector {}", item.sector);
         return 1;
     };
-    #[allow(clippy::cast_possible_wrap)]
-    let offset = byte_offset as libc::off_t;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let n = unsafe { libc::preadv(ctx.raw_fd, iovecs.as_ptr(), iovecs.len() as i32, offset) };
-    if n < 0 {
-        tracing::warn!(
-            "blk preadv failed at sector {}: {}",
-            item.sector,
-            std::io::Error::last_os_error()
-        );
-        return 1;
+    match preadv_chunked(ctx.raw_fd, &iovecs, byte_offset) {
+        Ok(n) if n == expected_len => 0,
+        Ok(n) => {
+            tracing::warn!(
+                "blk preadv short read at sector {}: {} < {}",
+                item.sector,
+                n,
+                expected_len
+            );
+            1
+        }
+        Err(err) => {
+            tracing::warn!("blk preadv failed at sector {}: {}", item.sector, err);
+            1
+        }
     }
-    if n as usize != expected_len {
-        tracing::warn!(
-            "blk preadv short read at sector {}: {} < {}",
-            item.sector,
-            n,
-            expected_len
-        );
-        return 1;
-    }
-    0
 }
 
-/// Writes using pwritev — single syscall for scatter-gather buffers.
+/// Writes using pwritev — chunked by `IOV_MAX` for large scatter-gather lists.
 fn process_write(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
     if ctx.read_only {
         return 1;
     }
     let mut iovecs: Vec<libc::iovec> = Vec::new();
+    let mut expected_len = 0usize;
     for &(gpa, len, is_write) in &item.buffers {
-        if is_write {
+        if is_write || len == 0 {
             continue;
         }
-        let Some(buf) = ctx.guest_mem.slice(gpa as usize, len as usize) else {
+        let Ok(gpa_usize) = usize::try_from(gpa) else {
+            return 1;
+        };
+        let Some(next_expected) = expected_len.checked_add(len as usize) else {
+            return 1;
+        };
+        expected_len = next_expected;
+        let Some(buf) = ctx.guest_mem.slice(gpa_usize, len as usize) else {
             tracing::warn!("blk write: GPA {:#x} len {} out of bounds", gpa, len);
             return 1;
         };
@@ -442,7 +465,6 @@ fn process_write(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
     if iovecs.is_empty() {
         return 0;
     }
-    let expected_len = iovecs.iter().map(|iov| iov.iov_len).sum::<usize>();
     let Ok((byte_offset, _)) = arcbox_virtio::blk::checked_io_byte_range(
         item.sector,
         expected_len,
@@ -452,31 +474,26 @@ fn process_write(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
         tracing::warn!("blk write: range out of capacity at sector {}", item.sector);
         return 1;
     };
-    #[allow(clippy::cast_possible_wrap)]
-    let offset = byte_offset as libc::off_t;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let n = unsafe { libc::pwritev(ctx.raw_fd, iovecs.as_ptr(), iovecs.len() as i32, offset) };
-    if n < 0 {
-        tracing::warn!(
-            "blk pwritev failed at sector {}: {}",
-            item.sector,
-            std::io::Error::last_os_error()
-        );
-        return 1;
+    match pwritev_chunked(ctx.raw_fd, &iovecs, byte_offset) {
+        Ok(n) if n == expected_len => 0,
+        Ok(n) => {
+            tracing::warn!(
+                "blk pwritev short write at sector {}: {} < {}",
+                item.sector,
+                n,
+                expected_len
+            );
+            1
+        }
+        Err(err) => {
+            tracing::warn!("blk pwritev failed at sector {}: {}", item.sector, err);
+            1
+        }
     }
-    if n as usize != expected_len {
-        tracing::warn!(
-            "blk pwritev short write at sector {}: {} < {}",
-            item.sector,
-            n,
-            expected_len
-        );
-        return 1;
-    }
-    0
 }
 
 fn process_flush(ctx: &BlkWorkerContext) -> u8 {
+    // SAFETY: `ctx.raw_fd` is a valid file descriptor owned by the block device.
     let ret = unsafe { libc::fsync(ctx.raw_fd) };
     if ret < 0 {
         tracing::warn!("blk fsync failed: {}", std::io::Error::last_os_error());
@@ -489,11 +506,14 @@ fn process_flush(ctx: &BlkWorkerContext) -> u8 {
 fn process_get_id(ctx: &BlkWorkerContext, item: &BlkWorkItem) -> u8 {
     let id_bytes = ctx.device_id.as_bytes();
     for &(gpa, len, is_write) in &item.buffers {
-        if !is_write || len <= 1 {
+        if !is_write || len == 0 {
             continue;
         }
+        let Ok(gpa_usize) = usize::try_from(gpa) else {
+            return 1;
+        };
         // SAFETY: VirtIO descriptor buffers are device-owned.
-        let buf = unsafe { ctx.guest_mem.slice_mut(gpa as usize, len as usize) };
+        let buf = unsafe { ctx.guest_mem.slice_mut(gpa_usize, len as usize) };
         if let Some(buf) = buf {
             let copy_len = id_bytes.len().min(buf.len());
             buf[..copy_len].copy_from_slice(&id_bytes[..copy_len]);
@@ -707,65 +727,6 @@ fn zero_ranges(
     status
 }
 
-// ============================================================================
-// Per-device async state (stored on DeviceManager)
-// ============================================================================
-
-/// Per-queue I/O worker handle.
-pub struct BlkQueueWorker {
-    /// Doorbell: the vCPU rings this (sends `()`) on QUEUE_NOTIFY to wake the
-    /// owning worker. The worker — not the vCPU — consumes the avail ring,
-    /// performs the I/O, and publishes completions, so a single thread owns the
-    /// whole queue (the libkrun/virtio-queue model).
-    pub doorbell: std::sync::mpsc::Sender<()>,
-}
-
-/// Per-block-device async I/O state. Holds one worker per queue.
-pub struct BlkWorkerHandle {
-    /// Workers indexed by queue_idx.
-    pub queues: Vec<BlkQueueWorker>,
-}
-
-impl BlkWorkerHandle {
-    /// Returns the worker for a given queue index, or None.
-    pub fn get_queue(&self, queue_idx: u16) -> Option<&BlkQueueWorker> {
-        self.queues.get(queue_idx as usize)
-    }
-
-    /// Rings the doorbell for `queue_idx`, waking the owning worker to drain the
-    /// queue. Called by the vCPU on a QUEUE_NOTIFY MMIO exit; the worker does
-    /// all ring work (avail-consume, I/O, completion, IRQ), so this never
-    /// touches guest memory.
-    pub fn ring(&self, queue_idx: u16) {
-        if let Some(worker) = self.get_queue(queue_idx) {
-            // Unbounded channel: send never blocks. A closed receiver means the
-            // worker exited during teardown — nothing to wake.
-            let _ = worker.doorbell.send(());
-        }
-    }
-}
-
-/// Shared flush barrier across all queues of a device.
-/// Used to implement VIRTIO_BLK_T_FLUSH correctly with multi-queue:
-/// flush must wait for all in-flight I/O across all queues to complete.
-pub struct FlushBarrier {
-    pub in_flight: AtomicU32,
-}
-
-impl Default for FlushBarrier {
-    fn default() -> Self {
-        Self {
-            in_flight: AtomicU32::new(0),
-        }
-    }
-}
-
-impl FlushBarrier {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,15 +753,11 @@ mod tests {
         request_type: BlkRequestType,
         sector: u64,
         buffers: Vec<(u64, u32, bool)>,
-        status_gpa: u64,
+        status_gpa: Option<u64>,
     ) -> BlkWorkItem {
-        let total_data_len = buffers
-            .iter()
-            .filter(|(_, len, _)| *len > 1)
-            .map(|(_, len, _)| *len)
-            .sum();
+        let total_data_len = buffers.iter().map(|(_, len, _)| *len).sum();
         BlkWorkItem {
-            head_idx: status_gpa as u16,
+            head_idx: status_gpa.unwrap_or(0) as u16,
             request_type,
             sector,
             buffers,
@@ -820,7 +777,7 @@ mod tests {
 
         let mut mem = vec![0xCCu8; 4096];
         let ctx = test_context(&mut mem, temp.as_file().as_raw_fd(), 8);
-        let item = work_item(BlkRequestType::Write, 7, vec![(0, 1024, false)], 1500);
+        let item = work_item(BlkRequestType::Write, 7, vec![(0, 1024, false)], Some(1500));
 
         assert_eq!(process_write(&ctx, &item), 1);
         assert_eq!(std::fs::metadata(temp.path()).unwrap().len(), 4096);
@@ -830,7 +787,7 @@ mod tests {
     fn unsupported_request_completes_unsupp() {
         let mut mem = vec![0u8; 4096];
         let ctx = test_context(&mut mem, -1, 8);
-        let item = work_item(BlkRequestType::Unsupported, 0, Vec::new(), 1500);
+        let item = work_item(BlkRequestType::Unsupported, 0, Vec::new(), Some(1500));
 
         let (_, total_bytes) = process_item(&ctx, &item);
 
@@ -965,5 +922,233 @@ mod tests {
         let buffers = vec![(0u64, 16u32, false), (16u64, 1u32, true)];
 
         assert!(write_zeroes_byte_ranges(&gm, 512, 32, &buffers).is_err());
+    }
+
+    #[test]
+    fn missing_status_descriptor_never_clobbers_gpa_zero() {
+        let mut mem = vec![0xAAu8; 4096];
+        let ctx = test_context(&mut mem, -1, 8);
+        let chain = arcbox_virtio::DescChain {
+            head_idx: 3,
+            descriptors: [
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x100,
+                    len: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x200,
+                    len: 512,
+                    flags: 0, // read-only data, no writable status descriptor!
+                    next: 0,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let item = parse_chain(&ctx, &chain).unwrap();
+        assert_eq!(item.status_gpa, None);
+        let (head, used_len) = process_item(&ctx, &item);
+        assert_eq!((head, used_len), (3, 0));
+        assert_eq!(mem[0], 0xAA, "GPA 0 must remain untouched");
+    }
+
+    #[test]
+    fn merged_data_and_status_descriptor_preserves_sector_alignment_and_rejects_overflow() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        temp.write_all(&vec![0x5Au8; 4096]).unwrap();
+        temp.as_file().sync_all().unwrap();
+
+        let mut mem = vec![0u8; 4096];
+        // Header at 0x100: type = Read (0), sector = 0.
+        let ctx = test_context(&mut mem, temp.as_file().as_raw_fd(), 8);
+        let chain = arcbox_virtio::DescChain {
+            head_idx: 1,
+            descriptors: [
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x100,
+                    len: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x200,
+                    len: 513, // 512B sector + 1B trailing status in one writable desc
+                    flags: 2,
+                    next: 0,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        mem[0x200 + 512] = 0xFF;
+        let item = parse_chain(&ctx, &chain).unwrap();
+        assert_eq!(item.status_gpa, Some(0x200 + 512));
+        assert_eq!(item.total_data_len, 512);
+        let (_, used_len) = process_item(&ctx, &item);
+        assert_eq!(used_len, 513);
+        assert!(mem[0x200..0x200 + 512].iter().all(|&b| b == 0x5A));
+        assert_eq!(mem[0x200 + 512], 0);
+
+        // Overflowing total_data_len across descriptors is rejected safely.
+        let overflow_chain = arcbox_virtio::DescChain {
+            head_idx: 2,
+            descriptors: [
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x100,
+                    len: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x200,
+                    len: u32::MAX,
+                    flags: 1,
+                    next: 2,
+                },
+                arcbox_virtio::VirtqDesc {
+                    addr: 0x300,
+                    len: 1,
+                    flags: 2,
+                    next: 0,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert!(parse_chain(&ctx, &overflow_chain).is_none());
+    }
+
+    #[test]
+    fn write_and_read_chunk_past_iov_max() {
+        use std::os::unix::io::AsRawFd;
+
+        let segs = MAX_IOV_SEGMENTS + 26;
+        let total_bytes = segs * 512;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        temp.as_file().set_len(total_bytes as u64).unwrap();
+
+        let mut mem = vec![0u8; total_bytes * 2 + 16];
+        for i in 0..segs {
+            let start = i * 512;
+            mem[start..start + 512].fill((i & 0xFF) as u8);
+        }
+        let ctx = test_context(
+            &mut mem,
+            temp.as_file().as_raw_fd(),
+            (total_bytes / 512) as u64,
+        );
+
+        let write_bufs: Vec<(u64, u32, bool)> =
+            (0..segs).map(|i| ((i * 512) as u64, 512, false)).collect();
+        let w_item = work_item(
+            BlkRequestType::Write,
+            0,
+            write_bufs,
+            Some((total_bytes * 2) as u64),
+        );
+        assert_eq!(process_write(&ctx, &w_item), 0);
+
+        let read_base = total_bytes;
+        let read_bufs: Vec<(u64, u32, bool)> = (0..segs)
+            .map(|i| ((read_base + i * 512) as u64, 512, true))
+            .collect();
+        let r_item = work_item(
+            BlkRequestType::Read,
+            0,
+            read_bufs,
+            Some((total_bytes * 2) as u64),
+        );
+        assert_eq!(process_read(&ctx, &r_item), 0);
+        assert_eq!(
+            &mem[..total_bytes],
+            &mem[read_base..read_base + total_bytes]
+        );
+    }
+
+    #[test]
+    fn drain_queue_coalesces_batch_interrupt_and_flush_barrier_wakes() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Batch SPI coalescing: 4 unsupported requests in one avail batch -> 1 SPI.
+        let mut mem = vec![0u8; 0x4000];
+        let irq_fires = Arc::new(AtomicUsize::new(0));
+        let irq_fires_cb = Arc::clone(&irq_fires);
+        let mmio_state = Arc::new(RwLock::new(VirtioMmioState::new(2, 0)));
+        {
+            let mut s = mmio_state.write().unwrap();
+            s.status = arcbox_virtio::DeviceStatus::DRIVER_OK;
+            s.queue_desc[0] = 0x100;
+            s.queue_driver[0] = 0x400;
+            s.queue_device[0] = 0x800;
+            s.queue_num[0] = 16;
+            s.queue_ready[0] = true;
+        }
+        for req in 0..4u16 {
+            let hdr_addr = 0x1000usize + usize::from(req) * 32;
+            let status_addr = hdr_addr + 16;
+            mem[hdr_addr..hdr_addr + 4].copy_from_slice(&99u32.to_le_bytes()); // Unsupported
+            let d0 = 0x100 + usize::from(req) * 32;
+            let d1 = d0 + 16;
+            mem[d0..d0 + 8].copy_from_slice(&(hdr_addr as u64).to_le_bytes());
+            mem[d0 + 8..d0 + 12].copy_from_slice(&16u32.to_le_bytes());
+            mem[d0 + 12..d0 + 14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+            mem[d0 + 14..d0 + 16].copy_from_slice(&(req * 2 + 1).to_le_bytes());
+            mem[d1..d1 + 8].copy_from_slice(&(status_addr as u64).to_le_bytes());
+            mem[d1 + 8..d1 + 12].copy_from_slice(&1u32.to_le_bytes());
+            mem[d1 + 12..d1 + 14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+            let avail_slot = 0x400 + 4 + usize::from(req) * 2;
+            mem[avail_slot..avail_slot + 2].copy_from_slice(&(req * 2).to_le_bytes());
+        }
+        mem[0x402..0x404].copy_from_slice(&4u16.to_le_bytes()); // avail.idx = 4
+        // used_event at avail + 4 + 2 * 16 = 0x424 -> 0 (wants interrupt on batch).
+        mem[0x424..0x426].copy_from_slice(&0u16.to_le_bytes());
+
+        let ctx = BlkWorkerContext {
+            // SAFETY: `mem` outlives `ctx` and is not mutated concurrently.
+            guest_mem: unsafe { GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) },
+            raw_fd: -1,
+            blk_size: 512,
+            capacity_sectors: 8,
+            read_only: false,
+            device_id: "test".to_string(),
+            mmio_state: Arc::clone(&mmio_state),
+            completion: IoCompletion::new(
+                mmio_state,
+                32,
+                Arc::new(move |_, level| {
+                    if level {
+                        irq_fires_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }),
+            ),
+            running: Arc::new(AtomicBool::new(true)),
+            flush_barrier: Arc::new(FlushBarrier::new()),
+            queue_idx: 0,
+        };
+        drain_queue(&ctx);
+        assert_eq!(u16::from_le_bytes([mem[0x802], mem[0x803]]), 4);
+        assert_eq!(
+            irq_fires.load(Ordering::SeqCst),
+            1,
+            "4 completions in one batch must coalesce into 1 SPI assertion"
+        );
+
+        // 2. FlushBarrier Condvar wakeup.
+        let barrier = Arc::new(FlushBarrier::new());
+        barrier.enter_io();
+        let barrier_waiter = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            barrier_waiter.wait_idle();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!waiter.is_finished());
+        barrier.exit_io();
+        waiter.join().unwrap();
     }
 }

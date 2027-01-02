@@ -66,13 +66,15 @@ impl MachineHost for ScriptedMachine {
         Ok(())
     }
 
-    async fn exec(
+    fn exec(
         &self,
         machine: &str,
         request: MachineExecRequest,
         mut input: mpsc::Receiver<ExecSessionInput>,
-    ) -> anyhow::Result<Scripted> {
-        anyhow::ensure!(machine != "missing", "no machine named 'missing'");
+    ) -> impl std::future::Future<Output = anyhow::Result<Scripted>> + Send {
+        if machine == "missing" {
+            return std::future::ready(Err(anyhow::anyhow!("no machine named 'missing'")));
+        }
         self.requests
             .lock()
             .unwrap()
@@ -139,20 +141,22 @@ impl MachineHost for ScriptedMachine {
             };
             let _ = tx.send(Ok(last)).await;
         });
-        Ok(Scripted(rx))
+        std::future::ready(Ok(Scripted(rx)))
     }
 
     /// A peer that greets, then echoes until the client stops sending —
     /// or, as host `closer`, stops sending first and then waits for the
     /// client to stop too.
-    async fn connect_tcp(
+    fn connect_tcp(
         &self,
         machine: &str,
         host: &str,
         port: u16,
         mut input: mpsc::Receiver<ExecSessionInput>,
-    ) -> anyhow::Result<Scripted> {
-        anyhow::ensure!(host != "refused", "connect to {host}:{port}: refused");
+    ) -> impl std::future::Future<Output = anyhow::Result<Scripted>> + Send {
+        if host == "refused" {
+            return std::future::ready(Err(anyhow::anyhow!("connect to {host}:{port}: refused")));
+        }
         let greeting = format!("{machine} {host}:{port}\n");
         let closer = host == "closer";
         let (tx, rx) = mpsc::channel(16);
@@ -174,7 +178,7 @@ impl MachineHost for ScriptedMachine {
             }
             let _ = tx.send(Ok(exit(0, ""))).await;
         });
-        Ok(Scripted(rx))
+        std::future::ready(Ok(Scripted(rx)))
     }
 }
 
@@ -190,8 +194,11 @@ struct TrustingClient;
 impl client::Handler for TrustingClient {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, _key: &PublicKey) -> Result<bool, Self::Error> {
-        Ok(true)
+    fn check_server_key(
+        &mut self,
+        _key: &PublicKey,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+        std::future::ready(Ok(true))
     }
 }
 

@@ -1,12 +1,13 @@
-//! HVC fast-path block I/O.
+//! HVC fast-path block I/O (retained implementation; currently disabled at
+//! probe time in `vcpu_loop.rs` by returning `0` for [`ARCBOX_HVC_PROBE`]).
 //!
-//! The guest's ArcBox block driver issues an HVC with a vendor-specific
-//! SMCCC function ID (0xC200_XXXX range) instead of walking a virtqueue.
-//! The hypervisor translates the buffer GPA to a host pointer and performs
-//! a synchronous pread/pwrite/fsync directly against the backing file, and
-//! punches DISCARDed ranges out of it so the sparse image shrinks with the
-//! guest filesystem. Returns bytes transferred in X0, or a negative errno on
-//! failure.
+//! When enabled, the guest's ArcBox block driver issues an HVC with a
+//! vendor-specific SMCCC function ID (0xC200_XXXX range) instead of walking a
+//! virtqueue. Because synchronous `pread`/`pwrite`/`fsync` on a vCPU thread can
+//! stall guest virtual timers, RCU grace periods, and `hv_vcpus_exit` during
+//! long host APFS Copy-on-Write unsharing operations, `ARCBOX_HVC_PROBE`
+//! returns `0` so production guests use multi-queue async `VirtioBlock`
+//! (`/dev/vdb` via `blk_worker.rs`).
 
 use std::sync::Arc;
 
@@ -90,11 +91,14 @@ pub fn handle_hvc_blk_io(
         raw_fd,
         blk_size,
         capacity_sectors,
-        ..
+        read_only,
     }) = devices.get(device_idx as usize)
     else {
         return (-libc::ENODEV as i64) as u64;
     };
+    if is_write && read_only {
+        return (-libc::EROFS as i64) as u64;
+    }
 
     let Some(ram_base) = device_manager.guest_ram_base_ptr() else {
         return (-libc::EFAULT as i64) as u64;
@@ -260,8 +264,8 @@ mod tests {
         }
     }
 
-    /// The HVC data disk is the System VM's only block path on HV, so its
-    /// DISCARD must reach the backing file: a punched range frees host blocks.
+    /// Verify HVC DISCARD hole-punching reclaims host backing blocks when
+    /// invoked directly.
     #[test]
     fn punch_discard_reclaims_backing_blocks() {
         let mut temp = tempfile::NamedTempFile::new().unwrap();

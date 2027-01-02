@@ -214,9 +214,22 @@ enum PortProtocol {
 // ---------------------------------------------------------------------------
 
 // Network configuration for a sandbox.
+//
+// Networked sandboxes allow public-internet egress plus virtual-gateway DHCP
+// and DNS by default while blocking access to the host loopback/gateway and
+// private/link-local networks unless explicitly permitted below.
 message NetworkSpec {
     // Network mode (UNSPECIFIED = daemon default).
     NetworkMode mode = 1;
+    // Host loopback TCP/UDP ports (1-65535) explicitly reachable via the
+    // sandbox virtual gateway when `allow_host` is false.
+    repeated uint32 allow_host_ports = 2;
+    // Allow unrestricted egress to the host loopback via the sandbox virtual
+    // gateway (all ports).
+    bool allow_host = 3;
+    // Allow egress to private, link-local, and local-network address ranges
+    // (RFC 1918, RFC 6598, RFC 4193 ULA, link-local).
+    bool allow_local_network = 4;
 }
 
 // A single bind mount into the sandbox.
@@ -317,6 +330,8 @@ message CreateSandboxRequest {
     repeated Mount mounts = 12;
 
     // --- Network ---
+    // Unset = inherit the template's default network configuration, if any,
+    // else daemon defaults. Set = replaces the template default wholesale.
     NetworkSpec network = 13;
 
     // --- Lifecycle ---

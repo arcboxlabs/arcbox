@@ -1,5 +1,6 @@
 import type { Interceptor, Transport } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-node";
+import { isObjectEmpty } from "foxts/is-object-empty";
 
 import type { ConnectionOptions, ResolvedConnection } from "./connection";
 import { resolveConnection } from "./connection";
@@ -15,6 +16,7 @@ import { resolveConnection } from "./connection";
 export interface ClientContext {
   readonly transport: Transport;
   readonly requestTimeoutMs?: number;
+  readonly debug?: boolean;
 }
 
 /**
@@ -42,22 +44,34 @@ export function createClientContext(
   options: ConnectionOptions = {},
 ): ClientContext {
   if (options.transport !== undefined) {
+    const defaults = buildDefaultHeaders(options.headers, options.apiKey);
+    const transport =
+      defaults === undefined
+        ? options.transport
+        : withDefaultHeaders(options.transport, defaults);
     return {
-      transport: options.transport,
-      requestTimeoutMs: options.requestTimeoutMs,
+      transport,
+      ...(options.requestTimeoutMs !== undefined && {
+        requestTimeoutMs: options.requestTimeoutMs,
+      }),
+      ...(options.debug !== undefined && { debug: options.debug }),
     };
   }
   const conn = resolveConnection(options);
   return {
     transport: createUdsOrTcpTransport(conn),
-    requestTimeoutMs: conn.requestTimeoutMs,
+    ...(conn.requestTimeoutMs !== undefined && {
+      requestTimeoutMs: conn.requestTimeoutMs,
+    }),
+    ...(conn.debug !== undefined && { debug: conn.debug }),
   };
 }
 
 function createUdsOrTcpTransport(conn: ResolvedConnection): Transport {
   const interceptors: Interceptor[] = [];
-  if (conn.apiKey !== undefined && conn.apiKey !== "") {
-    interceptors.push(bearerAuth(conn.apiKey));
+  const defaults = buildDefaultHeaders(conn.headers, conn.apiKey);
+  if (defaults !== undefined) {
+    interceptors.push(headerInjector(defaults));
   }
   return createConnectTransport({
     httpVersion: "1.1",
@@ -79,10 +93,87 @@ export function unaryOptions(ctx: ClientContext): { timeoutMs?: number } {
     : { timeoutMs: ctx.requestTimeoutMs };
 }
 
-/** Attach the API key for a user-managed proxy; the local daemon ignores it. */
-function bearerAuth(apiKey: string): Interceptor {
+function buildDefaultHeaders(
+  headers: Record<string, string> | undefined,
+  apiKey: string | undefined,
+): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  if (headers !== undefined) {
+    const entries = Object.entries(headers);
+    for (let i = 0, len = entries.length; i < len; i++) {
+      const entry = entries[i]!;
+      out[entry[0]] = entry[1];
+    }
+  }
+  if (apiKey !== undefined && apiKey !== "") {
+    const keys = Object.keys(out);
+    let hasAuth = false;
+    for (let i = 0, len = keys.length; i < len; i++) {
+      if (keys[i]!.toLowerCase() === "authorization") {
+        hasAuth = true;
+        break;
+      }
+    }
+    if (!hasAuth) {
+      out.Authorization = `Bearer ${apiKey}`;
+    }
+  }
+  return isObjectEmpty(out) ? undefined : out;
+}
+
+function headerInjector(
+  defaults: Readonly<Record<string, string>>,
+): Interceptor {
+  const entries = Object.entries(defaults);
   return (next) => (req) => {
-    req.header.set("Authorization", `Bearer ${apiKey}`);
+    for (let i = 0, len = entries.length; i < len; i++) {
+      const entry = entries[i]!;
+      if (!req.header.has(entry[0])) {
+        req.header.set(entry[0], entry[1]);
+      }
+    }
     return next(req);
+  };
+}
+
+function mergeHeaders(
+  defaults: Readonly<Record<string, string>>,
+  callHeaders: Parameters<Transport["unary"]>[3],
+): Headers {
+  const merged = new Headers(defaults);
+  if (callHeaders !== undefined) {
+    const override = new Headers(callHeaders);
+    override.forEach((value, key) => {
+      merged.set(key, value);
+    });
+  }
+  return merged;
+}
+
+function withDefaultHeaders(
+  base: Transport,
+  defaults: Readonly<Record<string, string>>,
+): Transport {
+  return {
+    unary(method, signal, timeoutMs, header, input, contextValues) {
+      return base.unary(
+        method,
+        signal,
+        timeoutMs,
+        mergeHeaders(defaults, header),
+        input,
+        contextValues,
+      );
+    },
+    stream(method, signal, timeoutMs, header, input, contextValues) {
+      return base.stream(
+        method,
+        signal,
+        timeoutMs,
+        mergeHeaders(defaults, header),
+        input,
+        contextValues,
+      );
+    },
   };
 }

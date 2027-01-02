@@ -49,29 +49,41 @@ impl Runtime {
 
     /// The machine other than `machine` whose published hostname is
     /// `hostname`, if any.
-    pub(super) async fn machine_holding_hostname(
+    pub(super) fn machine_holding_hostname(
         &self,
         machine: &str,
         hostname: &str,
-    ) -> Option<String> {
-        let hostname = ResourceScope::Machine
-            .name(hostname, &self.config.network.dns_domain)
-            .ok()?;
-        let own = Self::machine_dns_owner(machine);
-        let registry = self
-            .dns_registry
-            .read()
-            .expect("DNS registry lock poisoned");
-        registry.owners()
-            .filter(|owner| *owner != own)
-            .find(|owner| {
-                owner.starts_with(MACHINE_DNS_OWNER_PREFIX)
-                    && registry.get(owner).expect("registry owners are registered").claims.iter().any(|claim| {
-                        matches!(claim.pattern(), arcbox_dns::NamePattern::Exact(name) if name == &hostname)
-                    })
-            })
-            .and_then(|owner| owner.strip_prefix(MACHINE_DNS_OWNER_PREFIX))
-            .map(str::to_owned)
+    ) -> impl std::future::Future<Output = Option<String>> {
+        let result = (|| {
+            let hostname = ResourceScope::Machine
+                .name(hostname, &self.config.network.dns_domain)
+                .ok()?;
+            let own = Self::machine_dns_owner(machine);
+            let registry = self
+                .dns_registry
+                .read()
+                .expect("DNS registry lock poisoned");
+            registry
+                .owners()
+                .filter(|owner| *owner != own)
+                .find(|owner| {
+                    owner.starts_with(MACHINE_DNS_OWNER_PREFIX)
+                        && registry
+                            .get(owner)
+                            .expect("registry owners are registered")
+                            .claims
+                            .iter()
+                            .any(|claim| {
+                                matches!(
+                                    claim.pattern(),
+                                    arcbox_dns::NamePattern::Exact(name) if name == &hostname
+                                )
+                            })
+                })
+                .and_then(|owner| owner.strip_prefix(MACHINE_DNS_OWNER_PREFIX))
+                .map(str::to_owned)
+        })();
+        std::future::ready(result)
     }
 
     /// Withdraws `machine`'s name; a no-op when it was never published.
@@ -81,14 +93,16 @@ impl Runtime {
     }
 
     /// The machines whose names are currently published.
-    pub async fn registered_machine_dns_names(&self) -> Vec<String> {
-        self.dns_registry
+    pub fn registered_machine_dns_names(&self) -> impl std::future::Future<Output = Vec<String>> {
+        let names = self
+            .dns_registry
             .read()
             .expect("DNS registry lock poisoned")
             .owners()
             .filter_map(|owner| owner.strip_prefix(MACHINE_DNS_OWNER_PREFIX))
             .map(str::to_owned)
-            .collect()
+            .collect();
+        std::future::ready(names)
     }
 
     /// The canonical machine name, or `None` when the complete DNS name is invalid.

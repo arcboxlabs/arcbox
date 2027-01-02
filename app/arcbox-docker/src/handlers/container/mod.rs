@@ -2,9 +2,13 @@ mod ca_injection;
 mod guest;
 pub(super) mod lifecycle;
 
+pub use ca_injection::CaInjectionCache;
+#[cfg(test)]
+pub use ca_injection::CaTestHooks;
+
 use super::{proxy_to_system_vm, require_amd64_runtime};
 use crate::api::AppState;
-use crate::error::{DockerError, Result};
+use crate::error::Result;
 use crate::routing::{query_param, route_container_create};
 use arcbox_dns::container::ContainerMetadata;
 use axum::body::Body;
@@ -13,6 +17,9 @@ use axum::http::{Request, Uri};
 use axum::response::Response;
 use lifecycle::Lifecycle;
 use std::net::IpAddr;
+
+/// Maximum JSON request body size accepted by `POST /containers/create` (16 MiB).
+const MAX_CONTAINER_CREATE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Create a container, resolving macOS symlinks in bind-mount source paths.
 ///
@@ -47,12 +54,10 @@ pub async fn create_container(
     req: Request<Body>,
 ) -> Result<Response> {
     let (parts, body) = req.into_parts();
-    let body_bytes = http_body_util::BodyExt::collect(body)
-        .await
-        .map_err(|e| DockerError::Server(format!("failed to read body: {e}")))?
-        .to_bytes();
+    let body_bytes = crate::error::read_bounded_body(body, MAX_CONTAINER_CREATE_BODY_BYTES).await?;
 
-    let body_bytes = crate::host_path::rewrite_create_body(body_bytes);
+    let mount_policy = crate::host_path::MountPolicy::from_runtime(&state.runtime);
+    let body_bytes = crate::host_path::validate_and_rewrite_create_body(body_bytes, &mount_policy)?;
     let route = route_container_create(&uri, &body_bytes);
     let requested_name = query_param(&uri, "name").map(str::to_string);
     tracing::Span::current().record("translator", route.translator.as_str());
@@ -102,7 +107,8 @@ pub async fn start_container(
     let lifecycle = Lifecycle::from_uri(&state, &uri).await?;
     tracing::Span::current().record("container_id", lifecycle.id.as_str());
     let uri = lifecycle.uri(&uri)?;
-    let warnings = ca_injection::reconcile(&state, &lifecycle.id).await?;
+    let warnings =
+        ca_injection::reconcile_for_start(&state, &lifecycle.id, &lifecycle.inspect).await?;
     let mut response = ca_injection::proxy_start(&state, &uri, req).await?;
     ca_injection::report_warnings(&mut response, warnings);
 
@@ -219,7 +225,8 @@ pub async fn restart_container(
     let lifecycle = Lifecycle::from_uri(&state, &uri).await?;
     tracing::Span::current().record("container_id", lifecycle.id.as_str());
     let uri = lifecycle.uri(&uri)?;
-    let warnings = ca_injection::reconcile(&state, &lifecycle.id).await?;
+    let warnings =
+        ca_injection::reconcile_for_restart(&state, &lifecycle.id, &lifecycle.inspect).await?;
     let mut response = ca_injection::proxy_start(&state, &uri, req).await?;
     ca_injection::report_warnings(&mut response, warnings);
 
@@ -252,8 +259,9 @@ pub async fn remove_container(
 
     let response = proxy_to_system_vm(&state, &uri, req).await?;
 
-    // Only tear down networking after a successful remove.
+    // Only tear down networking and evict CA cache after a successful remove.
     if response.status().is_success() {
+        state.ca_cache.remove(&lifecycle.id);
         lifecycle.remove_network().await?;
     }
 

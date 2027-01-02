@@ -90,6 +90,10 @@ pub struct Vmm {
     /// Used when the guest has already halted (e.g. ACPI shutdown) and the
     /// hypervisor teardown would crash. FDs and other resources are still freed.
     skip_hypervisor_stop: bool,
+    /// Selects the compact per-VM NAT packet pool instead of the daemon-sized pool.
+    compact_network_pool: bool,
+    /// Outbound egress policy for the user-mode NAT datapath.
+    egress_policy: arcbox_net::EgressPolicy,
     /// Typed VM handle — Virtualization.framework managed VM.
     #[cfg(target_os = "macos")]
     darwin_vm: Option<arcbox_hypervisor::darwin::DarwinVm>,
@@ -193,6 +197,8 @@ impl Vmm {
             irq_chip: None,
             event_loop: None,
             skip_hypervisor_stop: false,
+            compact_network_pool: false,
+            egress_policy: arcbox_net::EgressPolicy::Permissive,
             #[cfg(target_os = "macos")]
             darwin_vm: None,
             #[cfg(target_os = "linux")]
@@ -232,6 +238,43 @@ impl Vmm {
     #[must_use]
     pub fn running_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.running)
+    }
+
+    /// Selects whether the VM's user-mode NAT datapath uses the compact packet
+    /// pool (`true` for per-VM sandbox processes, `false` by default).
+    pub fn set_compact_network_pool(&mut self, compact: bool) {
+        self.compact_network_pool = compact;
+        #[cfg(target_os = "macos")]
+        match self.machine {
+            Machine::Vz => {}
+            Machine::Hv(ref mut hv) => hv.set_compact_network_pool(compact),
+            Machine::Qemu(ref mut qemu) => qemu.set_compact_network_pool(compact),
+        }
+    }
+
+    /// Returns whether the compact NAT packet pool is enabled for this VM.
+    #[must_use]
+    pub const fn compact_network_pool(&self) -> bool {
+        self.compact_network_pool
+    }
+
+    /// Sets the outbound egress policy for the VM's user-mode NAT datapath
+    /// (`EgressPolicy::Permissive` by default for the System VM and Distro
+    /// Machines). Must be called before `initialize()`.
+    pub fn set_egress_policy(&mut self, policy: arcbox_net::EgressPolicy) {
+        #[cfg(target_os = "macos")]
+        match self.machine {
+            Machine::Vz => {}
+            Machine::Hv(ref mut hv) => hv.set_egress_policy(policy.clone()),
+            Machine::Qemu(ref mut qemu) => qemu.set_egress_policy(policy.clone()),
+        }
+        self.egress_policy = policy;
+    }
+
+    /// Returns the outbound egress policy configured for this VM.
+    #[must_use]
+    pub const fn egress_policy(&self) -> &arcbox_net::EgressPolicy {
+        &self.egress_policy
     }
 
     /// Sets the shared DNS context from the host-side `NetworkManager`.
@@ -341,26 +384,33 @@ impl Vmm {
 
         tracing::info!("Starting VMM");
 
-        // Darwin: dispatch to the resolved backend.
-        // Linux: start vCPU threads for manual execution.
-        #[cfg(target_os = "macos")]
-        {
-            match self.machine {
-                Machine::Vz => self.start_darwin_vm()?,
-                Machine::Hv(ref mut hv) => hv.start()?,
-                Machine::Qemu(ref mut qemu) => qemu.start()?,
+        let start_result: Result<()> = (|| {
+            // Darwin: dispatch to the resolved backend.
+            // Linux: start vCPU threads for manual execution.
+            #[cfg(target_os = "macos")]
+            {
+                match self.machine {
+                    Machine::Vz => self.start_darwin_vm()?,
+                    Machine::Hv(ref mut hv) => hv.start()?,
+                    Machine::Qemu(ref mut qemu) => qemu.start()?,
+                }
             }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(ref mut vcpu_manager) = self.vcpu_manager {
-                vcpu_manager.start()?;
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ref mut vcpu_manager) = self.vcpu_manager {
+                    vcpu_manager.start()?;
+                }
             }
-        }
 
-        // Start event loop
-        if let Some(ref mut event_loop) = self.event_loop {
-            event_loop.start()?;
+            // Start event loop
+            if let Some(ref mut event_loop) = self.event_loop {
+                event_loop.start()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = start_result {
+            let _ = self.stop();
+            return Err(err);
         }
 
         // QEMU raises the flag before it spawns the child, whose exit and
@@ -567,8 +617,8 @@ impl Vmm {
     /// Returns a snapshot of DAX counters for the given VirtioFS share
     /// index (0-based, in the order of `config.shared_dirs`). Only
     /// meaningful on the HV backend — the VZ path does not use
-    /// `HvDaxMapper`. Returns `None` if the index is out of range or
-    /// DAX mappers have not been initialized yet.
+    /// `HvDaxMapper`. Returns `None` if the index is out of range, DAX is
+    /// disabled on that share, or DAX mappers have not been initialized yet.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn dax_stats(&self, share_idx: usize) -> Option<crate::dax::DaxStats> {

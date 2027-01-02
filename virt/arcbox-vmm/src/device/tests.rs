@@ -277,3 +277,65 @@ fn virtio_debug_survives_garbage_ring_addresses() {
     assert_eq!(q0.used_event, None);
     assert_eq!(q0.avail_event, None);
 }
+
+#[test]
+fn clear_guest_memory_prevents_post_stop_debug_uaf() {
+    const GPA_BASE: u64 = 0x1000;
+    let mut ram = vec![0u8; 0x1000];
+    ram[0x102..0x104].copy_from_slice(&7u16.to_le_bytes());
+    let mut manager = DeviceManager::new();
+    // SAFETY: `ram` is valid until `clear_guest_memory()` is called before `drop(ram)`.
+    unsafe { manager.set_guest_memory(ram.as_mut_ptr(), ram.len(), GPA_BASE) };
+    let id = manager.register(DeviceType::VirtioBlock, "blk0").unwrap();
+
+    let mut state = VirtioMmioState::new(2, 0);
+    state.queue_num[0] = 8;
+    state.queue_ready[0] = true;
+    state.queue_driver[0] = GPA_BASE + 0x100;
+    state.queue_device[0] = GPA_BASE + 0x200;
+    manager.devices.get_mut(&id).unwrap().mmio_state = Some(Arc::new(RwLock::new(state)));
+
+    assert_eq!(manager.virtio_debug()[0].queues[0].avail_idx, Some(7));
+
+    manager.clear_guest_memory();
+    drop(ram);
+
+    let after = manager.virtio_debug();
+    assert_eq!(after[0].queues[0].avail_idx, None);
+    assert_eq!(after[0].queues[0].used_idx, None);
+    assert!(manager.guest_ram_base_ptr().is_none());
+    assert_eq!(manager.guest_ram_size(), 0);
+}
+
+/// VirtIO 1.2 §4.2.2: absent SHM regions must return all-ones (`0xFFFF_FFFF`)
+/// in `SHMLenLow`/`SHMLenHigh`/`SHMBaseLow`/`SHMBaseHigh` so Linux's
+/// `vm_get_shm_region` recognizes `len == ~(u64)0` and reports no cache window.
+#[test]
+fn shm_region_reads_return_u32_max_when_absent_and_exact_bounds_when_present() {
+    let mut state = VirtioMmioState::new(26, 0);
+
+    // No regions configured: region 0 must report all-ones across all 4 registers.
+    state.write(0x0ac, 0);
+    assert_eq!(state.read(0x0ac), 0);
+    assert_eq!(state.read(0x0b0), u32::MAX);
+    assert_eq!(state.read(0x0b4), u32::MAX);
+    assert_eq!(state.read(0x0b8), u32::MAX);
+    assert_eq!(state.read(0x0bc), u32::MAX);
+
+    // Configure region 0 above 4 GiB to exercise both low and high halves.
+    let base: u64 = 0x3_4000_0000;
+    let len: u64 = 0x0000_0001_0800_0000;
+    state.shm_regions.push((base, len));
+
+    assert_eq!(state.read(0x0b0), len as u32);
+    assert_eq!(state.read(0x0b4), (len >> 32) as u32);
+    assert_eq!(state.read(0x0b8), base as u32);
+    assert_eq!(state.read(0x0bc), (base >> 32) as u32);
+
+    // Out-of-range region ID 1 still reports all-ones.
+    state.write(0x0ac, 1);
+    assert_eq!(state.read(0x0b0), u32::MAX);
+    assert_eq!(state.read(0x0b4), u32::MAX);
+    assert_eq!(state.read(0x0b8), u32::MAX);
+    assert_eq!(state.read(0x0bc), u32::MAX);
+}

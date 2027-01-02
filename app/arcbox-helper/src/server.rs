@@ -190,23 +190,10 @@ pub async fn run(idle_exit: bool) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("using launchd socket activation");
         l
     } else {
-        // Fallback: bind our own socket (development / manual start).
-        //
-        // Mode 0o666 matches the production launchd plist (`SockPathMode`
-        // 438). Auth is **not** the filesystem mode — release builds always
-        // run `peer_auth::verify` (code signature + Team ID allow-list) before
-        // any RPC is dispatched. Manual mode is for dev machines; do not
-        // disable peer auth in release to "make local testing easier".
         let path = arcbox_helper::socket_path();
-        let _ = std::fs::remove_file(&path);
-
-        let l = tokio::net::UnixListener::bind(&path)?;
-
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
-        }
-
+        // SAFETY: geteuid has no arguments or failure modes.
+        let euid = unsafe { libc::geteuid() };
+        let l = bind_manual_listener(std::path::Path::new(&path), euid)?;
         tracing::info!("listening on {path} (manual mode)");
         l
     };
@@ -220,4 +207,105 @@ pub async fn run(idle_exit: bool) -> Result<(), Box<dyn std::error::Error>> {
     accept_loop(listener, tracker, shutdown).await?;
 
     Ok(())
+}
+
+/// Binds the manual-mode Unix socket with restricted parent/socket permissions.
+///
+/// When running as root (`euid == 0`), socket mode `0o666` matches the
+/// production launchd plist (`SockPathMode` 438) so non-root ArcBox clients can
+/// connect and pass `peer_auth::verify`. When running unprivileged (`euid != 0`,
+/// e.g. local dev / E2E tests), the socket is restricted to `0o600` (and any
+/// newly created parent directory to `0o700`) so other local users cannot connect.
+fn bind_manual_listener(
+    path: &std::path::Path,
+    euid: u32,
+) -> Result<tokio::net::UnixListener, arcbox_helper::HelperError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| arcbox_helper::HelperError::io("create_dir", parent, e))?;
+            let dir_mode = if euid == 0 { 0o755 } else { 0o700 };
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(dir_mode))
+                .map_err(|e| arcbox_helper::HelperError::io("chmod", parent, e))?;
+        }
+        let parent_meta = std::fs::metadata(parent)
+            .map_err(|e| arcbox_helper::HelperError::io("stat", parent, e))?;
+        // Reject world-writable parent directories without sticky bit.
+        if parent_meta.mode() & 0o002 != 0 && parent_meta.mode() & 0o1000 == 0 {
+            return Err(arcbox_helper::HelperError::validation(format!(
+                "refusing to bind helper socket in world-writable non-sticky directory '{}'",
+                parent.display()
+            )));
+        }
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(arcbox_helper::HelperError::validation(format!(
+                    "refusing to unlink non-socket path '{}'",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path)
+                .map_err(|e| arcbox_helper::HelperError::io("remove", path, e))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(arcbox_helper::HelperError::io("stat", path, e)),
+    }
+
+    let sock_mode = if euid == 0 { 0o666 } else { 0o600 };
+    let listener = tokio::net::UnixListener::bind(path)
+        .map_err(|e| arcbox_helper::HelperError::io("bind", path, e))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(sock_mode))
+        .map_err(|e| arcbox_helper::HelperError::io("chmod", path, e))?;
+    Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::bind_manual_listener;
+
+    #[tokio::test]
+    async fn manual_listener_restricts_unprivileged_socket_and_parent_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_parent = dir.path().join("run");
+        let sock = nested_parent.join("helper.sock");
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+
+        let listener = bind_manual_listener(&sock, uid).unwrap();
+        assert_eq!(
+            std::fs::metadata(&nested_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Re-binding replaces an existing socket cleanly.
+        drop(listener);
+        let _rebound = bind_manual_listener(&sock, uid).unwrap();
+
+        // Refuses to delete a regular file occupying the socket path.
+        let regular = dir.path().join("not-a-socket");
+        std::fs::write(&regular, b"keep").unwrap();
+        assert!(bind_manual_listener(&regular, uid).is_err());
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
+    }
 }

@@ -129,7 +129,10 @@ fn process_queue_terminates_on_cyclic_descriptor_chain() {
             ready: true,
             gpa_base: 0,
         };
-        let ok = device.process_queue(0, &mut mem, &qcfg).is_ok();
+        // SAFETY: `mem` outlives `writer` and is not touched during `process_queue`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0) };
+        let ok = device.process_queue(0, &writer, &qcfg).is_ok();
         let _ = tx.send(ok);
     });
 

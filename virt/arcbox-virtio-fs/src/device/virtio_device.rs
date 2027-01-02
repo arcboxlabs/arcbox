@@ -89,6 +89,7 @@ impl VirtioDevice for VirtioFs {
         self.session.reset();
         self.activated = false;
         self.request_queues.clear();
+        self.last_avail_idx.clear();
 
         if let Some(handler) = &self.handler {
             handler.on_destroy();
@@ -100,66 +101,89 @@ impl VirtioDevice for VirtioFs {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> Result<Vec<(u16, u32)>> {
-        // Queue 0 is the hiprio/notification queue — nothing to do for now.
-        if queue_idx == 0 {
-            return Ok(Vec::new());
+        self.process_split_queue(queue_idx, memory, queue_config)
+            .map(|(completions, _)| completions)
+    }
+}
+
+impl VirtioFs {
+    /// Drains `queue_idx` (`0` = `VQ_HIPRIO`, `1..=num_queues` = request queues)
+    /// over guest memory, returning `(completions, should_notify)` where
+    /// `should_notify` honors `VIRTIO_F_EVENT_IDX` when negotiated.
+    pub fn process_split_queue(
+        &mut self,
+        queue_idx: u16,
+        memory: &arcbox_virtio_core::GuestMemWriter,
+        queue_config: &QueueConfig,
+    ) -> Result<(Vec<(u16, u32)>, bool)> {
+        if u32::from(queue_idx) > self.config.num_queues
+            || !queue_config.ready
+            || queue_config.size == 0
+        {
+            return Ok((Vec::new(), false));
         }
 
-        if !queue_config.ready || queue_config.size == 0 {
-            return Ok(Vec::new());
+        let event_idx = (self.acked_features & arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX) != 0;
+        let mut queue = arcbox_virtio_core::SplitQueue::from_borrowed(
+            memory,
+            queue_idx,
+            queue_config,
+            event_idx,
+        );
+        let qi = usize::from(queue_idx);
+        if self.last_avail_idx.len() <= qi {
+            self.last_avail_idx.resize(qi + 1, None);
         }
-
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, false);
-        queue.set_last_avail_idx(self.last_avail_idx_q1);
+        let start_avail = self.last_avail_idx[qi].unwrap_or_else(|| queue.used_idx());
+        queue.set_last_avail_idx(start_avail);
 
         let mut completions = Vec::new();
-        while let Some(chain) = queue.pop_avail() {
-            // Response buffer locations: the write-only descriptors, kept as
-            // GPA + len.
-            let write_bufs: Vec<(u64, usize)> = chain
-                .descriptors
-                .iter()
-                .filter(|d| d.is_write())
-                .map(|d| (d.addr, d.len as usize))
-                .collect();
-            let response = self.answer_chain(queue.mem(), &chain);
+        let mut should_notify = false;
+        loop {
+            while let Some(chain) = queue.pop_avail() {
+                let write_bufs: Vec<(u64, usize)> = chain
+                    .descriptors
+                    .iter()
+                    .filter(|d| d.is_write())
+                    .map(|d| (d.addr, d.len as usize))
+                    .collect();
+                let response = self.answer_chain(queue.mem(), &chain);
 
-            // Write response into the write-only descriptors.
-            let mut resp_offset = 0;
-            for &(buf_addr, buf_len) in &write_bufs {
-                let remaining = response.len() - resp_offset;
-                if remaining == 0 {
-                    break;
+                // Queue 0 (`VQ_HIPRIO`) carries no-reply `FUSE_FORGET` /
+                // `FUSE_BATCH_FORGET` requests; request queues write up to the
+                // guest's writable buffer capacity and report actual bytes written.
+                let mut resp_offset = 0usize;
+                if queue_idx != 0 && !write_bufs.is_empty() {
+                    for &(buf_addr, buf_len) in &write_bufs {
+                        let remaining = response.len() - resp_offset;
+                        if remaining == 0 {
+                            break;
+                        }
+                        let to_write = remaining.min(buf_len);
+                        // SAFETY: write-only descriptor buffers are device-owned.
+                        if let Some(buf) =
+                            unsafe { queue.mem().slice_mut(buf_addr as usize, to_write) }
+                        {
+                            buf.copy_from_slice(&response[resp_offset..resp_offset + to_write]);
+                            resp_offset += to_write;
+                        }
+                    }
                 }
-                let to_write = remaining.min(buf_len);
-                // SAFETY: write-only descriptor buffers are device-owned.
-                if let Some(buf) = unsafe { queue.mem().slice_mut(buf_addr as usize, to_write) } {
-                    buf.copy_from_slice(&response[resp_offset..resp_offset + to_write]);
-                }
-                resp_offset += to_write;
+
+                let written = resp_offset as u32;
+                should_notify |= queue.push_used(chain.head_idx, written);
+                completions.push((chain.head_idx, written));
             }
 
-            // Publish the completion (every chain advances the used ring, even
-            // when the FUSE request errored and returned an EIO response, so the
-            // used and available rings stay in sync).
-            queue.push_used(chain.head_idx, response.len() as u32);
-            completions.push((chain.head_idx, response.len() as u32));
+            if !event_idx || !queue.enable_notification() {
+                break;
+            }
         }
 
-        self.last_avail_idx_q1 = queue.last_avail_idx();
-        Ok(completions)
+        self.last_avail_idx[qi] = Some(queue.last_avail_idx());
+        Ok((completions, should_notify))
     }
 }

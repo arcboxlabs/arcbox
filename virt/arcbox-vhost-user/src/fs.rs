@@ -39,9 +39,9 @@ const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
 
 /// A host directory shared with the guest under a virtio-fs tag.
 ///
-/// Matches what the HV backend builds per `SharedDirConfig`: the tag and the
-/// host path, with `arcbox_fs::FsConfig` defaults for everything else. Like
-/// HV, there is no read-only mode and no uid mapping; FUSE requests run with
+/// Matches what the HV backend builds per `SharedDirConfig`: the tag, the host
+/// path, and optional host-side `read_only` enforcement, with
+/// `arcbox_fs::FsConfig` defaults for everything else. FUSE requests run with
 /// the daemon's credentials.
 #[derive(Debug, Clone)]
 pub struct FsShare {
@@ -49,15 +49,31 @@ pub struct FsShare {
     pub tag: String,
     /// Host directory served as the share's root.
     pub source: PathBuf,
+    /// Whether the host FUSE dispatcher rejects mutating operations with `EROFS`.
+    pub read_only: bool,
 }
 
 impl FsShare {
-    /// A share of `source` under `tag`.
+    /// A share of `source` under `tag` (read-write by default).
     pub fn new(tag: impl Into<String>, source: impl Into<PathBuf>) -> Self {
         Self {
             tag: tag.into(),
             source: source.into(),
+            read_only: false,
         }
+    }
+
+    /// Configures host-side read-only enforcement on this share.
+    #[must_use]
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Alias for [`Self::with_read_only`].
+    #[must_use]
+    pub const fn read_only(self, read_only: bool) -> Self {
+        self.with_read_only(read_only)
     }
 
     /// Serves the share on `stream`, the back-end end of the socketpair whose
@@ -86,6 +102,7 @@ impl FsShare {
         let mut server = FsServer::new(arcbox_fs::FsConfig {
             tag: self.tag.clone(),
             source: source.clone(),
+            read_only: self.read_only,
             ..arcbox_fs::FsConfig::default()
         });
         server
@@ -97,6 +114,7 @@ impl FsShare {
                 num_queues: REQUEST_QUEUES as u32,
                 queue_size: QUEUE_SIZE,
                 shared_dir: source,
+                dax: false,
             },
             Arc::new(server),
         ))
@@ -321,5 +339,48 @@ mod tests {
             "a full-size request is served"
         );
         assert_eq!(getattr(MAX_REQUEST_SIZE + 1), -libc::EINVAL);
+    }
+
+    #[test]
+    fn read_only_share_rejects_mutations_and_serves_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), b"immutable").unwrap();
+        let mut fs = FsShare::new("ro", dir.path())
+            .with_read_only(true)
+            .session()
+            .unwrap();
+        fs.process_request(&fuse_init(1)).unwrap();
+
+        // FUSE_GETATTR (opcode 3) on root succeeds.
+        let mut getattr_req = Vec::new();
+        getattr_req.extend_from_slice(&56u32.to_le_bytes());
+        getattr_req.extend_from_slice(&3u32.to_le_bytes());
+        getattr_req.extend_from_slice(&2u64.to_le_bytes());
+        getattr_req.extend_from_slice(&1u64.to_le_bytes());
+        getattr_req.resize(56, 0);
+        let getattr_reply = fs.process_request(&getattr_req).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(getattr_reply[4..8].try_into().unwrap()),
+            0
+        );
+
+        // FUSE_MKDIR (opcode 9) on root is rejected with -EROFS.
+        let name = b"blocked_dir\0";
+        let len = (40 + 8 + name.len()) as u32;
+        let mut mkdir_req = Vec::new();
+        mkdir_req.extend_from_slice(&len.to_le_bytes());
+        mkdir_req.extend_from_slice(&9u32.to_le_bytes());
+        mkdir_req.extend_from_slice(&3u64.to_le_bytes());
+        mkdir_req.extend_from_slice(&1u64.to_le_bytes());
+        mkdir_req.resize(40, 0);
+        mkdir_req.extend_from_slice(&0o755u32.to_le_bytes());
+        mkdir_req.extend_from_slice(&0u32.to_le_bytes());
+        mkdir_req.extend_from_slice(name);
+        let mkdir_reply = fs.process_request(&mkdir_req).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(mkdir_reply[4..8].try_into().unwrap()),
+            -libc::EROFS
+        );
+        assert!(!dir.path().join("blocked_dir").exists());
     }
 }

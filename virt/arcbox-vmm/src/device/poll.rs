@@ -37,7 +37,7 @@ impl DeviceManager {
                 used_addr: mmio.queue_device[qi],
                 size: mmio.queue_num[qi],
                 ready: true,
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             }
         };
 
@@ -45,6 +45,16 @@ impl DeviceManager {
             return false;
         };
         dev.poll_rx(&rx_qcfg)
+    }
+
+    /// Returns whether the vsock device has a posted `TRANSPORT_RESET` waiting
+    /// for the guest to refill the event queue (post-restore settle window).
+    #[must_use]
+    pub fn vsock_has_pending_reset(&self) -> bool {
+        self.vsock
+            .as_ref()
+            .and_then(|v| v.lock().ok())
+            .is_some_and(|dev| dev.has_pending_reset())
     }
 
     /// Called from the vsock-io worker. Returns what the round did: the
@@ -83,7 +93,7 @@ impl DeviceManager {
                 used_addr: mmio.queue_device[rxi],
                 size: mmio.queue_num[rxi],
                 ready: true,
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             };
             let txi = 1usize;
             let tx = if mmio.queue_ready[txi] && mmio.queue_num[txi] > 0 {
@@ -93,7 +103,7 @@ impl DeviceManager {
                     used_addr: mmio.queue_device[txi],
                     size: mmio.queue_num[txi],
                     ready: true,
-                    gpa_base: self.guest_ram_gpa,
+                    gpa_base: self.guest_ram_gpa(),
                 })
             } else {
                 None
@@ -154,20 +164,13 @@ impl DeviceManager {
                 used_addr: mmio.queue_device[rxi],
                 size: mmio.queue_num[rxi],
                 ready: true,
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             }
         };
 
-        let Some(ram_base) = self.guest_ram_base else {
+        let Some(guest_mem) = self.guest_memory() else {
             return false;
         };
-        if self.guest_ram_size == 0 {
-            return false;
-        }
-        // SAFETY: `ram_base` is the platform hypervisor's guest-RAM mapping,
-        // valid for `guest_ram_size` bytes — same contract as the other
-        // guest-memory slices built in this module.
-        let guest_mem = unsafe { std::slice::from_raw_parts_mut(ram_base, self.guest_ram_size) };
 
         let Ok(mut dev) = console_arc.lock() else {
             return false;
@@ -175,6 +178,6 @@ impl DeviceManager {
         if !data.is_empty() {
             let _ = dev.queue_input(data);
         }
-        dev.process_rx_queue(guest_mem, &rx_qcfg).unwrap_or(false)
+        dev.process_rx_queue(&guest_mem, &rx_qcfg).unwrap_or(false)
     }
 }

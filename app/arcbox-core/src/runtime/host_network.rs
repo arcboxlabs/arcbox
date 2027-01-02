@@ -6,11 +6,13 @@ use arcbox_engine::vm::VmIncarnation;
 use std::sync::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
+mod backoff;
 mod retirement;
 mod snapshot;
 #[cfg(test)]
 mod tests;
-pub use snapshot::{ContainerNetwork, HostNetworkSnapshot};
+pub(super) use backoff::{BindBackoffTracker, BindKey, BindProtocol};
+pub use snapshot::{ContainerNetwork, HostNetworkSnapshot, SnapshotCommit, SnapshotCommitSummary};
 
 #[derive(Default)]
 pub(super) struct HostNetwork {
@@ -23,6 +25,7 @@ pub(super) struct HostNetwork {
 #[derive(Default)]
 pub(super) struct CommitState {
     incarnation: Option<VmIncarnation>,
+    pub(super) bind_backoff: BindBackoffTracker,
 }
 
 #[derive(Default)]
@@ -81,6 +84,7 @@ impl HostMutationLease<'_> {
             ContainerChange::Publish(container, _) => container.id.as_str(),
             ContainerChange::Remove(id) => id,
         };
+        let before_ports = runtime.container_bound_ports(id).await;
         let result = async {
             match change {
                 ContainerChange::Publish(_, bindings) if !bindings.is_empty() => {
@@ -112,6 +116,14 @@ impl HostMutationLease<'_> {
                 })?;
             return Err(error);
         }
+        let now = tokio::time::Instant::now();
+        commit.bind_backoff.clear_container(id);
+        let after_ports = runtime.container_bound_ports(id).await;
+        let freed: Vec<_> = before_ports
+            .into_iter()
+            .filter(|port| !after_ports.contains(port))
+            .collect();
+        commit.bind_backoff.reset_ports(&freed, now);
         Ok(())
     }
 
@@ -166,6 +178,54 @@ impl Runtime {
         #[cfg(not(target_os = "macos"))]
         self.start_port_forwarding_fallback(machine, id, bindings, vm)
             .await
+    }
+
+    pub(super) async fn reconcile_container_ports(
+        &self,
+        vm: &VmIncarnation,
+        id: &str,
+        bindings: &[(String, u16, u16, String)],
+        backoff: &mut BindBackoffTracker,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<BindKey>> {
+        let machine = self.default_machine_name();
+        #[cfg(target_os = "macos")]
+        return self
+            .reconcile_port_forwarding_with_incarnation(machine, id, bindings, vm, backoff, now)
+            .await;
+        #[cfg(not(target_os = "macos"))]
+        self.reconcile_port_forwarding_fallback(machine, id, bindings, vm, backoff, now)
+            .await
+    }
+
+    pub(super) async fn container_bound_ports(&self, id: &str) -> Vec<(u16, BindProtocol)> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inbound_rules
+                .read()
+                .await
+                .get(id)
+                .map(|(_, rules)| {
+                    rules
+                        .iter()
+                        .map(|(_, host_port, _, protocol)| (*host_port, (*protocol).into()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let forwarders = self.port_forwarders.read().await;
+            let Some(forwarder) = forwarders.get(id) else {
+                return Vec::new();
+            };
+            forwarder
+                .bound_ports()
+                .await
+                .into_iter()
+                .map(|(port, proto)| (port, proto.into()))
+                .collect()
+        }
     }
 
     pub(super) async fn clear_container_ports(&self, vm: &VmIncarnation, id: &str) -> Result<()> {
@@ -325,5 +385,22 @@ impl Runtime {
     pub fn with_network_fixture(mut self, fixture: NetworkFixture) -> Self {
         self.host_network.fixture = Some(fixture);
         self
+    }
+
+    /// Installs an in-memory inbound listener manager for the System VM so
+    /// cross-crate tests can exercise real host port binds without booting a VMM.
+    #[cfg(target_os = "macos")]
+    pub async fn install_test_inbound_listener_manager(&self) {
+        let incarnation = self
+            .container_network_incarnation()
+            .expect("network fixture must be ready");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let manager = arcbox_net::darwin::inbound_relay::InboundListenerManager::new(tx);
+        self.adopt_inbound_listener_manager(self.default_machine_name(), || {
+            Ok(Some((incarnation, manager)))
+        })
+        .await
+        .expect("adopt test inbound listener manager");
     }
 }

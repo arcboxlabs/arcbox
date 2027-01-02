@@ -22,6 +22,7 @@
 //!   that otherwise lets the device read a stale `used_event`, suppress a
 //!   needed IRQ, and leave the guest asleep in WFI forever.
 
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
@@ -76,15 +77,15 @@ pub struct DescChain {
 ///
 /// Yields `VirtqDesc` by value, following `next` links and bounded by the queue
 /// size so a malformed/malicious cyclic chain terminates.
-pub struct ChainIter<'a> {
-    queue: &'a SplitQueue,
+pub struct ChainIter<'a, M = Arc<GuestMemWriter>> {
+    queue: &'a SplitQueue<M>,
     idx: u16,
     /// Remaining iterations before the cycle guard trips (= queue size).
     ttl: u16,
     done: bool,
 }
 
-impl Iterator for ChainIter<'_> {
+impl<M: Deref<Target = GuestMemWriter>> Iterator for ChainIter<'_, M> {
     type Item = VirtqDesc;
 
     fn next(&mut self) -> Option<VirtqDesc> {
@@ -92,7 +93,7 @@ impl Iterator for ChainIter<'_> {
             return None;
         }
         self.ttl -= 1;
-        let desc = self.queue.read_descriptor(self.idx);
+        let desc = self.queue.read_descriptor(self.idx)?;
         if desc.has_next() {
             self.idx = desc.next;
         } else {
@@ -102,9 +103,38 @@ impl Iterator for ChainIter<'_> {
     }
 }
 
+/// Atomically reads a little-endian `u16` at `base_gpa + byte_offset` with
+/// checked GPA arithmetic. Returns `None` on overflow or out-of-bounds GPA.
+fn read_ring_u16(mem: &GuestMemWriter, base_gpa: u64, byte_offset: u64) -> Option<u16> {
+    let gpa = usize::try_from(base_gpa.checked_add(byte_offset)?).ok()?;
+    mem.load_u16(gpa, Ordering::Acquire)
+}
+
+/// Atomically writes a little-endian `u16` at `base_gpa + byte_offset` with
+/// checked GPA arithmetic. No-op on overflow or out-of-bounds GPA.
+fn write_ring_u16(mem: &GuestMemWriter, base_gpa: u64, byte_offset: u64, val: u16) {
+    if let Some(gpa) = base_gpa
+        .checked_add(byte_offset)
+        .and_then(|g| usize::try_from(g).ok())
+    {
+        mem.store_u16(gpa, val, Ordering::Release);
+    }
+}
+
+/// Writes a little-endian `u32` at `base_gpa + byte_offset` with checked GPA
+/// arithmetic. No-op on overflow or out-of-bounds GPA.
+fn write_ring_u32(mem: &GuestMemWriter, base_gpa: u64, byte_offset: u64, val: u32) {
+    if let Some(gpa) = base_gpa
+        .checked_add(byte_offset)
+        .and_then(|g| usize::try_from(g).ok())
+    {
+        mem.write_u32(gpa, val);
+    }
+}
+
 /// A VirtIO split virtqueue backed by guest physical memory.
-pub struct SplitQueue {
-    mem: Arc<GuestMemWriter>,
+pub struct SplitQueue<M = Arc<GuestMemWriter>> {
+    mem: M,
     queue_idx: u16,
     size: u16,
     desc_gpa: u64,
@@ -118,7 +148,7 @@ pub struct SplitQueue {
     event_idx: bool,
 }
 
-impl SplitQueue {
+impl SplitQueue<Arc<GuestMemWriter>> {
     /// Builds a queue from the MMIO-configured ring addresses. Called at
     /// `QUEUE_READY` time; `last_avail_idx`/`used_idx` start fresh (the guest
     /// sets up zeroed rings before marking the queue ready).
@@ -129,23 +159,25 @@ impl SplitQueue {
         cfg: &QueueConfig,
         event_idx: bool,
     ) -> Self {
-        // Seed used_idx from the guest's used ring so a transiently
-        // reconstructed queue resumes where the device left off; a freshly
-        // set-up QUEUE_READY ring reads 0.
-        let used_idx = mem.read_u16(cfg.used_addr as usize + 2);
-        Self {
-            mem,
-            queue_idx,
-            size: cfg.size,
-            desc_gpa: cfg.desc_addr,
-            avail_gpa: cfg.avail_addr,
-            used_gpa: cfg.used_addr,
-            last_avail_idx: 0,
-            used_idx,
-            event_idx,
-        }
+        Self::with_mem(mem, queue_idx, cfg, event_idx)
     }
+}
 
+impl<'a> SplitQueue<&'a GuestMemWriter> {
+    /// Builds a transient queue borrowing an existing [`GuestMemWriter`]
+    /// without heap allocation.
+    #[must_use]
+    pub fn from_borrowed(
+        mem: &'a GuestMemWriter,
+        queue_idx: u16,
+        cfg: &QueueConfig,
+        event_idx: bool,
+    ) -> Self {
+        Self::with_mem(mem, queue_idx, cfg, event_idx)
+    }
+}
+
+impl<M> SplitQueue<M> {
     /// The next available-ring index this queue will consume.
     #[must_use]
     pub const fn last_avail_idx(&self) -> u16 {
@@ -177,45 +209,80 @@ impl SplitQueue {
         self.size
     }
 
+    /// Enable or disable EVENT_IDX notification suppression.
+    pub fn set_event_idx(&mut self, enabled: bool) {
+        self.event_idx = enabled;
+    }
+}
+
+impl<M: Deref<Target = GuestMemWriter>> SplitQueue<M> {
+    fn with_mem(mem: M, queue_idx: u16, cfg: &QueueConfig, event_idx: bool) -> Self {
+        // Seed used_idx from the guest's used ring so a transiently
+        // reconstructed queue resumes where the device left off; a freshly
+        // set-up QUEUE_READY ring reads 0.
+        let used_idx = if cfg.size == 0 {
+            0
+        } else {
+            read_ring_u16(&mem, cfg.used_addr, 2).unwrap_or(0)
+        };
+        Self {
+            mem,
+            queue_idx,
+            size: cfg.size,
+            desc_gpa: cfg.desc_addr,
+            avail_gpa: cfg.avail_addr,
+            used_gpa: cfg.used_addr,
+            last_avail_idx: 0,
+            used_idx,
+            event_idx,
+        }
+    }
+
     /// Guest memory accessor for reading/writing descriptor buffers by GPA.
     #[must_use]
     pub fn mem(&self) -> &GuestMemWriter {
         &self.mem
     }
 
-    /// Enable or disable EVENT_IDX notification suppression.
-    pub fn set_event_idx(&mut self, enabled: bool) {
-        self.event_idx = enabled;
-    }
-
     /// Reads `avail.idx` (the guest's published producer index).
-    fn avail_idx(&self) -> u16 {
+    fn avail_idx(&self) -> Option<u16> {
+        if self.size == 0 {
+            return None;
+        }
         // avail layout: flags(2) | idx(2) | ring[size] | used_event(2)
-        self.mem.read_u16(self.avail_gpa as usize + 2)
+        read_ring_u16(&self.mem, self.avail_gpa, 2)
     }
 
     /// Reads the available-ring entry (a descriptor head index) at `pos`.
-    fn avail_ring_entry(&self, pos: u16) -> u16 {
-        let off = self.avail_gpa as usize + 4 + (pos % self.size) as usize * 2;
-        self.mem.read_u16(off)
+    fn avail_ring_entry(&self, pos: u16) -> Option<u16> {
+        if self.size == 0 {
+            return None;
+        }
+        let slot_off = u64::from(pos % self.size)
+            .checked_mul(2)
+            .and_then(|o| 4u64.checked_add(o))?;
+        read_ring_u16(&self.mem, self.avail_gpa, slot_off)
     }
 
     /// Reads descriptor `idx` from the descriptor table.
-    fn read_descriptor(&self, idx: u16) -> VirtqDesc {
+    fn read_descriptor(&self, idx: u16) -> Option<VirtqDesc> {
         // Each descriptor is 16 bytes: addr(8) | len(4) | flags(2) | next(2).
-        let base = self.desc_gpa as usize + idx as usize * 16;
-        VirtqDesc {
-            addr: self.mem.read_u64(base),
-            len: self.mem.read_u32(base + 8),
-            flags: self.mem.read_u16(base + 12),
-            next: self.mem.read_u16(base + 14),
-        }
+        let off = u64::from(idx).checked_mul(16)?;
+        let base = usize::try_from(self.desc_gpa.checked_add(off)?).ok()?;
+        let b = self.mem.slice(base, 16)?;
+        Some(VirtqDesc {
+            addr: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            len: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            flags: u16::from_le_bytes([b[12], b[13]]),
+            next: u16::from_le_bytes([b[14], b[15]]),
+        })
     }
 
     /// Whether there are available descriptors to process.
     #[must_use]
     pub fn has_avail(&self) -> bool {
-        self.avail_idx() != self.last_avail_idx
+        self.avail_idx()
+            .is_some_and(|avail_idx| avail_idx != self.last_avail_idx)
     }
 
     /// Pops the next available descriptor chain, or `None` if the ring is empty.
@@ -235,7 +302,7 @@ impl SplitQueue {
     /// returns `None` if the ring is empty. Pair with [`Self::chain_iter`] for
     /// an allocation-free chain walk on per-packet hot paths.
     pub fn next_avail_head(&mut self) -> Option<u16> {
-        let avail_idx = self.avail_idx();
+        let avail_idx = self.avail_idx()?;
         if avail_idx == self.last_avail_idx {
             return None;
         }
@@ -244,7 +311,7 @@ impl SplitQueue {
         // observe the guest's writes. (queue_guest fenced before the idx read —
         // the wrong side — which ordered nothing useful.)
         fence(Ordering::Acquire);
-        let head_idx = self.avail_ring_entry(self.last_avail_idx);
+        let head_idx = self.avail_ring_entry(self.last_avail_idx)?;
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
         Some(head_idx)
     }
@@ -254,7 +321,7 @@ impl SplitQueue {
     /// terminates. Each yielded descriptor's `addr` is a GPA; access its buffer
     /// through [`Self::mem`].
     #[must_use]
-    pub fn chain_iter(&self, head: u16) -> ChainIter<'_> {
+    pub fn chain_iter(&self, head: u16) -> ChainIter<'_, M> {
         ChainIter {
             queue: self,
             idx: head,
@@ -265,30 +332,43 @@ impl SplitQueue {
 
     /// Writes one used-ring entry at the current `used.idx` slot (no idx bump).
     fn write_used_entry(&self, head_idx: u16, len: u32) {
+        if self.size == 0 {
+            return;
+        }
         // used layout: flags(2) | idx(2) | ring[size]{id(4),len(4)} | avail_event(2)
-        let off = self.used_gpa as usize + 4 + (self.used_idx % self.size) as usize * 8;
-        self.mem.write_u32(off, u32::from(head_idx));
-        self.mem.write_u32(off + 4, len);
+        let Some(slot_off) = u64::from(self.used_idx % self.size)
+            .checked_mul(8)
+            .and_then(|o| 4u64.checked_add(o))
+        else {
+            return;
+        };
+        let Some(len_off) = slot_off.checked_add(4) else {
+            return;
+        };
+        write_ring_u32(&self.mem, self.used_gpa, slot_off, u32::from(head_idx));
+        write_ring_u32(&self.mem, self.used_gpa, len_off, len);
     }
 
     /// Publishes a single completion. Returns whether the guest must be
     /// interrupted (see [`Self::should_notify`]).
     pub fn push_used(&mut self, head_idx: u16, len: u32) -> bool {
+        if self.size == 0 {
+            return false;
+        }
         let old_used = self.used_idx;
         self.write_used_entry(head_idx, len);
         self.used_idx = self.used_idx.wrapping_add(1);
         // Release: the entry data must be visible before the guest observes the
         // advanced used.idx.
         fence(Ordering::Release);
-        self.mem
-            .write_u16(self.used_gpa as usize + 2, self.used_idx);
+        write_ring_u16(&self.mem, self.used_gpa, 2, self.used_idx);
         self.should_notify(old_used, self.used_idx)
     }
 
     /// Publishes a batch of completions with a single `used.idx` update and one
     /// suppression check. Returns whether to interrupt the guest.
     pub fn push_used_batch(&mut self, completions: &[(u16, u32)]) -> bool {
-        if completions.is_empty() {
+        if self.size == 0 || completions.is_empty() {
             return false;
         }
         let old_used = self.used_idx;
@@ -297,8 +377,7 @@ impl SplitQueue {
             self.used_idx = self.used_idx.wrapping_add(1);
         }
         fence(Ordering::Release);
-        self.mem
-            .write_u16(self.used_gpa as usize + 2, self.used_idx);
+        write_ring_u16(&self.mem, self.used_gpa, 2, self.used_idx);
         self.should_notify(old_used, self.used_idx)
     }
 
@@ -307,8 +386,15 @@ impl SplitQueue {
     /// draining a guest→host queue so an isolated late entry can't sit
     /// undrained behind kick suppression.
     pub fn write_avail_event(&self) {
-        let off = self.used_gpa as usize + 4 + self.size as usize * 8;
-        self.mem.write_u16(off, self.last_avail_idx);
+        if self.size == 0 {
+            return;
+        }
+        if let Some(off) = u64::from(self.size)
+            .checked_mul(8)
+            .and_then(|o| 4u64.checked_add(o))
+        {
+            write_ring_u16(&self.mem, self.used_gpa, off, self.last_avail_idx);
+        }
     }
 
     /// Publishes `avail_event = the guest's current avail.idx`, requesting a
@@ -323,10 +409,16 @@ impl SplitQueue {
     /// The `Release` fence orders prior used-ring writes before the
     /// `avail_event` store, pairing with the guest's acquire on the used ring.
     pub fn write_avail_event_current(&self) {
-        let avail_idx = self.avail_idx();
+        let Some(avail_idx) = self.avail_idx() else {
+            return;
+        };
         fence(Ordering::Release);
-        let off = self.used_gpa as usize + 4 + self.size as usize * 8;
-        self.mem.write_u16(off, avail_idx);
+        if let Some(off) = u64::from(self.size)
+            .checked_mul(8)
+            .and_then(|o| 4u64.checked_add(o))
+        {
+            write_ring_u16(&self.mem, self.used_gpa, off, avail_idx);
+        }
     }
 
     /// Re-arms guest→host notifications and reports whether the guest made more
@@ -341,9 +433,12 @@ impl SplitQueue {
     /// undrained forever. Mirrors `virtio-queue`/libkrun `enable_notification`.
     #[must_use]
     pub fn enable_notification(&self) -> bool {
+        if self.size == 0 {
+            return false;
+        }
         self.write_avail_event();
         fence(Ordering::SeqCst);
-        self.avail_idx() != self.last_avail_idx
+        self.has_avail()
     }
 
     /// Whether the guest wants an interrupt for the used entries published
@@ -356,7 +451,7 @@ impl SplitQueue {
     /// Decides whether to interrupt the guest after advancing `used.idx` from
     /// `old_used` to `new_used`.
     fn should_notify(&self, old_used: u16, new_used: u16) -> bool {
-        if old_used == new_used {
+        if self.size == 0 || old_used == new_used {
             return false;
         }
         if self.event_idx {
@@ -368,24 +463,32 @@ impl SplitQueue {
             // already received. This is the root-cause class of the HV
             // cold-boot completion-notification hang.
             fence(Ordering::SeqCst);
-            let used_event = self
-                .mem
-                .read_u16(self.avail_gpa as usize + 4 + self.size as usize * 2);
+            let Some(off) = u64::from(self.size)
+                .checked_mul(2)
+                .and_then(|o| 4u64.checked_add(o))
+            else {
+                return false;
+            };
+            let Some(used_event) = read_ring_u16(&self.mem, self.avail_gpa, off) else {
+                return false;
+            };
             vring_need_event(used_event, new_used, old_used)
         } else {
             // No EVENT_IDX: honor the avail ring's NO_INTERRUPT flag.
-            let avail_flags = self.mem.read_u16(self.avail_gpa as usize);
+            let Some(avail_flags) = read_ring_u16(&self.mem, self.avail_gpa, 0) else {
+                return false;
+            };
             avail_flags & VRING_AVAIL_F_NO_INTERRUPT == 0
         }
     }
 }
 
-// SAFETY: `mem` is an `Arc<GuestMemWriter>`, which is itself `Send + Sync` over
-// a VM-lifetime mapping; the remaining fields are plain integers. A given queue
-// is only ever driven by one thread at a time (the vCPU thread that took the
-// QUEUE_NOTIFY exit, or the device's dedicated worker).
-unsafe impl Send for SplitQueue {}
-unsafe impl Sync for SplitQueue {}
+// SAFETY: `SplitQueue<M>` is `Send`/`Sync` whenever `M` is `Send`/`Sync` (all
+// other fields are plain integers/booleans). A given queue is only ever driven
+// by one thread at a time (the vCPU thread that took the QUEUE_NOTIFY exit, or
+// the device's dedicated worker).
+unsafe impl<M: Send> Send for SplitQueue<M> {}
+unsafe impl<M: Sync> Sync for SplitQueue<M> {}
 
 /// VirtIO spec §2.7.7.2: the device should notify iff `event_idx` lies in the
 /// half-open interval `(old_idx, new_idx]` (modulo 2^16).
@@ -725,5 +828,51 @@ mod tests {
         assert!(!vring_need_event(3, 6, 5));
         // wrap-around
         assert!(vring_need_event(65535, 0, 65534));
+    }
+
+    #[test]
+    fn zero_size_queue_never_panics_or_divides_by_zero() {
+        let mut ram = TestRam::new(0);
+        let mut cfg = ram.cfg();
+        cfg.size = 0;
+        let mem = ram.mem();
+        let mut q = SplitQueue::from_borrowed(&mem, 0, &cfg, true);
+
+        assert_eq!(q.size(), 0);
+        assert!(!q.has_avail());
+        assert!(q.pop_avail().is_none());
+        assert!(q.next_avail_head().is_none());
+        assert_eq!(q.chain_iter(0).count(), 0);
+        assert!(!q.push_used(0, 64));
+        assert!(!q.push_used_batch(&[(0, 64)]));
+        q.write_avail_event();
+        q.write_avail_event_current();
+        assert!(!q.enable_notification());
+        assert!(!q.notify_needed(0, 1));
+    }
+
+    #[test]
+    fn overflowing_ring_gpas_near_u64_max_fail_safely() {
+        let mut ram = TestRam::new(0x4000_0000);
+        let cfg = QueueConfig {
+            desc_addr: u64::MAX - 7,
+            avail_addr: u64::MAX - 1,
+            used_addr: u64::MAX - 1,
+            size: u16::MAX,
+            ready: true,
+            gpa_base: ram.gpa_base,
+        };
+        let mem = ram.mem();
+        let mut q = SplitQueue::from_borrowed(&mem, 0, &cfg, true);
+        q.set_last_avail_idx(5);
+
+        assert!(!q.has_avail());
+        assert!(q.pop_avail().is_none());
+        assert_eq!(q.chain_iter(10).count(), 0);
+        assert!(!q.push_used(0, 128));
+        assert!(!q.push_used_batch(&[(0, 128), (1, 256)]));
+        q.write_avail_event();
+        q.write_avail_event_current();
+        assert!(!q.enable_notification());
     }
 }

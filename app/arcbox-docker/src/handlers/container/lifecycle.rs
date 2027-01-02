@@ -2,6 +2,7 @@
 
 use arcbox_core::runtime::ContainerChange;
 use axum::http::Uri;
+use bytes::Bytes;
 use serde::Deserialize;
 
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
 
 pub(in crate::handlers) struct Lifecycle<'a> {
     pub id: String,
+    pub inspect: Bytes,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _lease: Option<ActivityLease>,
     network: arcbox_core::runtime::HostMutationLease<'a>,
@@ -48,6 +50,7 @@ impl<'a> Lifecycle<'a> {
         let network = state.runtime.begin_container_mutation(vm).await?;
         Ok(Self {
             id,
+            inspect: body,
             _guard: guard,
             _lease: lease,
             network,

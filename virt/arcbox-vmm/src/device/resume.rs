@@ -7,20 +7,24 @@
 use super::*;
 
 impl DeviceManager {
-    /// Spawns the net-io worker for a primary VirtioNet that the guest had
-    /// already driven to DRIVER_OK.
+    /// Spawns RX workers for primary and bridge VirtioNet devices that the
+    /// guest had already driven to DRIVER_OK.
     pub fn resume_net_rx_worker(&self) {
-        let Some(id) = self.primary_net_device_id else {
-            return;
-        };
-        let Some(mmio) = self.get_mmio_state(id) else {
-            return;
-        };
-        let active = mmio
-            .read()
-            .is_ok_and(|s| s.status & DeviceStatus::DRIVER_OK != 0);
-        if active {
+        if let Some(id) = self.primary_net_device_id
+            && let Some(mmio) = self.get_mmio_state(id)
+            && mmio
+                .read()
+                .is_ok_and(|s| s.status & DeviceStatus::DRIVER_OK != 0)
+        {
             self.maybe_spawn_net_rx_worker(id, &mmio);
+        }
+        if let Some(bid) = self.bridge_net_device_id
+            && let Some(mmio) = self.get_mmio_state(bid)
+            && mmio
+                .read()
+                .is_ok_and(|s| s.status & DeviceStatus::DRIVER_OK != 0)
+        {
+            self.maybe_spawn_bridge_rx_worker(bid, &mmio);
         }
     }
 
@@ -56,7 +60,7 @@ impl DeviceManager {
                 used_addr: s.queue_device[q],
                 size: s.queue_num[q],
                 ready: s.queue_ready[q],
-                gpa_base: self.guest_ram_gpa,
+                gpa_base: self.guest_ram_gpa(),
             }
         };
         let posted = vsock

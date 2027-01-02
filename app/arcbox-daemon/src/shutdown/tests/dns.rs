@@ -47,9 +47,11 @@ async fn startup_cleanup_waits_for_dns(interrupted: bool) {
             .unwrap();
     assert_eq!(&packet[..length], query);
 
+    let (_signal_tx, signal_rx) = tokio::sync::watch::channel(0u64);
+    let mut signals = ShutdownSignals::from_receiver(signal_rx);
     let mut cleanup = Box::pin(async {
         if interrupted {
-            interrupt_startup(&handles).await.unwrap();
+            interrupt_startup(&handles, &mut signals).await.unwrap();
         } else {
             abort_failed_startup(&handles).await;
         }

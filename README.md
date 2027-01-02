@@ -183,12 +183,16 @@ be removed from the source, or migrated by hand, before the run proceeds.
 
 ## Sandboxes and coding agents
 
-ArcBox runs disposable microVMs — each with its own kernel, booted by Firecracker
-nested inside the guest — for AI agents, untrusted code, and CI jobs.
+ArcBox runs disposable microVMs — each with its own kernel, running directly
+on the macOS host by default (HV or VZ), or nested under Firecracker inside the
+System VM — for AI agents, untrusted code, and CI jobs.
 `abctl claude` is that primitive with the ergonomics finished: it builds a sandbox
 from a built-in template and attaches your terminal to Claude Code inside it,
 with the agent's permission prompts switched off, because the microVM is the
-isolation boundary instead.
+isolation boundary instead. Outbound networking defaults to `SandboxRestricted`
+(public Internet only; host loopback and private networks blocked unless opted in
+with `--allow-host-port`, `--allow-host`, `--allow-local-network`, or disabled
+with `--network none`).
 
 ```bash
 export ANTHROPIC_API_KEY=sk-...
@@ -214,9 +218,9 @@ abctl sandbox checkpoint <id> --name clean         # capture a ready snapshot
 abctl sandbox restore <snapshot-id>                # new sandbox, near-zero boot
 ```
 
-> Sandboxes need nested virtualization: Apple Silicon **M3 or newer** with
-> **macOS 15+**, on the default VZ backend. On other hosts sandbox commands fail
-> fast with a clear error.
+> Host sandboxes run on any Apple Silicon Mac (HV default, or VZ). Nested
+> Firecracker sandboxes require VZ on Apple Silicon **M3 or newer** with
+> **macOS 15+**. On unsupported hosts nested requests fail fast with a clear error.
 
 Everything the CLI does is a gRPC call on the daemon socket, with server
 reflection enabled, so SDKs and your own tooling can drive sandboxes directly —
@@ -229,7 +233,7 @@ When you want a complete environment instead of a container, ArcBox creates full
 Linux VMs, each with its own kernel, persistent disk, and a distro you choose.
 
 ```bash
-abctl machine create dev --distro ubuntu --disk 50 --mount ~/code:/code
+abctl machine create dev --distro ubuntu --disk 50 --mount ~/code:/code:ro
 abctl machine start dev
 abctl machine ssh dev                   # login shell (root; -u <user> for another account)
 abctl machine exec dev -- cargo build   # one-shot command

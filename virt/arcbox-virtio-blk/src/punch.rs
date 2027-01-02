@@ -105,8 +105,10 @@ fn zero_pwrite(fd: RawFd, start: u64, end: u64) -> std::io::Result<()> {
 }
 
 /// Deallocates `[offset, offset + len)` in the file behind `fd`, leaving a
-/// sparse hole without changing the file's logical size. `offset` and `len`
-/// should be [`PUNCH_HOLE_ALIGNMENT`]-aligned (see [`aligned_punch_range`]).
+/// sparse hole without changing the file's logical size.
+///
+/// `offset` and `len` should be [`PUNCH_HOLE_ALIGNMENT`]-aligned (see
+/// [`aligned_punch_range`]).
 #[cfg(target_os = "linux")]
 pub fn punch_hole(fd: RawFd, offset: u64, len: u64) -> std::io::Result<()> {
     // PUNCH_HOLE must be combined with KEEP_SIZE: free the range but keep EOF.

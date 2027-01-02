@@ -31,7 +31,9 @@
 //! a hand-installed binary elsewhere parks on the expected version exactly
 //! as before self-update existed.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arcbox_runner_proto::v1::AgentUpdate;
@@ -44,6 +46,19 @@ use crate::config::AgentConfig;
 /// forensics only; recovery from a bad release is re-promoting the previous
 /// version server-side, not a local rollback.
 const PREVIOUS_SUFFIX: &str = "arcbox-runner-agent.prev";
+
+/// Explicit HTTP connect timeout for self-update metadata and binary fetches.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Overall HTTP request timeout for small CDN metadata files (`latest.json`, `.sha256`).
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Overall HTTP request timeout for downloading the agent binary payload.
+const BINARY_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// ArcBox Apple Developer Team ID required on macOS self-update binaries.
+#[cfg(any(test, target_os = "macos"))]
+const ARCBOX_TEAM_ID: &str = "422ACSY6Y5";
 
 /// A pushed update that actually carries a download. Wire payloads without a
 /// URL (pre-registry gateways, releases missing this platform's asset) stay
@@ -105,8 +120,14 @@ pub async fn resolve_latest(host_os: &str, host_arch: &str) -> Result<UpdatePayl
         version: String,
     }
 
+    validate_version(host_os).context("validating host_os")?;
+    validate_version(host_arch).context("validating host_arch")?;
+
+    let client = http_client(HTTP_CONNECT_TIMEOUT, METADATA_REQUEST_TIMEOUT)?;
     let latest_url = format!("{CDN_RUNNER_AGENT_BASE}/latest.json");
-    let latest_body = reqwest::get(&latest_url)
+    let latest_body = client
+        .get(&latest_url)
+        .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .with_context(|| format!("fetching {latest_url}"))?
@@ -115,11 +136,14 @@ pub async fn resolve_latest(host_os: &str, host_arch: &str) -> Result<UpdatePayl
         .with_context(|| format!("reading body of {latest_url}"))?;
     let latest: Latest =
         serde_json::from_str(&latest_body).with_context(|| format!("parsing {latest_url}"))?;
+    validate_version(&latest.version).context("validating latest.json version")?;
 
     let asset_name = format!("arcbox-runner-agent-{host_os}-{host_arch}");
     let binary_url = format!("{CDN_RUNNER_AGENT_BASE}/{}/{asset_name}", latest.version);
     let sha_url = format!("{binary_url}.sha256");
-    let sha_body = reqwest::get(&sha_url)
+    let sha_body = client
+        .get(&sha_url)
+        .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .with_context(|| format!("fetching {sha_url}"))?
@@ -141,6 +165,7 @@ pub async fn resolve_latest(host_os: &str, host_arch: &str) -> Result<UpdatePayl
         .strip_prefix('v')
         .unwrap_or(&latest.version)
         .to_owned();
+    validate_version(&expected_version).context("validating normalized expected_version")?;
 
     Ok(UpdatePayload {
         expected_version,
@@ -157,6 +182,7 @@ pub async fn resolve_latest(host_os: &str, host_arch: &str) -> Result<UpdatePayl
 /// replaces the process, so the whole pipeline is testable in-process, and the
 /// exec happens where destructors have already run.
 pub async fn apply(config: &AgentConfig, payload: &UpdatePayload) -> Result<PathBuf> {
+    validate_version(&payload.expected_version)?;
     let managed = managed_binary(config);
     let current = std::env::current_exe().context("resolving the current binary path")?;
     ensure_managed(&current, &managed)?;
@@ -167,7 +193,12 @@ pub async fn apply(config: &AgentConfig, payload: &UpdatePayload) -> Result<Path
         "self-update: downloading"
     );
     let staged = download_verified(config, payload).await?;
-    probe_version(&staged, &payload.expected_version).await?;
+    // Verify the Apple code signature BEFORE running `--version` so an
+    // unsigned or wrong-team binary is never executed or installed.
+    if let Err(err) = verify_and_probe(&staged, &payload.expected_version).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(err);
+    }
 
     // Two same-directory renames, not a copy: the running image keeps its
     // (now unlinked via .prev) inode, and the managed path becomes the new
@@ -187,6 +218,36 @@ pub async fn apply(config: &AgentConfig, payload: &UpdatePayload) -> Result<Path
         .with_context(|| format!("installing new binary at {}", managed.display()))?;
     info!(version = %payload.expected_version, "self-update: binary swapped; re-executing");
     Ok(managed)
+}
+
+async fn verify_and_probe(staged: &Path, expected_version: &str) -> Result<()> {
+    verify_code_signature(staged).await?;
+    probe_version(staged, expected_version).await
+}
+
+/// Validates a target version or platform identifier (`^[A-Za-z0-9._-]+$`),
+/// rejecting empty strings, leading `-` or `.`, and `..` path traversal.
+fn validate_version(version: &str) -> Result<()> {
+    let valid = !version.is_empty()
+        && version.len() <= 128
+        && !version.starts_with('-')
+        && !version.starts_with('.')
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        bail!("invalid target version {version:?}");
+    }
+    Ok(())
+}
+
+fn http_client(connect_timeout: Duration, request_timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .context("building self-update HTTP client")
 }
 
 /// Self-update owns exactly the managed path; refuse anything else.
@@ -210,12 +271,31 @@ fn ensure_managed(current: &Path, managed: &Path) -> Result<()> {
 /// Fetch the binary into `<data_dir>/updates/` and require its SHA-256 to
 /// match the gateway-pinned digest before anything executes or moves it.
 async fn download_verified(config: &AgentConfig, payload: &UpdatePayload) -> Result<PathBuf> {
+    download_verified_with_timeouts(
+        config,
+        payload,
+        HTTP_CONNECT_TIMEOUT,
+        BINARY_DOWNLOAD_TIMEOUT,
+    )
+    .await
+}
+
+async fn download_verified_with_timeouts(
+    config: &AgentConfig,
+    payload: &UpdatePayload,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<PathBuf> {
+    validate_version(&payload.expected_version)?;
     let staging_dir = config.data_dir.join("updates");
     tokio::fs::create_dir_all(&staging_dir)
         .await
         .with_context(|| format!("creating {}", staging_dir.display()))?;
 
-    let response = reqwest::get(&payload.binary_url)
+    let client = http_client(connect_timeout, request_timeout)?;
+    let response = client
+        .get(&payload.binary_url)
+        .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .with_context(|| format!("downloading {}", payload.binary_url))?;
@@ -245,7 +325,61 @@ async fn download_verified(config: &AgentConfig, payload: &UpdatePayload) -> Res
     Ok(staged)
 }
 
-use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "macos")]
+async fn verify_code_signature(binary: &Path) -> Result<()> {
+    let requirement =
+        format!("=anchor apple generic and certificate leaf[subject.OU] = \"{ARCBOX_TEAM_ID}\"");
+    let verify = tokio::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "-R", &requirement, "--"])
+        .arg(binary)
+        .output()
+        .await
+        .with_context(|| format!("running codesign --verify on {}", binary.display()))?;
+    if !verify.status.success() {
+        bail!(
+            "downloaded binary failed macOS code signature verification ({}): {}",
+            verify.status,
+            String::from_utf8_lossy(&verify.stderr).trim(),
+        );
+    }
+
+    let inspect = tokio::process::Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4", "--"])
+        .arg(binary)
+        .output()
+        .await
+        .with_context(|| format!("inspecting code signature of {}", binary.display()))?;
+    if !inspect.status.success() {
+        bail!(
+            "downloaded binary failed codesign metadata inspection ({}): {}",
+            inspect.status,
+            String::from_utf8_lossy(&inspect.stderr).trim(),
+        );
+    }
+    let details = String::from_utf8_lossy(&inspect.stderr);
+    let team = extract_team_identifier(&details);
+    if team != Some(ARCBOX_TEAM_ID) {
+        bail!(
+            "downloaded binary TeamIdentifier {:?} does not match expected {ARCBOX_TEAM_ID}",
+            team
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_async)]
+async fn verify_code_signature(_binary: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn extract_team_identifier(codesign_stderr: &str) -> Option<&str> {
+    codesign_stderr
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TeamIdentifier="))
+        .filter(|team| !team.is_empty() && *team != "not set")
+}
 
 fn hex_digest(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -423,6 +557,85 @@ mod tests {
                 .chain()
                 .any(|c| c.downcast_ref::<UnmanagedBinary>().is_some()),
             "expected UnmanagedBinary, got: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_version_rejects_traversal_separators_and_leading_dash() {
+        for valid in ["0.5.1", "v0.5.1", "0.5.1-rc.1", "1.2.3_arm64"] {
+            validate_version(valid).unwrap_or_else(|e| panic!("rejected valid {valid}: {e}"));
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../evil",
+            "0.5.1/../../evil",
+            r"0.5.1\evil",
+            "-0.5.1",
+            "--version",
+            "0.5..1",
+            "0.5.1 beta",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_version(invalid).is_err(),
+                "accepted invalid version {invalid:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let bad = payload("http://127.0.0.1:1/unused".into(), b"x", "../escape");
+        assert!(download_verified(&config, &bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_enforces_request_timeout_on_stalled_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/stalled", listener.local_addr().unwrap());
+        let _server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let err = download_verified_with_timeouts(
+            &config,
+            &payload(url, b"body", "0.5.1"),
+            Duration::from_millis(100),
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("stalled HTTP transfer must time out");
+        assert!(err.to_string().contains("downloading"), "{err:#}");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn verify_code_signature_rejects_unsigned_and_wrong_team_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let unsigned = dir.path().join("unsigned-agent");
+        std::fs::write(&unsigned, b"#!/bin/sh\necho arcbox-runner-agent 0.5.1\n").unwrap();
+        std::fs::set_permissions(&unsigned, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            verify_code_signature(&unsigned).await.is_err(),
+            "unsigned script must fail macOS code signature verification"
+        );
+        assert!(
+            verify_code_signature(Path::new("/bin/ls")).await.is_err(),
+            "Apple-signed system binary without Team ID 422ACSY6Y5 must be rejected"
+        );
+        assert_eq!(
+            extract_team_identifier("Identifier=foo\nTeamIdentifier=422ACSY6Y5\n"),
+            Some(ARCBOX_TEAM_ID)
+        );
+        assert_eq!(
+            extract_team_identifier("Identifier=com.apple.ls\nTeamIdentifier=not set\n"),
+            None
         );
     }
 }

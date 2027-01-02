@@ -153,22 +153,44 @@ unsafe extern "C" {
     pub fn abx_vm_can_pause(vm_box: *mut c_void) -> bool;
     pub fn abx_vm_can_resume(vm_box: *mut c_void) -> bool;
     pub fn abx_vm_request_stop(vm_box: *mut c_void, error_out: *mut *mut c_char) -> bool;
-    pub fn abx_vm_start(vm_box: *mut c_void, ctx: *mut c_void, cb: StateCb);
-    pub fn abx_vm_stop(vm_box: *mut c_void, ctx: *mut c_void, cb: StateCb);
-    pub fn abx_vm_pause(vm_box: *mut c_void, ctx: *mut c_void, cb: StateCb);
-    pub fn abx_vm_resume(vm_box: *mut c_void, ctx: *mut c_void, cb: StateCb);
+    pub fn abx_vm_start(
+        vm_box: *mut c_void,
+        actual_state_out: *mut i64,
+        ctx: *mut c_void,
+        cb: StateCb,
+    ) -> bool;
+    pub fn abx_vm_stop(
+        vm_box: *mut c_void,
+        actual_state_out: *mut i64,
+        ctx: *mut c_void,
+        cb: StateCb,
+    ) -> bool;
+    pub fn abx_vm_pause(
+        vm_box: *mut c_void,
+        actual_state_out: *mut i64,
+        ctx: *mut c_void,
+        cb: StateCb,
+    ) -> bool;
+    pub fn abx_vm_resume(
+        vm_box: *mut c_void,
+        actual_state_out: *mut i64,
+        ctx: *mut c_void,
+        cb: StateCb,
+    ) -> bool;
     pub fn abx_vm_save_state(
         vm_box: *mut c_void,
         path: *const c_char,
+        actual_state_out: *mut i64,
         ctx: *mut c_void,
         cb: StateCb,
-    );
+    ) -> bool;
     pub fn abx_vm_restore_state(
         vm_box: *mut c_void,
         path: *const c_char,
+        actual_state_out: *mut i64,
         ctx: *mut c_void,
         cb: StateCb,
-    );
+    ) -> bool;
     pub fn abx_vm_socket_device_count(vm_box: *mut c_void) -> u64;
     pub fn abx_vm_socket_device_at(vm_box: *mut c_void, index: u64) -> *mut c_void;
     pub fn abx_vm_balloon_count(vm_box: *mut c_void) -> u64;

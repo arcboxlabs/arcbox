@@ -28,6 +28,9 @@ pub struct FsConfig {
     pub queue_size: u16,
     /// Shared directory path on host.
     pub shared_dir: String,
+    /// Whether this device exposes a DAX shared-memory window and should
+    /// advertise `FUSE_MAP_ALIGNMENT` during `FUSE_INIT`.
+    pub dax: bool,
 }
 
 impl Default for FsConfig {
@@ -37,6 +40,7 @@ impl Default for FsConfig {
             num_queues: 1,
             queue_size: 1024,
             shared_dir: String::new(),
+            dax: false,
         }
     }
 }
@@ -57,8 +61,9 @@ pub struct VirtioFs {
     request_queues: Vec<VirtQueue>,
     /// Whether the device is activated.
     activated: bool,
-    /// Last processed avail index for request queue 1 (guest-memory path).
-    last_avail_idx_q1: u16,
+    /// Per-queue last processed avail index (indexed by `queue_idx`, `0..=num_queues`).
+    /// `None` seeds from `queue.used_idx()` on first access (including after restore).
+    last_avail_idx: Vec<Option<u16>>,
 }
 
 impl VirtioFs {
@@ -76,30 +81,32 @@ impl VirtioFs {
     /// Creates a new filesystem device.
     #[must_use]
     pub fn new(config: FsConfig) -> Self {
+        let dax = config.dax;
         Self {
             config,
-            features: Self::FEATURE_VERSION_1,
+            features: Self::FEATURE_VERSION_1 | arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX,
             acked_features: 0,
-            session: FuseSession::new(),
+            session: FuseSession::with_dax(dax),
             handler: None,
             request_queues: Vec::new(),
             activated: false,
-            last_avail_idx_q1: 0,
+            last_avail_idx: Vec::new(),
         }
     }
 
     /// Creates a new filesystem device with a request handler.
     #[must_use]
     pub fn with_handler(config: FsConfig, handler: Arc<dyn FuseRequestHandler>) -> Self {
+        let dax = config.dax;
         Self {
             config,
-            features: Self::FEATURE_VERSION_1,
+            features: Self::FEATURE_VERSION_1 | arcbox_virtio_core::queue::VIRTIO_F_EVENT_IDX,
             acked_features: 0,
-            session: FuseSession::new(),
+            session: FuseSession::with_dax(dax),
             handler: Some(handler),
             request_queues: Vec::new(),
             activated: false,
-            last_avail_idx_q1: 0,
+            last_avail_idx: Vec::new(),
         }
     }
 
@@ -148,6 +155,12 @@ impl VirtioFs {
     #[must_use]
     pub const fn queue_size(&self) -> u16 {
         self.config.queue_size
+    }
+
+    /// Returns whether DAX is enabled for this device.
+    #[must_use]
+    pub const fn dax(&self) -> bool {
+        self.config.dax
     }
 
     /// Processes a FUSE request and returns the response.

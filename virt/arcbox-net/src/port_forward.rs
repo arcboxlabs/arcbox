@@ -58,10 +58,21 @@ pub enum Protocol {
 
 /// Active forwarder state.
 struct ActiveForwarder {
+    /// Guest destination address for rule equality checks during refresh.
+    guest_addr: SocketAddr,
     /// Shutdown signal sender.
     shutdown_tx: mpsc::Sender<()>,
     /// Task handle.
     handle: JoinHandle<()>,
+}
+
+/// Result of differentially reconciling a [`PortForwarder`] against a desired rule set.
+#[derive(Debug, Default)]
+pub struct PortForwardReconcileResult {
+    /// Rules that currently have live listeners after reconciliation.
+    pub active_rules: Vec<PortForwardRule>,
+    /// Rules that failed to bind during this reconcile, paired with their OS bind error.
+    pub failed_rules: Vec<(PortForwardRule, std::io::Error)>,
 }
 
 /// Port forwarding manager.
@@ -158,8 +169,98 @@ impl PortForwarder {
         tracing::info!("Port forwarder stopped");
     }
 
+    /// Reconciles active listeners against `desired`, preserving healthy unchanged
+    /// listeners, removing obsolete or exited ones, and isolating bind errors per rule.
+    ///
+    /// Rules for which `should_skip` returns `true` are left unbound without
+    /// attempting a bind syscall (for caller-managed retry backoff).
+    pub async fn reconcile_rules(
+        &mut self,
+        desired: Vec<PortForwardRule>,
+        mut should_skip: impl FnMut(&PortForwardRule) -> bool,
+    ) -> PortForwardReconcileResult {
+        let mut planned = Vec::with_capacity(desired.len());
+        for rule in desired {
+            if !planned.contains(&rule) {
+                planned.push(rule);
+            }
+        }
+
+        // Remove active listeners that are obsolete, target a different guest port,
+        // or whose task has exited (preventing stale key collisions on rebind).
+        {
+            let mut active = self.active.write().await;
+            let to_remove: Vec<_> = active
+                .iter()
+                .filter(|((host_addr, protocol), entry)| {
+                    entry.handle.is_finished()
+                        || !planned.iter().any(|rule| {
+                            rule.host_addr == *host_addr
+                                && rule.protocol == *protocol
+                                && rule.guest_addr == entry.guest_addr
+                        })
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in to_remove {
+                let Some(forwarder) = active.get_mut(&key) else {
+                    continue;
+                };
+                let _ = forwarder.shutdown_tx.try_send(());
+                forwarder.handle.abort();
+                // Keep the authoritative entry until the task has actually
+                // dropped its bound socket. Cancellation leaves it retryable.
+                let _ = (&mut forwarder.handle).await;
+                active.remove(&key);
+                tracing::debug!("Stopped forwarder for {:?}", key);
+            }
+        }
+
+        let mut result = PortForwardReconcileResult::default();
+        for rule in &planned {
+            let key = (rule.host_addr, rule.protocol);
+            let already_live = {
+                let active = self.active.read().await;
+                active.get(&key).is_some_and(|entry| {
+                    entry.guest_addr == rule.guest_addr && !entry.handle.is_finished()
+                })
+            };
+            if already_live {
+                result.active_rules.push(rule.clone());
+                continue;
+            }
+            if should_skip(rule) {
+                continue;
+            }
+            match self.bind_forwarder(rule.clone()).await {
+                Ok(()) => result.active_rules.push(rule.clone()),
+                Err(io_err) => result.failed_rules.push((rule.clone(), io_err)),
+            }
+        }
+
+        self.rules = planned;
+        self.running =
+            result.failed_rules.is_empty() && result.active_rules.len() == self.rules.len();
+        result
+    }
+
+    /// Returns `(host_port, protocol)` pairs for currently active listeners.
+    pub async fn bound_ports(&self) -> Vec<(u16, Protocol)> {
+        self.active
+            .read()
+            .await
+            .keys()
+            .map(|(addr, proto)| (addr.port(), *proto))
+            .collect()
+    }
+
     /// Starts a single forwarder for a rule.
     async fn start_forwarder(&self, rule: PortForwardRule) -> Result<()> {
+        self.bind_forwarder(rule).await.map_err(NetError::io)
+    }
+
+    /// Binds a single forwarder rule, preserving the raw `std::io::ErrorKind`.
+    async fn bind_forwarder(&self, rule: PortForwardRule) -> std::io::Result<()> {
         let key = (rule.host_addr, rule.protocol);
 
         // Hold the authority lock through bind. Cancellation before bind
@@ -167,10 +268,13 @@ impl PortForwarder {
         // before the handle is recorded.
         let mut active_guard = self.active.write().await;
         if active_guard.contains_key(&key) {
-            return Err(NetError::PortForward(format!(
-                "listener already exists on {}/{:?}",
-                rule.host_addr, rule.protocol
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!(
+                    "listener already exists on {}/{:?}",
+                    rule.host_addr, rule.protocol
+                ),
+            ));
         }
 
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
@@ -178,10 +282,10 @@ impl PortForwarder {
         let handle = match rule.protocol {
             Protocol::Tcp => {
                 let listener = TcpListener::bind(rule.host_addr).await.map_err(|e| {
-                    NetError::io(std::io::Error::new(
+                    std::io::Error::new(
                         e.kind(),
                         format!("failed to bind {}: {}", rule.host_addr, e),
-                    ))
+                    )
                 })?;
 
                 tracing::info!(
@@ -194,10 +298,10 @@ impl PortForwarder {
             }
             Protocol::Udp => {
                 let socket = UdpSocket::bind(rule.host_addr).await.map_err(|e| {
-                    NetError::io(std::io::Error::new(
+                    std::io::Error::new(
                         e.kind(),
                         format!("failed to bind {}: {}", rule.host_addr, e),
-                    ))
+                    )
                 })?;
 
                 tracing::info!(
@@ -213,6 +317,7 @@ impl PortForwarder {
         active_guard.insert(
             key,
             ActiveForwarder {
+                guest_addr: rule.guest_addr,
                 shutdown_tx,
                 handle,
             },
@@ -537,5 +642,100 @@ mod tests {
         forwarder.stop().await;
 
         std::net::TcpListener::bind(host).expect("stop must release the socket before returning");
+    }
+
+    #[tokio::test]
+    async fn reconcile_rules_preserves_healthy_listeners_when_sibling_conflicts() {
+        let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let free_probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let free_addr = free_probe.local_addr().unwrap();
+        drop(free_probe);
+
+        let guest = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+        let busy_rule = PortForwardRule::tcp(occupied_addr, guest);
+        let free_rule = PortForwardRule::tcp(free_addr, guest);
+
+        let mut forwarder = PortForwarder::new();
+        let first = forwarder
+            .reconcile_rules(vec![busy_rule.clone(), free_rule.clone()], |_| false)
+            .await;
+        assert_eq!(first.active_rules, vec![free_rule.clone()]);
+        assert_eq!(first.failed_rules.len(), 1);
+        assert_eq!(first.failed_rules[0].0, busy_rule);
+        assert_eq!(
+            first.failed_rules[0].1.kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+
+        // Remember the healthy task's identity via shutdown_tx channel pointer.
+        let before_tx = forwarder.active.read().await[&(free_addr, Protocol::Tcp)]
+            .shutdown_tx
+            .clone();
+
+        // A second reconcile while the sibling is skipped must not disturb the healthy listener.
+        let second = forwarder
+            .reconcile_rules(vec![busy_rule.clone(), free_rule.clone()], |r| {
+                r == &busy_rule
+            })
+            .await;
+        assert_eq!(second.active_rules, vec![free_rule.clone()]);
+        assert!(second.failed_rules.is_empty());
+        assert!(
+            forwarder.active.read().await[&(free_addr, Protocol::Tcp)]
+                .shutdown_tx
+                .same_channel(&before_tx),
+            "healthy listener must not be torn down and rebound"
+        );
+
+        // Once the external conflict clears, reconciling binds the missing rule only.
+        drop(occupied);
+        let third = forwarder
+            .reconcile_rules(vec![busy_rule.clone(), free_rule.clone()], |_| false)
+            .await;
+        assert_eq!(third.active_rules, vec![busy_rule, free_rule]);
+        assert!(third.failed_rules.is_empty());
+        assert!(
+            forwarder.active.read().await[&(free_addr, Protocol::Tcp)]
+                .shutdown_tx
+                .same_channel(&before_tx)
+        );
+        forwarder.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rules_replaces_dead_listener_without_collision() {
+        let mut forwarder = PortForwarder::new();
+        let host = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let guest = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+        let rule = PortForwardRule::tcp(host, guest);
+
+        let first = forwarder
+            .reconcile_rules(vec![rule.clone()], |_| false)
+            .await;
+        assert_eq!(first.active_rules.len(), 1);
+        assert!(first.failed_rules.is_empty());
+
+        {
+            let mut active = forwarder.active.write().await;
+            let entry = active.values_mut().next().unwrap();
+            entry.handle.abort();
+            entry.shutdown_tx.closed().await;
+        }
+
+        let second = forwarder
+            .reconcile_rules(vec![rule.clone()], |_| false)
+            .await;
+        assert_eq!(second.active_rules, vec![rule]);
+        assert!(second.failed_rules.is_empty());
+        assert!(
+            forwarder
+                .active
+                .read()
+                .await
+                .values()
+                .all(|entry| !entry.handle.is_finished())
+        );
+        forwarder.stop().await;
     }
 }

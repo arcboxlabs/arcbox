@@ -18,11 +18,12 @@ mod sidecar;
 mod write;
 
 use std::ffi::{OsStr, OsString};
+use std::fs::{Metadata, OpenOptions};
 use std::io;
 use std::ops::Deref;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::FileExt as _;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nfs3_server::nfs3_types::nfs3::{fattr3, filename3, nfspath3, nfsstat3};
@@ -46,6 +47,7 @@ pub struct MachineRoot {
 
 pub struct State {
     root: PathBuf,
+    arcbox_dev: Option<u64>,
     ids: Mutex<IdTable>,
     images: Mutex<Images>,
     map: IdMap,
@@ -68,14 +70,93 @@ impl MachineRoot {
     /// With the attribute store's split chosen, for a filesystem that is
     /// not a machine's btrfs.
     fn with_store(root: PathBuf, map: IdMap, store: Store) -> Self {
+        let arcbox_dev = std::fs::metadata(&root)
+            .ok()
+            .zip(std::fs::metadata(root.join("arcbox")).ok())
+            .and_then(|(root_meta, arcbox_meta)| {
+                (arcbox_meta.dev() != root_meta.dev()).then_some(arcbox_meta.dev())
+            });
         Self {
             state: Arc::new(State {
                 root,
+                arcbox_dev,
                 ids: Mutex::new(IdTable::new()),
                 images: Mutex::new(Images::default()),
                 map,
                 store,
             }),
+        }
+    }
+
+    fn is_arcbox_target(&self, path: &Path, meta: &Metadata) -> bool {
+        let arcbox_root = self.root.join("arcbox");
+        if path == arcbox_root || path.starts_with(&arcbox_root) {
+            return true;
+        }
+        if self.arcbox_dev.is_some_and(|dev| meta.dev() == dev) {
+            return true;
+        }
+        if !meta.file_type().is_symlink()
+            && let (Ok(canon_path), Ok(canon_arcbox)) = (
+                std::fs::canonicalize(path),
+                std::fs::canonicalize(&arcbox_root),
+            )
+            && (canon_path == canon_arcbox || canon_path.starts_with(&canon_arcbox))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Verify every component from `self.root` down to `dir` is a real
+    /// non-symlink directory outside `/arcbox`.
+    pub(super) fn check_dir_no_symlinks(&self, dir: &Path) -> io::Result<()> {
+        let rel = dir
+            .strip_prefix(&self.root)
+            .map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?;
+        let mut cur = self.root.clone();
+        let root_meta = std::fs::symlink_metadata(&cur)?;
+        if !root_meta.file_type().is_dir() || root_meta.file_type().is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        for comp in rel.components() {
+            cur.push(comp);
+            let meta = std::fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            if self.is_arcbox_target(&cur, &meta) {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify `path`'s ancestor directories contain no symlinks and inspect
+    /// the leaf without following symlinks, hiding `/arcbox` aliases.
+    pub(super) fn check_entry_path(
+        &self,
+        path: &Path,
+        allow_symlink_leaf: bool,
+    ) -> io::Result<Option<Metadata>> {
+        if path != self.root {
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            self.check_dir_no_symlinks(parent)?;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if self.is_arcbox_target(path, &meta) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                if !allow_symlink_leaf && meta.file_type().is_symlink() {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(Some(meta))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -128,9 +209,9 @@ fn is_hidden(dirid: u64, name: &OsStr) -> bool {
                 .any(|hidden| OsStr::new(hidden) == name))
 }
 
-/// A name nothing may be created under: the side store is the export's.
-fn reserved(name: &OsStr) -> Result<(), nfsstat3> {
-    if name == SIDE_STORE_DIR {
+/// A name nothing may be created under: the side store and hidden root shares.
+fn reserved(dirid: u64, name: &OsStr) -> Result<(), nfsstat3> {
+    if is_hidden(dirid, name) {
         return Err(nfsstat3::NFS3ERR_ACCES);
     }
     Ok(())
@@ -183,6 +264,7 @@ pub struct Listing {
 }
 
 impl ReadDirPlusIterator<FileHandleU64> for Listing {
+    #[allow(clippy::unused_async_trait_impl)]
     async fn next(&mut self) -> NextResult<DirEntryPlus<FileHandleU64>> {
         self.entries.next().map_or(NextResult::Eof, NextResult::Ok)
     }
@@ -215,9 +297,17 @@ impl NfsReadFileSystem for MachineRoot {
         let name = component(filename)?;
         let path = self.child_path(dirid, &name)?;
         if is_sidecar_name(&name) {
+            let fs = self.clone();
+            let dir_path = self.path_of(dirid)?;
+            blocking(move || fs.check_dir_no_symlinks(&dir_path)).await?;
             return self.lookup_sidecar(dirid, &name, &path).await;
         }
-        blocking(move || std::fs::symlink_metadata(&path)).await?;
+        let fs = self.clone();
+        blocking(move || {
+            fs.check_entry_path(&path, true)?
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+        })
+        .await?;
         Ok(self.handle_for(dirid, &name))
     }
 
@@ -228,7 +318,12 @@ impl NfsReadFileSystem for MachineRoot {
         }
         let path = self.path_of(id)?;
         let map = self.map;
-        let meta = blocking(move || std::fs::symlink_metadata(&path)).await?;
+        let fs = self.clone();
+        let meta = blocking(move || {
+            fs.check_entry_path(&path, true)?
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+        })
+        .await?;
         Ok(fattr3_from_metadata(id, &meta, map))
     }
 
@@ -243,8 +338,14 @@ impl NfsReadFileSystem for MachineRoot {
             return self.read_sidecar(&sidecar, offset, count).await;
         }
         let path = self.path_of(id)?;
+        let fs = self.clone();
         blocking(move || {
-            let file = std::fs::File::open(&path)?;
+            fs.check_entry_path(&path, false)?
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
             let len = file.metadata()?.len();
             let available = len.saturating_sub(offset).min(u64::from(count));
             let mut buf = vec![
@@ -274,12 +375,19 @@ impl NfsReadFileSystem for MachineRoot {
     ) -> Result<impl ReadDirPlusIterator<Self::Handle>, nfsstat3> {
         let dirid = dirid.as_u64();
         let dir = self.path_of(dirid)?;
+        let fs = self.clone();
         let entries = blocking(move || {
+            fs.check_dir_no_symlinks(&dir)?;
             let mut out = Vec::new();
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
                 // `DirEntry::metadata` does not follow symlinks.
-                out.push((entry.file_name(), entry.metadata()?));
+                let meta = entry.metadata()?;
+                let name = entry.file_name();
+                if fs.is_arcbox_target(&dir.join(&name), &meta) {
+                    continue;
+                }
+                out.push((name, meta));
             }
             Ok(out)
         })
@@ -315,7 +423,13 @@ impl NfsReadFileSystem for MachineRoot {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
         let path = self.path_of(id)?;
-        let target = blocking(move || std::fs::read_link(&path)).await?;
+        let fs = self.clone();
+        let target = blocking(move || {
+            fs.check_entry_path(&path, true)?
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+            std::fs::read_link(&path)
+        })
+        .await?;
         Ok(nfspath3::from(target.into_os_string().into_vec()))
     }
 }
@@ -345,10 +459,14 @@ mod tests {
         assert!(!is_hidden(ROOT + 1, OsStr::new("arcbox")));
         assert!(is_hidden(ROOT + 1, OsStr::new(SIDE_STORE_DIR)));
         assert_eq!(
-            reserved(OsStr::new(SIDE_STORE_DIR)),
+            reserved(ROOT + 1, OsStr::new(SIDE_STORE_DIR)),
             Err(nfsstat3::NFS3ERR_ACCES)
         );
-        assert_eq!(reserved(OsStr::new("arcbox")), Ok(()));
+        assert_eq!(
+            reserved(ROOT, OsStr::new("arcbox")),
+            Err(nfsstat3::NFS3ERR_ACCES)
+        );
+        assert_eq!(reserved(ROOT + 1, OsStr::new("arcbox")), Ok(()));
     }
 
     #[tokio::test]

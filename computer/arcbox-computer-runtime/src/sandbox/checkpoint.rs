@@ -164,6 +164,7 @@ impl ComputerManager {
         // (create_dir_all / copy / remove_dir_all) — validate it too, or a
         // `../` id would traverse out of the snapshots directory.
         super::validate_id("snapshot id", &request.snapshot_id)?;
+        arcbox_snapshot::validate_snapshot_id(&request.snapshot_id)?;
 
         // Phase clocks for the completion log: restore latency is a product
         // metric (CORE-75) and the breakdown is what makes a regression
@@ -178,7 +179,7 @@ impl ComputerManager {
 
         // Resolve read-only prerequisites before claiming durable ownership.
         // Once the intent exists, every failure goes through rollback.
-        let snap_meta = self.snapshots.find_by_id(&request.snapshot_id)?;
+        let snap_meta = self.snapshots.restore(&request.snapshot_id)?;
         // A pause checkpoint pairs with its sandbox's retained disk overlay;
         // cloning it with a fresh overlay would silently discard that disk
         // state. Resume is the only consumer (CORE-21).
@@ -222,6 +223,48 @@ impl ComputerManager {
         }
         restore_spec.vcpus = geometry.vcpus;
         restore_spec.memory_mib = geometry.memory_mib;
+        let origin_network = self
+            .records
+            .load(&snap_meta.vm_id)
+            .ok()
+            .flatten()
+            .map(|origin| origin.effective_spec.network);
+        let is_host_location = matches!(
+            self.services.placement.location,
+            crate::environment::RunLocation::Host
+        );
+        // Host drivers (VZ and HV) cannot drop or add NICs across a restore:
+        // a networked checkpoint must be restored with a fresh NIC even when
+        // the caller omits `network_override` (e.g. `abctl sandbox restore`).
+        // Fall back to `snap_meta.net_invariant` when the origin sandbox record
+        // has already been removed.
+        let snapshot_networked = origin_network
+            .as_ref()
+            .map_or(snap_meta.net_invariant, |net| net.mode != "none");
+        let allocate_network = request.network_override || (is_host_location && snapshot_networked);
+
+        if matches!(request.origin, RestoreOrigin::Restore) {
+            if allocate_network {
+                if restore_spec.network == ComputerNetworkSpec::default()
+                    && let Some(origin_net) = origin_network
+                {
+                    restore_spec.network = origin_net;
+                }
+                restore_spec.network.mode = "tap".into();
+            } else {
+                restore_spec.network = ComputerNetworkSpec {
+                    mode: "none".into(),
+                    ..Default::default()
+                };
+            }
+        } else if restore_spec.network.mode.is_empty() || restore_spec.network.mode == "enabled" {
+            restore_spec.network.mode = if allocate_network {
+                "tap".into()
+            } else {
+                "none".into()
+            };
+        }
+        restore_spec.network.validate()?;
 
         // Claim the id atomically so a concurrent restore/create of the same
         // id fails fast with AlreadyExists instead of both proceeding to set up
@@ -259,6 +302,7 @@ impl ComputerManager {
             idle_timeout_seconds: record.effective_spec.idle_timeout_seconds,
             on_idle: record.effective_spec.on_idle,
         };
+        let egress_policy = record.effective_spec.network.egress_policy();
         {
             let mut computer = reservation.runtime().lock().unwrap();
             computer.record_generation = Some(generation);
@@ -273,7 +317,7 @@ impl ComputerManager {
 
         // Reserve network metadata, journal it, then materialize the TAP. This
         // mirrors Create so an agent crash never leaves an unowned interface.
-        let lease = if request.network_override {
+        let lease = if allocate_network {
             match self
                 .services
                 .network
@@ -297,10 +341,7 @@ impl ComputerManager {
         } else {
             None
         };
-        let ip_address = lease
-            .as_ref()
-            .map(|lease| lease.ip.to_string())
-            .unwrap_or_default();
+        let ip_address = lease.as_ref().map_or_default(|lease| lease.ip.to_string());
         // Every journal this restore writes records the lease the way the
         // `activate` below attaches it: from the snapshot's own flag, never
         // from a constant. One binding so the two cannot drift.
@@ -322,6 +363,9 @@ impl ComputerManager {
                 None,
             )?;
             super::reconcile::write_state_record(&vm_dir, &cleanup_record)?;
+            self.services
+                .prepare_egress(&new_id, lease.as_ref(), &egress_policy)
+                .await?;
             if let Some(lease) = &lease {
                 // The restored guest keeps the addressing its snapshot baked:
                 // invariant snapshots pair with an invariant TAP (host-side
@@ -334,6 +378,9 @@ impl ComputerManager {
                         .await?,
                 );
             }
+            self.services
+                .apply_egress(&new_id, lease.as_ref(), nic.as_ref(), &egress_policy)
+                .await?;
             Ok::<_, ComputerError>(())
         }
         .await;
@@ -343,6 +390,9 @@ impl ComputerManager {
             // same shape a create's pre-actor setup failure takes.
             let abort = self.records.abort_provision(&new_id, generation);
             let mut unwound = Vec::new();
+            if let Err(egress_error) = self.services.remove_egress(&new_id).await {
+                unwound.push(format!("egress: {egress_error}"));
+            }
             if let Some(reserved) = lease
                 && let Err(release_error) = self.services.network.release(reserved).await
             {
@@ -427,8 +477,7 @@ impl ComputerManager {
                 snapshot_dir: s
                     .vmstate_path
                     .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|p| p.to_string_lossy().into_owned()),
                 created_at: s.created_at.to_rfc3339(),
             })
             .collect())
@@ -446,6 +495,7 @@ impl ComputerManager {
     /// only recovery path, since `list_checkpoints` hides it and
     /// `delete_template` answers `TemplateNotFound`.
     pub async fn delete_checkpoint(&self, snapshot_id: &str) -> Result<()> {
+        arcbox_snapshot::validate_snapshot_id(snapshot_id)?;
         let meta = self.snapshots.find_by_id(snapshot_id)?;
         if meta.name.as_deref() == Some(super::pause::PAUSE_SNAPSHOT_NAME) {
             return Err(ComputerError::WrongState {

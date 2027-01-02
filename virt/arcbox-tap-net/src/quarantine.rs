@@ -42,12 +42,21 @@ impl TapNetwork {
                 .insert(u32::from(alloc.ip_address));
         }
 
+        self.vm_taps.lock().unwrap().remove(sandbox_id);
+        let egress_result = self.clear_tap_egress_policy(&alloc.tap_name);
+
         // Translation state does not die with the device; remove it first
         // (tolerant of absence, so legacy TAPs are a no-op).
         #[cfg(target_os = "linux")]
-        self.deactivate_translation(alloc)?;
+        let translation_result = self.deactivate_translation(alloc);
         #[cfg(target_os = "linux")]
-        tap::destroy_checked(&alloc.tap_name)?;
+        let tap_result = tap::destroy_checked(&alloc.tap_name);
+        egress_result?;
+        #[cfg(target_os = "linux")]
+        {
+            translation_result?;
+            tap_result?;
+        }
         debug!(
             sandbox_id,
             tap = %alloc.tap_name,

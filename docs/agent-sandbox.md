@@ -1,8 +1,6 @@
 # Coding agents in a sandbox
 
-`abctl claude` opens Claude Code inside a dedicated ArcBox sandbox (a
-Firecracker microVM). The agent runs with its permission prompts switched off,
-because the microVM — not the prompt — is the isolation boundary.
+`abctl claude` opens Claude Code inside a dedicated ArcBox sandbox (a host microVM by default on HV/VZ, or a Firecracker microVM when nested). The agent runs with its permission prompts switched off, because the microVM — not the prompt — is the isolation boundary.
 
 ```console
 $ export ANTHROPIC_API_KEY=sk-...
@@ -14,9 +12,22 @@ and start in about a second.
 
 ## Requirements
 
-Sandboxes need nested virtualization: the VZ backend on Apple Silicon M3 or
-newer with macOS 15+. Elsewhere every sandbox RPC fails with
-`FAILED_PRECONDITION`. See [sandbox-api.md](sandbox-api.md).
+Host sandboxes run on any Apple Silicon Mac with hardware virtualization (HV default, or VZ). Nested Firecracker sandboxes require VZ on Apple Silicon M3 or newer with macOS 15+. See [sandbox-api.md](sandbox-api.md).
+
+## Outbound network policy
+
+Sandboxes default to `SandboxRestricted` egress ([ADR 0014](adr/0014-sandbox-egress-policy-model.md)): public Internet access (such as `api.anthropic.com` and package registries) and gateway DHCP/DNS are enabled, while macOS host loopback services (`10.0.2.1`) and private/local networks are blocked.
+
+Override egress when creating a new sandbox:
+
+```console
+$ abctl claude --allow-host-port 11434           # allow one host loopback port (repeatable)
+$ abctl claude --allow-host                      # allow all host loopback ports
+$ abctl claude --allow-local-network             # allow RFC 1918 / RFC 6598 / ULA LAN ranges
+$ abctl claude --network none                    # disable networking (cannot combine with --allow-*)
+```
+
+Egress flags apply only when creating a new sandbox and are rejected if an existing sandbox with the same `--id` is being reused. The same `--network`, `--allow-host-port`, `--allow-host`, and `--allow-local-network` flags are supported on `abctl sandbox create` and `abctl sandbox template build`.
 
 ## Getting code in and out
 

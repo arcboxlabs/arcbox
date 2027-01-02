@@ -40,18 +40,29 @@ pub async fn machine_count() -> Result<usize> {
 }
 
 fn parse_mount(mount: &str) -> Result<DirectoryMount> {
-    let mut parts = mount.splitn(2, ':');
-    let host = parts.next().unwrap_or_default().trim();
-    let guest = parts.next().unwrap_or_default().trim();
+    let parts: Vec<&str> = mount.split(':').collect();
+    let (host, guest, readonly) = match parts.as_slice() {
+        [host, guest] => (host.trim(), guest.trim(), false),
+        [host, guest, mode] => {
+            let readonly = match mode.trim() {
+                "ro" => true,
+                "rw" => false,
+                "" => bail!("Invalid mount '{mount}', expected host_path:guest_path[:ro|rw]"),
+                other => bail!("Invalid mount mode '{other}' in '{mount}', expected 'ro' or 'rw'"),
+            };
+            (host.trim(), guest.trim(), readonly)
+        }
+        _ => bail!("Invalid mount '{mount}', expected host_path:guest_path[:ro|rw]"),
+    };
 
     if host.is_empty() || guest.is_empty() {
-        anyhow::bail!("Invalid mount '{}', expected host_path:guest_path", mount);
+        bail!("Invalid mount '{mount}', expected host_path:guest_path[:ro|rw]");
     }
 
     Ok(DirectoryMount {
         host_path: host.to_string(),
         guest_path: guest.to_string(),
-        readonly: false,
+        readonly,
         ..Default::default()
     })
 }
@@ -124,7 +135,7 @@ pub struct CreateArgs {
     /// Distribution version
     #[arg(long, name = "distro-version")]
     pub distro_version: Option<String>,
-    /// Directory mounts (host:guest)
+    /// Directory mounts (host:guest[:ro|rw])
     #[arg(short, long)]
     pub mount: Vec<String>,
     /// Custom kernel path (for advanced users / testing)
@@ -821,5 +832,55 @@ mod tests {
             crate::error::render(&error, true)
                 .contains("exec stream closed without a terminal status frame")
         );
+    }
+
+    #[test]
+    fn parse_mount_supports_default_rw_and_explicit_ro_rw_modes() {
+        let default_rw = parse_mount("/Users/alice/work:/mnt/work").unwrap();
+        assert_eq!(default_rw.host_path, "/Users/alice/work");
+        assert_eq!(default_rw.guest_path, "/mnt/work");
+        assert!(!default_rw.readonly);
+
+        let explicit_ro = parse_mount("/Users/alice/work:/mnt/work:ro").unwrap();
+        assert_eq!(explicit_ro.host_path, "/Users/alice/work");
+        assert_eq!(explicit_ro.guest_path, "/mnt/work");
+        assert!(explicit_ro.readonly);
+
+        let explicit_rw = parse_mount(" /Users/alice/work : /mnt/work : rw ").unwrap();
+        assert_eq!(explicit_rw.host_path, "/Users/alice/work");
+        assert_eq!(explicit_rw.guest_path, "/mnt/work");
+        assert!(!explicit_rw.readonly);
+    }
+
+    #[test]
+    fn parse_mount_rejects_invalid_modes_and_empty_paths() {
+        for bad_mode in [
+            "/host:/guest:foo",
+            "/host:/guest:RO",
+            "/host:/guest:readonly",
+        ] {
+            let err = parse_mount(bad_mode).unwrap_err().to_string();
+            assert!(
+                err.contains("Invalid mount mode"),
+                "unexpected error for {bad_mode}: {err}"
+            );
+        }
+
+        for malformed in [
+            "",
+            "/host-only",
+            ":/guest",
+            "/host:",
+            ":/guest:ro",
+            "/host::ro",
+            "/host:/guest:",
+            "/host:/guest:ro:extra",
+        ] {
+            let err = parse_mount(malformed).unwrap_err().to_string();
+            assert!(
+                err.contains("Invalid mount"),
+                "unexpected error for {malformed}: {err}"
+            );
+        }
     }
 }

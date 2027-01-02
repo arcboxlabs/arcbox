@@ -70,6 +70,10 @@ from memory. Every new file is added to the index below.
 
 ### Decisions
 
+- [0015 — Every host-exclusive guest vsock listener enforces `VMADDR_CID_HOST` via `accept_host_only`](adr/0015-host-only-vsock.md) (2027-01-01)
+- [0014 — Sandbox outbound traffic defaults to `EgressPolicy::SandboxRestricted` with explicit opt-in switches across VZ, HV, and nested Firecracker](adr/0014-sandbox-egress-policy-model.md) (2027-01-01)
+- [0013 — Guest VirtioFS shares are tiered by `GuestShareRole`, with isolated `share/system` and read-only `share/agent` roots and decomposed `/private`](adr/0013-guest-share-role-model.md) (2027-01-01)
+- [0012 — HV block I/O runs off vCPU execution threads](adr/0012-hv-block-io-runs-off-vcpu-threads.md) (proposed, 2027-01-01)
 - [0011 — Sandboxes run on the host, one VM each, with checkpoints in v1](adr/0011-sandboxes-run-on-the-host.md) (2026-11-01; supersedes the sandbox rows of `architecture/vm-stack-redesign.md`)
 - [0010 — vhost-user back-ends use ArcBox's own protocol layer, kqueue loop and `SplitQueue`](adr/0010-vhost-user-protocol-layer-is-arcbox-own.md) (2026-11-02)
 - [0009 — Host work must drain before machine teardown](adr/0009-host-work-drains-before-machine-teardown.md) (2026-10-09; supersedes ADR 0003 decision 5)
@@ -128,6 +132,13 @@ from memory. Every new file is added to the index below.
 
 ### Logs
 
+- [2027-01-02 — Host-network reconciler fault isolation, HV VirtioFS DAX SPTM safety, and HV memory reclaim & `1.00×` accounting](logs/2027-01-02-reconciler-dax-safety-and-hv-reclaim.md)
+- [2027-01-01 — P0 security hardening (V-01..V-15) and performance optimizations (P-01..P-07)](logs/2027-01-01-p0-hardening-and-p01-p07.md)
+- [2027-01-01 — Host `st_dev` remount drift heals under lock, and HV retires synchronous HVC block I/O after APFS CoW unshare stalls](logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md)
+- [2026-12-29 — HV `rx-inject` skips idle `InlineConn` `readv` scans on channel wakeups, `IcmpProxy` drops non-Echo frames before `EINVAL`, and guest/daemon steady-state log floods are silenced](logs/2026-12-29-hv-rx-inject-selective-readv-icmp-and-log-noise.md)
+- [2026-12-25 — Headless locked macOS Keychain skips CDSA unlock traps with backoff, and `[tls] enabled = false` disables local HTTPS cleanly](logs/2026-12-25-headless-keychain-locked-and-tls-config.md)
+- [2026-12-24 — System VM `serve` raises `RLIMIT_NOFILE` for BuildKit `RUN` steps, and `daemon.json` seeds a 20 GB BuildKit GC cache budget](logs/2026-12-24-guest-buildkit-nofile-and-gc.md)
+- [2026-12-24 — HV `rx-inject` parks on idle in `kqueue`/`poll`, and steady-state vsock and resolver log noise is silenced](logs/2026-12-24-hv-rx-inject-idle-park.md) — Probes: [`rpcping.py`](../tests/bench/hv-wake/rpcping.py), `xtask idle`
 - [2026-11-03 — The QEMU System VM gets a vmnet bridge NIC, and the host reaches containers by IP](logs/2026-11-03-qemu-bridge-nic.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
 - [2026-11-03 — A Mac without hardware virtualization runs dockerd in the System VM on QEMU TCG](logs/2026-11-03-qemu-tcg-system-vm-to-dockerd.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)
 - [2026-11-03 — Every daemon stop waited 5 s for the Kubernetes API proxy](logs/2026-11-03-kubernetes-proxy-drain.md) — Probes: [acceptance run](../tests/bench/qemu-tcg/acceptance.sh)

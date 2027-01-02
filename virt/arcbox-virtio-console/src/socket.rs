@@ -4,6 +4,7 @@
 //! testing and scripting.
 
 use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -74,6 +75,18 @@ impl SocketConsole {
     pub const fn is_connected(&self) -> bool {
         self.client.is_some()
     }
+
+    /// Returns the listening Unix socket fd for `kqueue` registration, if active.
+    #[must_use]
+    pub fn listener_raw_fd(&self) -> Option<RawFd> {
+        self.listener.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Returns the connected client socket fd for `kqueue` registration, if connected.
+    #[must_use]
+    pub fn client_raw_fd(&self) -> Option<RawFd> {
+        self.client.as_ref().map(AsRawFd::as_raw_fd)
+    }
 }
 
 impl Drop for SocketConsole {
@@ -90,15 +103,22 @@ impl ConsoleIo for SocketConsole {
         let _ = self.accept();
 
         if let Some(client) = &mut self.client {
-            match client.read(buf) {
-                Ok(0) => {
-                    // Client disconnected
-                    self.client = None;
-                    Ok(0)
+            loop {
+                match client.read(buf) {
+                    Ok(0) => {
+                        // Client disconnected
+                        self.client = None;
+                        return Ok(0);
+                    }
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(0),
+                    Err(e) => {
+                        // Drop errored/reset client so kqueue does not spin on EVFILT_READ.
+                        self.client = None;
+                        return Err(e);
+                    }
                 }
-                Ok(n) => Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
-                Err(e) => Err(e),
             }
         } else {
             Ok(0)
@@ -238,5 +258,48 @@ mod tests {
         }
 
         assert!(!socket_path.exists());
+    }
+
+    #[test]
+    fn test_socket_console_disconnects_on_eof_and_read_error() {
+        let temp_dir = std::env::temp_dir();
+        let socket_path = temp_dir.join(format!(
+            "test_console_err_disconnect_{}.sock",
+            std::process::id()
+        ));
+
+        let mut console = SocketConsole::new(&socket_path).unwrap();
+
+        // 1. Peer EOF disconnects cleanly.
+        let client = UnixStream::connect(&socket_path).unwrap();
+        assert!(console.accept().unwrap());
+        assert!(console.is_connected());
+        assert!(console.client_raw_fd().is_some());
+        drop(client);
+
+        let mut buf = [0u8; 16];
+        assert_eq!(console.read(&mut buf).unwrap(), 0);
+        assert!(!console.is_connected());
+        assert!(console.client_raw_fd().is_none());
+
+        // 2. Non-WouldBlock read error also clears `self.client` so `kqueue` never busy-spins.
+        let _client2 = UnixStream::connect(&socket_path).unwrap();
+        assert!(console.accept().unwrap());
+        let cfd = console.client_raw_fd().expect("connected client fd");
+
+        let wonly = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        // SAFETY: `wonly` and `cfd` are live open descriptors; `dup2` atomically
+        // replaces `cfd` with a write-only `/dev/null` description (still owned
+        // and closed cleanly when `UnixStream` drops), causing `read` to fail
+        // with `EBADF`.
+        assert_eq!(unsafe { libc::dup2(wonly.as_raw_fd(), cfd) }, cfd);
+        drop(wonly);
+
+        assert!(console.read(&mut buf).is_err());
+        assert!(!console.is_connected());
+        assert!(console.client_raw_fd().is_none());
     }
 }

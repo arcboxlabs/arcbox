@@ -1,6 +1,8 @@
 //! Isolated guest protocol checks; no host trust changes.
 
+mod agent_rpc;
 mod concurrency;
+mod dedup;
 mod guest;
 mod native;
 mod real_docker;
@@ -177,6 +179,37 @@ async fn opt_out_precedes_root_loader_failures() {
     .unwrap();
     assert_eq!(warnings, Vec::<String>::new());
     assert_eq!(guest.data.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
+async fn disabled_tls_config_skips_create_and_start_injection_without_warnings() {
+    let guest = guest::Guest::new_with_tls(metadata(), false);
+    let body = r#"{"Id":"test","Warnings":null}"#;
+    let response = Response::builder()
+        .status(StatusCode::CREATED)
+        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .body(Body::from(body))
+        .unwrap();
+    let response = after_create(&guest.state, response).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some(body.len().to_string().as_str())
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(value["Warnings"].is_null());
+
+    assert_eq!(
+        reconcile(&guest.state, "test").await.unwrap(),
+        Vec::<String>::new()
+    );
+    let data = guest.data.lock().unwrap();
+    assert_eq!(data.requests, Vec::<String>::new());
+    assert_eq!(data.writes, 0);
 }
 
 #[tokio::test]

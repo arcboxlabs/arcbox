@@ -31,7 +31,8 @@ pub async fn start_control_plane(ctx: &DaemonContext) -> Result<ControlPlane> {
 /// preparation; System operations wait for System startup.
 async fn start_grpc(ctx: &DaemonContext) -> Result<tokio::task::JoinHandle<()>> {
     let socket_path = &ctx.layout.grpc_socket;
-    let listener = crate::control_plane::bind(socket_path)?;
+    let listener = crate::control_plane::bind(socket_path, &ctx.layout.run_dir)?;
+    let _ = ctx.bound_grpc_socket.set(socket_path.clone());
 
     info!(socket = %socket_path.display(), "control plane listening (Connect + gRPC + gRPC-Web)");
 

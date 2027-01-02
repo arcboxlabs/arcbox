@@ -17,10 +17,46 @@ const ENTRY_TTL: Duration = Duration::from_mins(5);
 /// Maximum number of entries before LRU eviction kicks in.
 const MAX_ENTRIES: usize = 4096;
 
-/// A single resolution entry: domain name + timestamp.
+/// Maximum total byte length of a valid RFC 1123 DNS hostname (without root dot).
+pub const MAX_DNS_HOSTNAME_LEN: usize = 253;
+
+/// Maximum byte length of a single DNS label.
+const MAX_DNS_LABEL_LEN: usize = 63;
+
+/// Validates that `host` is a strict RFC 1123 hostname of at most 253 bytes.
+///
+/// Every `.`-separated label must be `1..=63` bytes of ASCII alphanumeric
+/// characters or `'-'`, with no leading or trailing `'-'`. Rejects empty names,
+/// trailing/leading/consecutive dots, CR/LF, whitespace, control characters,
+/// and non-ASCII bytes so recovered DNS names are safe to embed in HTTP CONNECT
+/// authorities and SOCKS5 1-byte length fields.
+#[must_use]
+pub fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_DNS_HOSTNAME_LEN {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// A single resolution entry: domain name, creation timestamp, and LRU sequence.
 struct Entry {
     domain: String,
     recorded_at: Instant,
+    last_used_seq: u64,
 }
 
 /// Thread-safe DNS resolution log shared between the datapath DNS handler
@@ -35,45 +71,78 @@ pub struct DnsResolutionLog {
 }
 
 struct LogInner {
-    /// IP → (domain, recorded_at). Most recent resolution wins.
+    /// IP → (domain, recorded_at, last_used_seq). Most recent resolution wins.
     entries: HashMap<IpAddr, Entry>,
+    max_entries: usize,
+    next_seq: u64,
 }
 
 impl DnsResolutionLog {
-    /// Creates a new empty resolution log.
+    /// Creates a new empty resolution log with the default capacity (4096).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_capacity(MAX_ENTRIES)
+    }
+
+    /// Creates a new empty resolution log bounded to `max_entries` (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        let max_entries = max_entries.max(1);
         Self {
             inner: Arc::new(Mutex::new(LogInner {
-                entries: HashMap::with_capacity(256),
+                entries: HashMap::with_capacity(max_entries.min(256)),
+                max_entries,
+                next_seq: 0,
             })),
         }
     }
 
+    /// Maximum number of entries retained by this log.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.lock().map_or(MAX_ENTRIES, |i| i.max_entries)
+    }
+
     /// Records that `domain` resolved to `ips` via DNS.
     ///
-    /// Called by the datapath DNS handler after receiving an upstream response.
-    /// Overwrites previous entries for the same IPs (latest resolution wins).
+    /// Ignores hostnames that violate RFC 1123 or exceed 253 bytes. Enforces
+    /// `capacity()` by pruning expired entries first and evicting the least
+    /// recently used entry when full.
     pub fn record<T: Copy + Into<IpAddr>>(&self, domain: &str, ips: &[T]) {
+        if !is_valid_rfc1123_hostname(domain) || ips.is_empty() {
+            return;
+        }
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
 
-        // Evict expired entries if we're near capacity.
-        if inner.entries.len() >= MAX_ENTRIES {
-            let now = Instant::now();
-            inner
-                .entries
-                .retain(|_, e| now.duration_since(e.recorded_at) < ENTRY_TTL);
-        }
-
         let now = Instant::now();
-        for &ip in ips {
+        for &raw_ip in ips {
+            let ip = raw_ip.into();
+            if !inner.entries.contains_key(&ip) && inner.entries.len() >= inner.max_entries {
+                inner
+                    .entries
+                    .retain(|_, e| now.saturating_duration_since(e.recorded_at) < ENTRY_TTL);
+                while inner.entries.len() >= inner.max_entries {
+                    let Some(lru_ip) = inner
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_used_seq)
+                        .map(|(&k, _)| k)
+                    else {
+                        break;
+                    };
+                    inner.entries.remove(&lru_ip);
+                }
+            }
+            inner.next_seq = inner.next_seq.wrapping_add(1);
+            let seq = inner.next_seq;
             inner.entries.insert(
-                ip.into(),
+                ip,
                 Entry {
                     domain: domain.to_string(),
                     recorded_at: now,
+                    last_used_seq: seq,
                 },
             );
         }
@@ -82,16 +151,24 @@ impl DnsResolutionLog {
     /// Looks up the domain name for an IP address.
     ///
     /// Returns `None` if the IP wasn't seen in a recent DNS response or if
-    /// the entry has expired.
+    /// the entry has expired, and refreshes the entry's LRU position on hit.
     #[must_use]
     pub fn lookup(&self, ip: impl Into<IpAddr>) -> Option<String> {
-        let inner = self.inner.lock().ok()?;
-        let entry = inner.entries.get(&ip.into())?;
-        if entry.recorded_at.elapsed() < ENTRY_TTL {
-            Some(entry.domain.clone())
-        } else {
-            None
+        let mut inner = self.inner.lock().ok()?;
+        let ip = ip.into();
+        let expired = inner
+            .entries
+            .get(&ip)
+            .is_some_and(|e| e.recorded_at.elapsed() >= ENTRY_TTL);
+        if expired {
+            inner.entries.remove(&ip);
+            return None;
         }
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let seq = inner.next_seq;
+        let entry = inner.entries.get_mut(&ip)?;
+        entry.last_used_seq = seq;
+        Some(entry.domain.clone())
     }
 
     /// Removes the entry for `ip`, returning the domain it mapped to (if any).
@@ -178,7 +255,10 @@ pub fn parse_dns_response_addresses(data: &[u8]) -> Option<(String, Vec<IpAddr>)
             offset += 1;
             break;
         }
-        if len >= 0xC0 {
+        if (len & 0xC0) != 0 {
+            if (len & 0xC0) != 0xC0 || offset + 2 > data.len() {
+                return None;
+            }
             // Compression pointer — skip for question name parsing.
             offset += 2;
             break;
@@ -186,7 +266,8 @@ pub fn parse_dns_response_addresses(data: &[u8]) -> Option<(String, Vec<IpAddr>)
         if offset + 1 + len > data.len() {
             return None;
         }
-        name_parts.push(String::from_utf8_lossy(&data[offset + 1..offset + 1 + len]).to_string());
+        let label = std::str::from_utf8(&data[offset + 1..offset + 1 + len]).ok()?;
+        name_parts.push(label.to_string());
         offset += 1 + len;
     }
 
@@ -197,7 +278,7 @@ pub fn parse_dns_response_addresses(data: &[u8]) -> Option<(String, Vec<IpAddr>)
     offset += 4;
 
     let domain = name_parts.join(".");
-    if domain.is_empty() {
+    if !is_valid_rfc1123_hostname(&domain) {
         return None;
     }
 
@@ -209,7 +290,10 @@ pub fn parse_dns_response_addresses(data: &[u8]) -> Option<(String, Vec<IpAddr>)
         }
 
         // Skip name (may be a compression pointer).
-        if data[offset] >= 0xC0 {
+        if (data[offset] & 0xC0) != 0 {
+            if (data[offset] & 0xC0) != 0xC0 {
+                return None;
+            }
             offset += 2;
         } else {
             while offset < data.len() {
@@ -218,7 +302,10 @@ pub fn parse_dns_response_addresses(data: &[u8]) -> Option<(String, Vec<IpAddr>)
                     offset += 1;
                     break;
                 }
-                if len >= 0xC0 {
+                if (len & 0xC0) != 0 {
+                    if (len & 0xC0) != 0xC0 || offset + 2 > data.len() {
+                        return None;
+                    }
                     offset += 2;
                     break;
                 }
@@ -400,5 +487,72 @@ mod tests {
         let (domain, ips) = parse_dns_response_a_records(&pkt).unwrap();
         assert_eq!(domain, "registry-1.docker.io");
         assert_eq!(ips, vec![Ipv4Addr::new(52, 7, 198, 84)]);
+    }
+
+    #[test]
+    fn rfc1123_validation_rejects_smuggling_and_oversized_names() {
+        assert!(is_valid_rfc1123_hostname("api-1.example.com"));
+        assert!(is_valid_rfc1123_hostname(&format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        )));
+        for bad in [
+            "",
+            "example.com.",
+            ".example.com",
+            "a..b",
+            "-leading.example",
+            "trailing-.example",
+            "evil.com:443 HTTP/1.1\r\nX-Injected: 1",
+            "space name.example",
+            "under_score.example",
+            &"a".repeat(64),
+            &format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(62)
+            ),
+        ] {
+            assert!(!is_valid_rfc1123_hostname(bad), "must reject {bad:?}");
+        }
+
+        let log = DnsResolutionLog::new();
+        let ip = Ipv4Addr::new(198, 18, 0, 99);
+        log.record("evil.com\r\nHost: internal", &[ip]);
+        assert_eq!(log.lookup(ip), None);
+
+        // Malformed DNS response carrying CRLF in question label must return None.
+        let mut pkt = vec![0xAB, 0xCD, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+        let bad_label = b"evil\r\n";
+        pkt.push(bad_label.len() as u8);
+        pkt.extend_from_slice(bad_label);
+        pkt.push(0);
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert_eq!(parse_dns_response_addresses(&pkt), None);
+    }
+
+    #[test]
+    fn bounded_capacity_evicts_least_recently_used_entry() {
+        let log = DnsResolutionLog::with_capacity(2);
+        let ip1 = Ipv4Addr::new(198, 18, 0, 1);
+        let ip2 = Ipv4Addr::new(198, 18, 0, 2);
+        let ip3 = Ipv4Addr::new(198, 18, 0, 3);
+
+        log.record("one.example", &[ip1]);
+        log.record("two.example", &[ip2]);
+        // Refresh ip1 via lookup so ip2 becomes LRU.
+        assert_eq!(log.lookup(ip1).as_deref(), Some("one.example"));
+
+        log.record("three.example", &[ip3]);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.lookup(ip1).as_deref(), Some("one.example"));
+        assert_eq!(log.lookup(ip2), None, "ip2 was LRU and must be evicted");
+        assert_eq!(log.lookup(ip3).as_deref(), Some("three.example"));
     }
 }

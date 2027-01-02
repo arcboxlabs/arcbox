@@ -61,6 +61,9 @@ impl KeychainAuthority {
     }
 
     fn delete_slot(tls_dir: &Path, slot: Slot, expected: Option<&[u8]>) -> Result<(), Error> {
+        if !SecKeychain::user_interaction_allowed()? {
+            Self::require_default_keychain_unlocked()?;
+        }
         let label = Self::slot_label(tls_dir, slot)?;
         let key = find_key(&label)?;
         let stored = match &key {

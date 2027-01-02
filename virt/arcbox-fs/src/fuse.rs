@@ -37,10 +37,57 @@ pub mod open_flags {
     pub const O_WRONLY: u32 = 0o1;
     /// Open for reading and writing.
     pub const O_RDWR: u32 = 0o2;
+    /// Create file if it does not exist.
+    pub const O_CREAT: u32 = 0o100;
+    /// Exclusive creation flag.
+    pub const O_EXCL: u32 = 0o200;
     /// Truncate to zero length.
     pub const O_TRUNC: u32 = 0o1000;
     /// Append on each write.
     pub const O_APPEND: u32 = 0o2000;
+    /// Create an unnamed temporary regular file.
+    pub const O_TMPFILE: u32 = 0o20_000_000;
+
+    /// Returns `true` when `flags` requests write access, creation, truncation,
+    /// or append.
+    ///
+    /// Evaluates the guest's Linux `O_*` flags. On macOS, bit `0x8`
+    /// (`libc::O_APPEND`, which is unassigned in Linux UAPI `open` flags) is
+    /// also matched so direct host callers passing Darwin constants cannot
+    /// bypass read-only enforcement.
+    #[must_use]
+    pub const fn is_write_or_mutate(flags: u32) -> bool {
+        let linux_mask = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_TMPFILE;
+        #[cfg(target_os = "macos")]
+        let mask = linux_mask | (libc::O_APPEND as u32);
+        #[cfg(not(target_os = "macos"))]
+        let mask = linux_mask;
+        (flags & mask) != 0
+    }
+}
+
+/// `fallocate(2)` mode flags carried in `FUSE_FALLOCATE` (Linux UAPI values).
+pub mod falloc_flags {
+    /// Do not extend logical file size past EOF.
+    pub const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+    /// Deallocate space in range (must be paired with `FALLOC_FL_KEEP_SIZE`).
+    pub const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
+    /// Remove a range of a file without leaving a hole.
+    pub const FALLOC_FL_COLLAPSE_RANGE: u32 = 0x08;
+    /// Convert a range of a file to zeros.
+    pub const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
+    /// Insert space within a file, shifting existing data.
+    pub const FALLOC_FL_INSERT_RANGE: u32 = 0x20;
+    /// Unshare shared extents within a range.
+    pub const FALLOC_FL_UNSHARE_RANGE: u32 = 0x40;
+}
+
+/// `renameat2(2)` flags carried in `FUSE_RENAME2` (Linux UAPI values).
+pub mod rename_flags {
+    /// Do not overwrite an existing target (`RENAME_NOREPLACE`).
+    pub const RENAME_NOREPLACE: u32 = 1 << 0;
+    /// Atomically exchange old and new paths (`RENAME_EXCHANGE`).
+    pub const RENAME_EXCHANGE: u32 = 1 << 1;
 }
 
 // FUSE init flags

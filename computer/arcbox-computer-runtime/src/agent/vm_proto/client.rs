@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use super::files;
 use super::{HandleVsock, READY_PORT, clock, connect_to_port, exec, net, wait_port, wait_ready};
 use crate::agent::{
-    ClockSync, DirWatch, ExecInput, GuestAgent, GuestAgentFactory, GuestFiles, OutputChunk,
-    PortWait, ProbeGate, Readiness, ReadyGate, StartCommand,
+    ClockSync, DirWatch, ExecInput, FileReader, FileWriter, GuestAgent, GuestAgentFactory,
+    GuestFiles, OutputChunk, PortWait, ProbeGate, Readiness, ReadyGate, StartCommand,
 };
 use crate::boot_proto::NetReconfigCommand;
 use crate::error::Result;
@@ -59,6 +59,10 @@ impl GuestAgent for VmProtoAgent {
         clock::sync_clock(self.vsock.as_ref()).await
     }
 
+    async fn sync_clock_with_entropy(&self) -> Result<ClockSync> {
+        clock::sync_clock_with_entropy(self.vsock.as_ref()).await
+    }
+
     async fn reconfigure_network(&self, cmd: &NetReconfigCommand) -> Result<()> {
         net::reconfigure_network(self.vsock.as_ref(), cmd).await
     }
@@ -74,12 +78,12 @@ impl GuestAgent for VmProtoAgent {
 
 #[async_trait]
 impl GuestFiles for VmProtoAgent {
-    async fn read(&self, path: &str) -> Result<Vec<u8>> {
-        files::read_file(self.vsock.as_ref(), path).await
+    async fn open_read(&self, path: &str) -> Result<FileReader> {
+        files::open_read_file(self.vsock.as_ref(), path).await
     }
 
-    async fn write(&self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
-        files::write_file(self.vsock.as_ref(), path, mode, data).await
+    async fn open_write(&self, path: &str, mode: u32) -> Result<FileWriter> {
+        files::open_write_file(self.vsock.as_ref(), path, mode).await
     }
 
     async fn stat(&self, path: &str) -> Result<FileStatDto> {

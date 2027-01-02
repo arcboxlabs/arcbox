@@ -13,14 +13,15 @@ use arcbox_connect::v1::{
     AgentPingRequest as PingRequest, AgentPingResponse as PingResponse, ContainerFsPathsRequest,
     ContainerFsPathsResponse, DiskTrimRequest, DiskTrimResponse, Empty, EnsureMachineExportRequest,
     EnsureMachineExportResponse, EnsureNfsExportRequest, EnsureNfsExportResponse,
-    ImageFsPathsRequest, ImageFsPathsResponse, InstanceAuthorityAck, KubernetesDeleteRequest,
-    KubernetesDeleteResponse, KubernetesKubeconfigRequest, KubernetesKubeconfigResponse,
-    KubernetesLoadBalancersRequest, KubernetesLoadBalancersResponse, KubernetesStartRequest,
-    KubernetesStartResponse, KubernetesStatusRequest, KubernetesStatusResponse,
-    KubernetesStopRequest, KubernetesStopResponse, ListGuestWebServicesRequest,
-    ListGuestWebServicesResponse, MemoryPressureEvent, MmapReadFileRequest, MmapReadFileResponse,
-    OpenInstanceAuthorityRequest, OpenInstanceAuthorityResponse, PortBindingsChanged,
-    PortBindingsRemoved, ReadinessEvent, ReconcileGuestTrustRequest, ReconcileGuestTrustResponse,
+    ImageFsPathsRequest, ImageFsPathsResponse, InjectContainerCaRequest, InjectContainerCaResponse,
+    InstanceAuthorityAck, KubernetesDeleteRequest, KubernetesDeleteResponse,
+    KubernetesKubeconfigRequest, KubernetesKubeconfigResponse, KubernetesLoadBalancersRequest,
+    KubernetesLoadBalancersResponse, KubernetesStartRequest, KubernetesStartResponse,
+    KubernetesStatusRequest, KubernetesStatusResponse, KubernetesStopRequest,
+    KubernetesStopResponse, ListGuestWebServicesRequest, ListGuestWebServicesResponse,
+    MemoryPressureEvent, OpenInstanceAuthorityRequest, OpenInstanceAuthorityResponse,
+    PortBindingsChanged, PortBindingsRemoved, ReadinessEvent, ReclaimMemoryRequest,
+    ReclaimMemoryResponse, ReconcileGuestTrustRequest, ReconcileGuestTrustResponse,
     ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse, ReplaceInstanceAuthorityRequest,
     RuntimeEnsureRequest, RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse,
     ShutdownRequest, ShutdownResponse, StorageCheckRequest, StorageCheckResponse, SystemInfo,
@@ -30,6 +31,8 @@ use arcbox_connect::v1::{
 use arcbox_connect::v1::{
     MachineWebAck, OpenMachineWebRequest, OpenMachineWebResponse, ReplaceMachineWebRequest,
 };
+#[cfg(test)]
+use arcbox_connect::v1::{MmapReadFileRequest, MmapReadFileResponse};
 pub use arcbox_constants::wire::MessageType;
 #[allow(
     unused_imports,
@@ -62,10 +65,13 @@ pub enum RpcRequest {
     KubernetesKubeconfig(KubernetesKubeconfigRequest),
     KubernetesLoadBalancers(KubernetesLoadBalancersRequest),
     Shutdown(ShutdownRequest),
+    #[cfg(test)]
     MmapReadFile(MmapReadFileRequest),
     DiskTrim(DiskTrimRequest),
+    ReclaimMemory(ReclaimMemoryRequest),
     ContainerFsPaths(ContainerFsPathsRequest),
     ImageFsPaths(ImageFsPathsRequest),
+    InjectContainerCa(InjectContainerCaRequest),
     EnsureNfsExport(EnsureNfsExportRequest),
     EnsureMachineExport(EnsureMachineExportRequest),
     WatchReadiness(WatchReadinessRequest),
@@ -74,6 +80,7 @@ pub enum RpcRequest {
     WatchStorageHealth(WatchStorageHealthRequest),
     StorageCheck(StorageCheckRequest),
     /// Test-only: exit the agent so PID 1 (busybox init) respawns it.
+    #[cfg(test)]
     KillAgent,
 }
 
@@ -99,6 +106,7 @@ pub enum RpcResponse {
     KubernetesLoadBalancers(KubernetesLoadBalancersResponse),
     Shutdown(ShutdownResponse),
     DiskTrim(DiskTrimResponse),
+    ReclaimMemory(ReclaimMemoryResponse),
     StorageCheck(StorageCheckResponse),
     Empty,
     PortBindingsChanged(PortBindingsChanged),
@@ -106,12 +114,15 @@ pub enum RpcResponse {
     ReadinessEvent(ReadinessEvent),
     MemoryPressureEvent(MemoryPressureEvent),
     Error(ErrorResponse),
+    #[cfg(test)]
     MmapReadFile(MmapReadFileResponse),
     ContainerFsPaths(ContainerFsPathsResponse),
     ImageFsPaths(ImageFsPathsResponse),
+    InjectContainerCa(InjectContainerCaResponse),
     EnsureNfsExport(EnsureNfsExportResponse),
     EnsureMachineExport(EnsureMachineExportResponse),
     /// Test-only: acknowledgement for [`RpcRequest::KillAgent`].
+    #[cfg(test)]
     KillAgent,
 }
 
@@ -138,6 +149,7 @@ impl RpcResponse {
             Self::KubernetesLoadBalancers(_) => MessageType::KubernetesLoadBalancersResponse,
             Self::Shutdown(_) => MessageType::ShutdownResponse,
             Self::DiskTrim(_) => MessageType::DiskTrimResponse,
+            Self::ReclaimMemory(_) => MessageType::ReclaimMemoryResponse,
             Self::StorageCheck(_) => MessageType::StorageCheckResponse,
             Self::Empty => MessageType::Empty,
             Self::PortBindingsChanged(_) => MessageType::PortBindingsChanged,
@@ -145,11 +157,14 @@ impl RpcResponse {
             Self::ReadinessEvent(_) => MessageType::ReadinessEvent,
             Self::MemoryPressureEvent(_) => MessageType::MemoryPressureEvent,
             Self::Error(_) => MessageType::Error,
+            #[cfg(test)]
             Self::MmapReadFile(_) => MessageType::MmapReadFileResponse,
             Self::ContainerFsPaths(_) => MessageType::ContainerFsPathsResponse,
             Self::ImageFsPaths(_) => MessageType::ImageFsPathsResponse,
+            Self::InjectContainerCa(_) => MessageType::InjectContainerCaResponse,
             Self::EnsureNfsExport(_) => MessageType::EnsureNfsExportResponse,
             Self::EnsureMachineExport(_) => MessageType::EnsureMachineExportResponse,
+            #[cfg(test)]
             Self::KillAgent => MessageType::KillAgentResponse,
         }
     }
@@ -176,6 +191,7 @@ impl RpcResponse {
             Self::KubernetesLoadBalancers(msg) => msg.encode_to_vec(),
             Self::Shutdown(msg) => msg.encode_to_vec(),
             Self::DiskTrim(msg) => msg.encode_to_vec(),
+            Self::ReclaimMemory(msg) => msg.encode_to_vec(),
             Self::StorageCheck(msg) => msg.encode_to_vec(),
             Self::Empty => Empty::default().encode_to_vec(),
             Self::PortBindingsChanged(msg) => msg.encode_to_vec(),
@@ -183,11 +199,14 @@ impl RpcResponse {
             Self::ReadinessEvent(msg) => msg.encode_to_vec(),
             Self::MemoryPressureEvent(msg) => msg.encode_to_vec(),
             Self::Error(err) => err.encode(),
+            #[cfg(test)]
             Self::MmapReadFile(msg) => msg.encode_to_vec(),
             Self::ContainerFsPaths(msg) => msg.encode_to_vec(),
             Self::ImageFsPaths(msg) => msg.encode_to_vec(),
+            Self::InjectContainerCa(msg) => msg.encode_to_vec(),
             Self::EnsureNfsExport(msg) => msg.encode_to_vec(),
             Self::EnsureMachineExport(msg) => msg.encode_to_vec(),
+            #[cfg(test)]
             Self::KillAgent => Empty::default().encode_to_vec(),
         }
     }
@@ -201,6 +220,15 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let payload = response.encode_payload();
     write_message(writer, response.message_type(), trace_id, &payload).await
+}
+
+/// True for diagnostic/test-only RPC message types disabled in production builds.
+#[must_use]
+pub const fn is_test_only_rpc(msg_type: MessageType) -> bool {
+    matches!(
+        msg_type,
+        MessageType::MmapReadFileRequest | MessageType::KillAgentRequest
+    )
 }
 
 /// Parses an RPC request from message type and payload.
@@ -269,13 +297,22 @@ pub fn parse_request(msg_type: MessageType, payload: &[u8]) -> Result<RpcRequest
             let req = ShutdownRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::Shutdown(req))
         }
+        #[cfg(test)]
         MessageType::MmapReadFileRequest => {
             let req = MmapReadFileRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::MmapReadFile(req))
         }
+        #[cfg(not(test))]
+        MessageType::MmapReadFileRequest => {
+            anyhow::bail!("diagnostic RPC MmapReadFileRequest is disabled in production builds")
+        }
         MessageType::DiskTrimRequest => {
             let req = DiskTrimRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::DiskTrim(req))
+        }
+        MessageType::ReclaimMemoryRequest => {
+            let req = ReclaimMemoryRequest::decode_from_slice(payload)?;
+            Ok(RpcRequest::ReclaimMemory(req))
         }
         MessageType::ContainerFsPathsRequest => {
             let req = ContainerFsPathsRequest::decode_from_slice(payload)?;
@@ -284,6 +321,10 @@ pub fn parse_request(msg_type: MessageType, payload: &[u8]) -> Result<RpcRequest
         MessageType::ImageFsPathsRequest => {
             let req = ImageFsPathsRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::ImageFsPaths(req))
+        }
+        MessageType::InjectContainerCaRequest => {
+            let req = InjectContainerCaRequest::decode_from_slice(payload)?;
+            Ok(RpcRequest::InjectContainerCa(req))
         }
         MessageType::EnsureNfsExportRequest => {
             let req = EnsureNfsExportRequest::decode_from_slice(payload)?;
@@ -312,7 +353,12 @@ pub fn parse_request(msg_type: MessageType, payload: &[u8]) -> Result<RpcRequest
         MessageType::StorageCheckRequest => Ok(RpcRequest::StorageCheck(
             StorageCheckRequest::decode_from_slice(payload)?,
         )),
+        #[cfg(test)]
         MessageType::KillAgentRequest => Ok(RpcRequest::KillAgent),
+        #[cfg(not(test))]
+        MessageType::KillAgentRequest => {
+            anyhow::bail!("diagnostic RPC KillAgentRequest is disabled in production builds")
+        }
         _ => anyhow::bail!("unexpected message type: {:?}", msg_type),
     }
 }
@@ -470,5 +516,75 @@ mod tests {
             RpcRequest::Shutdown(s) => assert_eq!(s.timeout_seconds, 10),
             _ => panic!("Expected Shutdown request"),
         }
+    }
+
+    #[test]
+    fn test_only_rpcs_are_explicitly_classified() {
+        assert!(is_test_only_rpc(MessageType::MmapReadFileRequest));
+        assert!(is_test_only_rpc(MessageType::KillAgentRequest));
+        assert!(!is_test_only_rpc(MessageType::PingRequest));
+        assert!(!is_test_only_rpc(MessageType::ShutdownRequest));
+    }
+
+    #[test]
+    fn parse_and_encode_inject_container_ca_roundtrip() {
+        let req = InjectContainerCaRequest {
+            container_id: "deadbeef".into(),
+            ca_pem: "-----BEGIN CERTIFICATE-----\n...".into(),
+            ca_fingerprint: "sha256:1234".into(),
+            ..Default::default()
+        };
+        let parsed = parse_request(MessageType::InjectContainerCaRequest, &req.encode_to_vec())
+            .expect("parse InjectContainerCaRequest");
+        match parsed {
+            RpcRequest::InjectContainerCa(r) => {
+                assert_eq!(r.container_id, "deadbeef");
+                assert_eq!(r.ca_fingerprint, "sha256:1234");
+            }
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+
+        let resp = RpcResponse::InjectContainerCa(InjectContainerCaResponse {
+            injected: true,
+            warnings: vec!["w1".into()],
+            applied_fingerprint: "sha256:1234".into(),
+            ..Default::default()
+        });
+        assert_eq!(resp.message_type(), MessageType::InjectContainerCaResponse);
+        let decoded = InjectContainerCaResponse::decode_from_slice(&resp.encode_payload()).unwrap();
+        assert!(decoded.injected);
+        assert_eq!(decoded.applied_fingerprint, "sha256:1234");
+        assert_eq!(decoded.warnings, vec!["w1"]);
+    }
+
+    #[test]
+    fn parse_and_encode_reclaim_memory_roundtrip() {
+        let req = ReclaimMemoryRequest {
+            mode: arcbox_connect::v1::reclaim_memory_request::Mode::Idle.into(),
+            max_reclaim_bytes: 512 * 1024 * 1024,
+            min_cache_reserve_bytes: 128 * 1024 * 1024,
+            allow_compact: true,
+            ..Default::default()
+        };
+        let parsed = parse_request(MessageType::ReclaimMemoryRequest, &req.encode_to_vec())
+            .expect("parse ReclaimMemoryRequest");
+        match parsed {
+            RpcRequest::ReclaimMemory(r) => {
+                assert_eq!(r.max_reclaim_bytes, 512 * 1024 * 1024);
+                assert!(r.allow_compact);
+            }
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+
+        let resp = RpcResponse::ReclaimMemory(ReclaimMemoryResponse {
+            status: arcbox_connect::v1::reclaim_memory_response::Status::Reclaimed.into(),
+            reclaimed_bytes: 256 * 1024 * 1024,
+            compacted: true,
+            ..Default::default()
+        });
+        assert_eq!(resp.message_type(), MessageType::ReclaimMemoryResponse);
+        let decoded = ReclaimMemoryResponse::decode_from_slice(&resp.encode_payload()).unwrap();
+        assert_eq!(decoded.reclaimed_bytes, 256 * 1024 * 1024);
+        assert!(decoded.compacted);
     }
 }

@@ -30,8 +30,14 @@
 //!   guest's free page reporting drains idle memory back to the host
 //!   *without any host-side target* — so the descent below has nothing to
 //!   add there either, and the gate stays closed on HV by design rather
-//!   than by inability. See [`controller::BalloonDeps::reclaim_capable`];
-//!   flip a backend only with a measured host footprint drop on inflate.
+//!   than by inability. Clean guest file page cache that Linux otherwise
+//!   retains indefinitely under zero guest pressure is instead nudged out
+//!   by `arcbox-daemon`'s HV-only `memory_reclaim` scheduler via the
+//!   quiescence-gated `ReclaimMemory` RPC (cgroup v2 `memory.reclaim` +
+//!   optional buddy compaction), feeding the same free page reporting and
+//!   `Stage2Refresh` path without inflating `inflateq`. See
+//!   [`controller::BalloonDeps::reclaim_capable`]; flip a backend only
+//!   with a measured host footprint drop on inflate.
 //! - **What the host actually pays is the high-water mark of guest-touched
 //!   pages, not the configured `memory_mb`** (2026-08-01, VZ, macOS 26.4).
 //!   A fresh idle 16 GB VM costs ~718 MB of host `phys_footprint`; the

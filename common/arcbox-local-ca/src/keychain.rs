@@ -11,12 +11,21 @@ use security_framework::item::{
 };
 use security_framework::key::{Algorithm, GenerateKeyOptions, KeyType, SecKey};
 use security_framework::os::macos::keychain::SecKeychain;
-use security_framework_sys::base::errSecItemNotFound;
+use security_framework_sys::base::{SecKeychainRef, errSecItemNotFound, errSecSuccess};
 
 use crate::journal::{Journal, Root, Slot};
 use crate::{Error, PublicAuthority, VerifiedCertificateRequest, authority, request};
 
 mod cleanup;
+
+const K_SEC_UNLOCK_STATE_STATUS: u32 = 1;
+
+unsafe extern "C" {
+    fn SecKeychainGetStatus(
+        keychain: SecKeychainRef,
+        keychain_status: *mut u32,
+    ) -> core_foundation::base::OSStatus;
+}
 
 /// A per-profile CA whose root private key stays in the macOS Keychain.
 pub struct KeychainAuthority {
@@ -26,9 +35,42 @@ pub struct KeychainAuthority {
 }
 
 impl KeychainAuthority {
+    /// Checks whether `keychain` is unlocked without invoking `KCdb::makeUnlocked()`
+    /// or any private-key CSP operation in `securityd`.
+    pub(crate) fn is_keychain_unlocked(keychain: &SecKeychain) -> Result<bool, Error> {
+        let mut status: u32 = 0;
+        // SAFETY: `keychain` owns a valid `SecKeychainRef` for the duration of the call,
+        // and `status` is a valid out-pointer to a stack `u32` (`SecKeychainStatus`).
+        let code = unsafe { SecKeychainGetStatus(keychain.as_concrete_TypeRef(), &raw mut status) };
+        if code != errSecSuccess {
+            return Err(security_framework::base::Error::from_code(code).into());
+        }
+        Ok((status & K_SEC_UNLOCK_STATE_STATUS) != 0)
+    }
+
+    /// Checks whether the user's default Keychain is unlocked without triggering
+    /// unlock attempts or UI prompts in `securityd`.
+    pub fn default_keychain_is_unlocked() -> Result<bool, Error> {
+        let keychain = SecKeychain::default()?;
+        Self::is_keychain_unlocked(&keychain)
+    }
+
+    pub(crate) fn require_keychain_unlocked(keychain: &SecKeychain) -> Result<(), Error> {
+        if !Self::is_keychain_unlocked(keychain)? {
+            return Err(Error::KeychainLocked);
+        }
+        Ok(())
+    }
+
+    fn require_default_keychain_unlocked() -> Result<(), Error> {
+        let keychain = SecKeychain::default()?;
+        Self::require_keychain_unlocked(&keychain)
+    }
+
     /// Opens or creates the profile's key and certificate in the user's keychain.
     /// The default file-keychain ACL trusts the creating application's code identity.
     pub fn open(tls_dir: &Path) -> Result<Self, Error> {
+        Self::require_default_keychain_unlocked()?;
         if let Some(journal) = Self::journal(tls_dir)? {
             return Self::load_root(tls_dir, journal.current());
         }
@@ -41,6 +83,7 @@ impl KeychainAuthority {
     }
 
     pub(crate) fn open_slot(tls_dir: &Path, slot: Slot, create: bool) -> Result<Self, Error> {
+        Self::require_default_keychain_unlocked()?;
         let label = Self::slot_label(tls_dir, slot)?;
         let key = match find_key(&label)? {
             Some(key) => key,
@@ -95,12 +138,28 @@ impl KeychainAuthority {
 
     /// Signs a verified CSR after the caller authorizes its DNS name against current host ownership.
     pub fn sign(&self, csr: &VerifiedCertificateRequest) -> Result<Vec<u8>, Error> {
+        let keychain = SecKeychain::default()?;
+        self.sign_with_keychain(csr, &keychain)
+    }
+
+    pub(crate) fn sign_with_keychain(
+        &self,
+        csr: &VerifiedCertificateRequest,
+        keychain: &SecKeychain,
+    ) -> Result<Vec<u8>, Error> {
+        Self::require_keychain_unlocked(keychain)?;
         request::sign_request(
             csr,
             &self.issuer,
             &self.public,
             time::OffsetDateTime::now_utc(),
         )
+    }
+
+    /// Returns the validated public root metadata without invoking private-key operations.
+    #[must_use]
+    pub fn public(&self) -> &PublicAuthority {
+        &self.public
     }
 
     /// Exports only the public root certificate for client trust.

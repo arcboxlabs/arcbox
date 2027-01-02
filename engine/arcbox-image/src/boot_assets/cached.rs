@@ -40,7 +40,7 @@ impl BootAssetProvider {
                 )));
             }
             if let Some(expected) = hash {
-                let actual = arcbox_boot::util::sha256_file_async(path)
+                let actual = crate::remote_image::sha256_file(path)
                     .await
                     .map_err(|error| {
                         ImageError::config(format!("verify {}: {error}", path.display()))

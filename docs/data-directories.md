@@ -20,7 +20,7 @@ falls back to `/var/lib/arcbox` when `HOME` is unset. The daemon accepts `--data
 
 ### 1.1 `run/` — Runtime State
 
-Created by daemon on startup. Cleaned on next launch if stale.
+Created by daemon on startup with mode `0700` (socket bind tightens only the runtime directory or parent directories it creates). User-owned Unix sockets (`docker.sock`, `arcbox.sock`, and HV sandbox VMM sockets) are bound with mode `0600`. Cleaned on next launch if stale.
 
 | Path | Purpose | Creator |
 |------|---------|---------|
@@ -38,9 +38,11 @@ dockerd) are plain text without rotation.
 | Path | Format | Rotation | Creator |
 |------|--------|----------|---------|
 | `log/daemon.log` | JSON | size-based (10 MB × 5) | daemon (tracing-appender) |
-| `log/agent.log` | text | none | agent (via VirtioFS from guest) |
-| `log/containerd.log` | text | none | agent (via VirtioFS from guest) |
-| `log/dockerd.log` | text | none | agent (via VirtioFS from guest) |
+| `share/system/log/agent.log` | text | none | System VM agent (via `share/system/` VirtioFS) |
+| `share/system/log/containerd.log` | text | none | System VM agent (via `share/system/` VirtioFS) |
+| `share/system/log/dockerd.log` | text | none | System VM agent (via `share/system/` VirtioFS) |
+
+Guest logs for `DistroMachine` and `StorageRecovery` VMs fall back to `/dev/hvc1` console output because their `/arcbox` share (`share/agent/`) is mounted read-only. Legacy `log/agent.log*` files are migrated into `share/system/log/` during share staging.
 
 Rotated daemon files: `daemon.log.1`, `daemon.log.2`, etc.
 
@@ -94,7 +96,7 @@ from `Contents/Resources/assets/{version}/` to avoid a network round-trip.
 
 | Path | Purpose | Creator |
 |------|---------|---------|
-| `runtime/bin/` | Host Docker CLI tools | daemon (bundle seed) |
+| `runtime/bin/` | Host Docker CLI tools (verified against pinned binary SHA-256 digests and installed atomically; never exposed inside guest VirtioFS shares) | daemon (bundle seed) / `arcbox-docker-tools` |
 | `runtime/{version}/bin/` | Guest dockerd, containerd, runc, etc. | daemon (bundle seed) |
 | `runtime/{version}/kernel/` | Sandbox guest kernel | daemon (bundle seed) |
 | `runtime/qemu/{version}/` | QEMU build for a Mac without hardware virtualization (`bin/`, `lib/`, `licenses/`), with `.lock` and `.downloads/` beside it | daemon (download), cli (`abctl qemu import`) |
@@ -179,6 +181,15 @@ Created by the daemon (0700) the first time its SSH server starts
 | `ssh/id_ed25519` | The one client key the server accepts (0600) | daemon |
 | `ssh/config` | OpenSSH client config: `Host arcbox` (`arcbox-dev` for the development profile) with the bound port and that key; rewritten on every start, removed when the server cannot bind | daemon |
 | `ssh/known_hosts` | Pins the host key for the `config` above (`HostKeyAlias`) | daemon |
+
+### 1.12 `share/` — Isolated Guest VirtioFS Roots
+
+Staged by the engine before VM boot (`engine/arcbox-engine/src/machine/shares/staging.rs`, [ADR 0013](adr/0013-guest-share-role-model.md)) so guests never mount `~/.arcbox/` directly:
+
+| Path | Role | Mode | Contents |
+|------|------|------|----------|
+| `share/agent/` | `DistroMachine`, `StorageRecovery` | RO | `bin/arcbox-agent` only |
+| `share/system/` | `SystemVm` (`default`, `rosetta`) | RW | Allowlisted `bin/{arcbox-agent,vm-agent,dmsetup}`, `boot/{version}/manifest.json`, `runtime/{version}/`, `config/docker-engine.json`, `tls/ca.pem`, `log/`, and `storage/docker.storage.json` (independent CoW/copied inodes; host `$PATH` tools, `ssh/`, `machines/`, `run/`, and disk images stay outside) |
 
 ---
 
@@ -357,12 +368,27 @@ These paths exist inside the Linux VM, not on the macOS host. Defined in
 
 ### 9.1 VirtioFS Mounts
 
-| Guest Path | Host Equivalent | VirtioFS Tag | Purpose |
-|------------|----------------|--------------|---------|
-| `/arcbox` | `~/.arcbox/` | `arcbox` | ArcBox data sharing |
-| `/arcbox/log/` | `~/.arcbox/log/` | — | Guest logs visible from host |
-| `/arcbox/runtime/{version}/` | `~/.arcbox/runtime/{version}/` | — | Runtime transport source (never executed directly) |
-| `/Users` | `/Users` | `users` | macOS home directory passthrough |
+VirtioFS shares are tiered by `GuestShareRole` ([ADR 0013](adr/0013-guest-share-role-model.md)). Host-side `read_only` enforcement rejects writes with `EROFS` across VZ, HV, and QEMU/vhost-user, and `PassthroughFs` resolves paths via directory-FD `O_NOFOLLOW` to prevent symlink escape.
+
+**System VM (`GuestShareRole::SystemVm`)**:
+
+| Guest Path | Host Equivalent | VirtioFS Tag | Mode | Purpose |
+|------------|----------------|--------------|------|---------|
+| `/arcbox` | `~/.arcbox/share/system/` | `arcbox` | RW | Isolated System VM share (`bin/`, `boot/`, `runtime/`, `config/`, `tls/`, `log/`, `storage/`) |
+| `/Users` | `/Users` | `users` | RW | macOS home directory passthrough |
+| `/private` | guest read-only `tmpfs` | — | RO | Host-mount container for decomposed `/private` sub-shares |
+| `/private/tmp` | `/private/tmp` | `private-tmp` | RW | macOS `/tmp` target |
+| `/private/var/folders` | `/private/var/folders` | `private-var-folders` | RW | macOS per-user temporary directories |
+| `/private/etc` | `/private/etc` | `private-etc` | RO | macOS `/etc` target (read-only) |
+
+**Distro machines (`GuestShareRole::DistroMachine`) & Storage recovery (`GuestShareRole::StorageRecovery`)**:
+
+| Guest Path | Host Equivalent | VirtioFS Tag | Mode | Purpose |
+|------------|----------------|--------------|------|---------|
+| `/arcbox` | `~/.arcbox/share/agent/` | `arcbox` | RO | `bin/arcbox-agent` only; no implicit `/Users` or `/private` shares |
+| user mounts | `-m host:guest[:ro\|:rw]` | `mount-<n>` | RO/RW | Distro machines only; explicit user mounts |
+
+Ordinary Docker container bind mounts and `local` bind volumes are validated host-side by `MountPolicy` (`app/arcbox-docker/src/host_path/guard.rs`), which rejects guest `/arcbox`, host `<data_dir>` / `~/.arcbox`, `~/.config/arcbox` (`$XDG_CONFIG_HOME/arcbox`), and guest `/proc/<pid>/{root,cwd,fd,map_files}` or `/dev/fd` magic links.
 
 Tags defined in `common/arcbox-constants/src/virtiofs.rs`.
 
@@ -384,9 +410,10 @@ Tags defined in `common/arcbox-constants/src/virtiofs.rs`.
 | `/var/lib/arcbox/sandbox/snapshots` | Sandbox checkpoint catalog and data | agent |
 | `/var/lib/arcbox/sandbox/cow` | Sandbox dm-snapshot CoW files | agent |
 | `/var/lib/arcbox/sandbox/template-catalog` | Template catalog metadata, one JSON per template name (artifacts live in the rootfs cache / snapshot catalog) | agent |
+| `/var/lib/arcbox/sandbox/jail` | Backing directory for Firecracker jailer chroots on the dev-allowing `@sandboxes` Btrfs subvolume (same `vfsmount` as `snapshots/`, enabling zero-copy hard links) | agent |
 | `/var/lib/arcbox/sandbox/rootfs.ext4` | Default sandbox rootfs (busybox + vm-agent, auto-built) | agent |
 | `/var/lib/arcbox/sandbox/rootfs-<layer>-<agent>.ext4` | Converted image rootfs cache, keyed on the source layer and the injected `vm-agent`; superseded entries are swept on the next conversion unless a snapshot still needs them as its dm-snapshot origin | agent |
-| `/var/jail` | Firecracker jailer chroots, on a dev-allowing tmpfs. Short on purpose: the jail's sockets carry the sandbox id in their absolute path, and every byte of the base is a byte AF_UNIX leaves the id | agent |
+| `/var/jail` | Symlink → `/var/lib/arcbox/sandbox/jail` on the dev-allowing `@sandboxes` Btrfs subvolume. Enables zero-copy hard links from `/var/lib/arcbox/sandbox/snapshots/` (avoiding cross-mount `EXDEV` copies) while keeping `AF_UNIX` `sun_path` within the 108-byte limit (short base preserves 52 bytes of `id_budget` for sandbox IDs) | agent |
 | `/run/arcbox/runtime/bin/{firecracker,jailer}` | Firecracker binaries in the active Btrfs runtime generation | agent |
 | `/run/arcbox/runtime/kernel/vmlinux` | Sandbox guest kernel in the active Btrfs runtime generation | agent |
 | `/arcbox/bin/vm-agent` | Sandbox init binary, staged next to `arcbox-agent` (via VirtioFS) | host daemon |
@@ -494,7 +521,7 @@ writes goes into both.
 
 | Component | Paths Managed |
 |-----------|--------------|
-| **daemon** | `~/.arcbox/{run,log,data,boot,runtime,ssh}/`, sockets, PID, boot asset download, bundle seeding, `~/ArcBox/` and the mounts under it |
+| **daemon** | `~/.arcbox/{run,log,data,boot,runtime,share,ssh}/`, sockets (`0600` in `0700` `run/`), PID, boot asset download, bundle seeding, `~/ArcBox/` and the mounts under it |
 | **cli** (`abctl`) | `~/.arcbox/{bin,shell,completions}/`, Docker context, LaunchAgent registration, shell profile injection, the opt-in `~/.ssh/config` Include |
 | **helper** (root) | `/etc/resolver/`, `/usr/local/bin/` symlinks, `/var/run/docker.sock` symlink |
 | **desktop** | SMAppService LaunchAgent registration, `~/.arcbox/run/` directory creation, helper install trigger |

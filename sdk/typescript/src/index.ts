@@ -67,6 +67,7 @@ export type {
   IdlePolicy,
   LocationCapability,
   NestedVirtCapability,
+  NetworkSpec,
   PortProtocol,
   RunLocation,
   SandboxEvent,

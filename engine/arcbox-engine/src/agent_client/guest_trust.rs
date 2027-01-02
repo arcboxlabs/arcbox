@@ -1,8 +1,9 @@
 //! Current public-root delivery over a dedicated, cancellable agent connection.
 
 use arcbox_connect::v1::{
-    ReconcileGuestTrustRequest, ReconcileGuestTrustResponse,
-    reconcile_guest_trust_request::Desired, reconcile_guest_trust_response::Applied,
+    InjectContainerCaRequest, InjectContainerCaResponse, ReconcileGuestTrustRequest,
+    ReconcileGuestTrustResponse, reconcile_guest_trust_request::Desired,
+    reconcile_guest_trust_response::Applied,
 };
 use arcbox_constants::wire::MessageType;
 use buffa::Message as _;
@@ -61,6 +62,61 @@ impl AgentClient {
             ));
         }
         Ok(applied)
+    }
+
+    /// Injects the host public CA certificate into a stopped container's system
+    /// trust bundles on the guest over either async (VZ) or blocking (HV)
+    /// transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the agent RPC fails, returns an `ErrorResponse`, or
+    /// is cancelled via `cancelled`.
+    pub async fn inject_container_ca(
+        self,
+        request: InjectContainerCaRequest,
+        cancelled: &CancellationToken,
+    ) -> Result<InjectContainerCaResponse> {
+        let payload = request.encode_to_vec();
+        let blocking_payload = payload.clone();
+        self.cancellable(
+            cancelled,
+            move |mut client| {
+                client.unary_rpc_blocking(
+                    MessageType::InjectContainerCaRequest,
+                    &blocking_payload,
+                    MessageType::InjectContainerCaResponse,
+                )
+            },
+            move |mut client| async move {
+                client
+                    .unary_rpc(
+                        MessageType::InjectContainerCaRequest,
+                        &payload,
+                        MessageType::InjectContainerCaResponse,
+                    )
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Synchronous [`Self::inject_container_ca`] for callers already running on
+    /// a blocking worker over the HV blocking transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the blocking RPC fails.
+    pub fn inject_container_ca_blocking(
+        &mut self,
+        request: &InjectContainerCaRequest,
+    ) -> Result<InjectContainerCaResponse> {
+        let payload = request.encode_to_vec();
+        self.unary_rpc_blocking(
+            MessageType::InjectContainerCaRequest,
+            &payload,
+            MessageType::InjectContainerCaResponse,
+        )
     }
 }
 
@@ -199,6 +255,84 @@ mod tests {
                     .unwrap();
                 peer.join().unwrap();
                 assert!(result.unwrap_err().to_string().contains("cancelled"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inject_container_ca_round_trips_and_honours_cancellation_on_both_transports() {
+        for blocking in [false, true] {
+            for reply in [true, false] {
+                let (client, mut guest) = connection(blocking);
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let peer = std::thread::spawn(move || {
+                    receive(&mut guest, MessageType::PingRequest);
+                    guest
+                        .write_all(&wire::build_message(
+                            MessageType::PingResponse,
+                            "",
+                            &AgentPingResponse {
+                                protocol_version: AGENT_PROTOCOL_VERSION,
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ))
+                        .unwrap();
+                    let payload = receive(&mut guest, MessageType::InjectContainerCaRequest);
+                    let req = InjectContainerCaRequest::decode_from_slice(&payload).unwrap();
+                    assert_eq!(req.container_id, "ctr-123");
+                    assert_eq!(req.ca_fingerprint, "sha256:abcd");
+                    started.send(()).unwrap();
+                    if reply {
+                        guest
+                            .write_all(&wire::build_message(
+                                MessageType::InjectContainerCaResponse,
+                                "",
+                                &InjectContainerCaResponse {
+                                    injected: true,
+                                    warnings: vec!["skipped custom mount".into()],
+                                    applied_fingerprint: "sha256:abcd".into(),
+                                    ..Default::default()
+                                }
+                                .encode_to_vec(),
+                            ))
+                            .unwrap();
+                    }
+                    assert_eq!(guest.read(&mut [0; 1]).unwrap(), 0);
+                });
+
+                let cancelled = CancellationToken::new();
+                let op_cancel = cancelled.clone();
+                let op = tokio::spawn(async move {
+                    client
+                        .inject_container_ca(
+                            InjectContainerCaRequest {
+                                container_id: "ctr-123".into(),
+                                ca_pem: "-----BEGIN CERTIFICATE-----\n...\n".into(),
+                                ca_fingerprint: "sha256:abcd".into(),
+                                ..Default::default()
+                            },
+                            &op_cancel,
+                        )
+                        .await
+                });
+                ready.await.unwrap();
+                if !reply {
+                    cancelled.cancel();
+                }
+                let result = tokio::time::timeout(Duration::from_secs(2), op)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if reply {
+                    let resp = result.unwrap();
+                    assert!(resp.injected);
+                    assert_eq!(resp.applied_fingerprint, "sha256:abcd");
+                    assert_eq!(resp.warnings, vec!["skipped custom mount"]);
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("cancelled"));
+                }
+                peer.join().unwrap();
             }
         }
     }

@@ -13,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::btrfs::{ensure_data_mount, ensure_no_legacy_live_sandboxes};
 use super::runtime_cache::ensure_local_runtime;
-use crate::sandbox::SandboxService;
+use crate::sandbox::SandboxRuntime;
 
-/// Returns the global [`SandboxService`] singleton.
+/// Returns the global [`SandboxRuntime`] singleton.
 ///
 /// The service is initialised lazily on the first call. The nested-virt
 /// prerequisite is probed first, then the persistent Btrfs data volume is
@@ -25,8 +25,8 @@ use crate::sandbox::SandboxService;
 /// sandbox operations degrade instead of crashing the agent.
 pub(super) fn sandbox_service(
     dns: &Arc<crate::dns_server::GuestDnsServer>,
-) -> Result<&'static Arc<SandboxService>, &'static (i32, String)> {
-    static SERVICE: OnceLock<Result<Arc<SandboxService>, (i32, String)>> = OnceLock::new();
+) -> Result<&'static SandboxRuntime, &'static (i32, String)> {
+    static SERVICE: OnceLock<Result<SandboxRuntime, (i32, String)>> = OnceLock::new();
     SERVICE
         .get_or_init(|| {
             if let Err(reason) = crate::sandbox::probe_kvm() {
@@ -42,7 +42,7 @@ pub(super) fn sandbox_service(
                 return Err((503, reason));
             }
             let config = crate::config::load();
-            match crate::sandbox::new_service(config, Arc::clone(dns)) {
+            match crate::sandbox::new_runtime(config, Arc::clone(dns)) {
                 Ok(svc) => {
                     tracing::info!("sandbox service initialised");
                     Ok(svc)
@@ -93,14 +93,15 @@ where
         }
     }
 
-    let svc = match sandbox_service(dns) {
-        Ok(s) => Arc::clone(s),
+    let runtime = match sandbox_service(dns) {
+        Ok(rt) => rt,
         Err((code, reason)) => {
             send_sandbox_error(stream, trace_id, *code, reason).await?;
             return Ok(());
         }
     };
-    dispatch::handle_message(&svc, stream, msg_type, trace_id, payload).await
+
+    dispatch::handle_message(&runtime.service, stream, msg_type, trace_id, payload).await
 }
 
 /// Write a single `Error` frame for a request the service never saw.

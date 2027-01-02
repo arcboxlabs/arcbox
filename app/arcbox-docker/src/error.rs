@@ -44,6 +44,10 @@ pub enum DockerError {
     #[error("Bad request: {0}")]
     BadRequest(String),
 
+    /// Request payload exceeds the configured byte limit.
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
     /// Conflict (e.g., container already exists).
     #[error("Conflict: {0}")]
     Conflict(String),
@@ -89,6 +93,7 @@ impl DockerError {
             | Self::NetworkNotFound(_)
             | Self::ExecNotFound(_) => StatusCode::NOT_FOUND,
             Self::InvalidParameter(_) | Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Server(_) | Self::Context(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::GuestUnavailable(_) => StatusCode::BAD_GATEWAY,
@@ -144,4 +149,25 @@ impl IntoResponse for DockerError {
 
         (status, axum::Json(body)).into_response()
     }
+}
+
+/// Reads an HTTP request body up to `limit` bytes, returning [`DockerError::PayloadTooLarge`]
+/// (`413 Payload Too Large`) as soon as `limit` is exceeded without buffering further data.
+pub(crate) async fn read_bounded_body(
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<bytes::Bytes> {
+    use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+
+    Limited::new(body, limit)
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .map_err(|err| {
+            if err.is::<LengthLimitError>() {
+                DockerError::PayloadTooLarge(format!("request body exceeds {limit} bytes"))
+            } else {
+                DockerError::BadRequest(format!("failed to read request body: {err}"))
+            }
+        })
 }

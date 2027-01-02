@@ -11,11 +11,17 @@ pub const VIRTIO_NET_HDR_SIZE: usize = 12;
 /// (scatter-gather within one avail entry, so `num_buffers` is always 1),
 /// and publishes the completion to the used ring.
 ///
+/// When `stamp_gso` is `true` (`primary_net`), TCP/IPv4 frames exceeding
+/// 1500 bytes (emitted with partial pseudo-header checksums by `splicetcp`)
+/// receive `VIRTIO_NET_HDR_F_NEEDS_CSUM` and `VIRTIO_NET_HDR_GSO_TCPV4`.
+/// When `stamp_gso` is `false` (`bridge_net`), finalized full-MTU Ethernet
+/// frames (`1501..=1514` bytes from `vmnet`) keep `flags = 0` and `gso_type = 0`.
+///
 /// Returns `Some(notify)` when the frame was injected — `notify` is the
 /// interrupt-suppression decision from [`SplitQueue::push_used`] — or
 /// `None` when no RX descriptor was available or nothing could be
 /// written (the avail entry is left unconsumed for a later retry).
-pub fn inject_one_frame(queue: &mut SplitQueue, frame: &[u8]) -> Option<bool> {
+pub fn inject_one_frame(queue: &mut SplitQueue, frame: &[u8], stamp_gso: bool) -> Option<bool> {
     if queue.size() == 0 {
         return None;
     }
@@ -71,7 +77,8 @@ pub fn inject_one_frame(queue: &mut SplitQueue, frame: &[u8]) -> Option<bool> {
                 // Requires the frame to have a partial (pseudo-header) checksum
                 // in the TCP checksum field — build_tcp_data_frame_partial_csum
                 // provides this.
-                if written == 0
+                if stamp_gso
+                    && written == 0
                     && hdr_bytes >= 10
                     && frame.len() > 1500
                     && frame.len() >= 54
@@ -215,7 +222,7 @@ mod tests {
         let mut q = ram.queue(false);
 
         let frame = [0xAAu8; 100];
-        let notify = inject_one_frame(&mut q, &frame);
+        let notify = inject_one_frame(&mut q, &frame, true);
 
         assert_eq!(notify, Some(true)); // no EVENT_IDX, no NO_INTERRUPT
         assert_eq!(ram.used_idx(), 1);
@@ -238,7 +245,7 @@ mod tests {
         let mut q = ram.queue(false);
 
         let frame: Vec<u8> = (0..100u8).collect();
-        let notify = inject_one_frame(&mut q, &frame);
+        let notify = inject_one_frame(&mut q, &frame, true);
 
         assert_eq!(notify, Some(true));
         assert_eq!(ram.used_entry(0), (0, 112));
@@ -251,7 +258,7 @@ mod tests {
     fn returns_none_when_ring_is_empty() {
         let mut ram = TestRam::new();
         let mut q = ram.queue(false);
-        assert_eq!(inject_one_frame(&mut q, &[0u8; 64]), None);
+        assert_eq!(inject_one_frame(&mut q, &[0u8; 64], true), None);
         assert_eq!(ram.used_idx(), 0);
     }
 
@@ -264,12 +271,12 @@ mod tests {
         ram.set_avail_idx(1);
         let mut q = ram.queue(false);
 
-        assert_eq!(inject_one_frame(&mut q, &[0u8; 64]), None);
+        assert_eq!(inject_one_frame(&mut q, &[0u8; 64], true), None);
         assert_eq!(ram.used_idx(), 0, "no completion published");
         // The avail entry was not consumed: a repost by the guest (same slot,
         // now writable) succeeds without the entry having been lost.
         ram.write_desc(0, DATA_OFF as u64, 2048, WRITE, 0);
-        assert_eq!(inject_one_frame(&mut q, &[0u8; 64]), Some(true));
+        assert_eq!(inject_one_frame(&mut q, &[0u8; 64], true), Some(true));
         assert_eq!(ram.used_idx(), 1);
     }
 
@@ -288,7 +295,7 @@ mod tests {
         frame[14] = 0x45;
         frame[23] = 6;
 
-        assert!(inject_one_frame(&mut q, &frame).is_some());
+        assert!(inject_one_frame(&mut q, &frame, true).is_some());
         let hdr = ram.data(0, VIRTIO_NET_HDR_SIZE);
         assert_eq!(hdr[0], 1, "NEEDS_CSUM");
         assert_eq!(hdr[1], 1, "GSO_TCPV4");
@@ -297,6 +304,48 @@ mod tests {
         assert_eq!(u16::from_le_bytes([hdr[6], hdr[7]]), 34); // csum_start
         assert_eq!(u16::from_le_bytes([hdr[8], hdr[9]]), 16); // csum_offset
         assert_eq!(u16::from_le_bytes([hdr[10], hdr[11]]), 1); // num_buffers
+    }
+
+    #[test]
+    fn finalized_1514_byte_ethernet_frame_respects_stamp_gso_flag() {
+        let mut ram = TestRam::new();
+        ram.write_desc(0, DATA_OFF as u64, 2048, WRITE, 0);
+        ram.write_desc(1, (DATA_OFF + 2048) as u64, 2048, WRITE, 0);
+        ram.post_avail(0, 0);
+        ram.post_avail(1, 1);
+        ram.set_avail_idx(2);
+        let mut q = ram.queue(false);
+
+        // Standard 1514-byte full-MTU finalized Ethernet IPv4/TCP frame (14B Eth + 1500B IP).
+        let mut frame = vec![0x5Au8; 1514];
+        frame[12] = 0x08;
+        frame[13] = 0x00;
+        frame[14] = 0x45; // IPv4, IHL=5
+        frame[16..18].copy_from_slice(&1500u16.to_be_bytes());
+        frame[23] = 6; // TCP
+        frame[50..52].copy_from_slice(&0xBEEFu16.to_be_bytes()); // finalized TCP checksum
+
+        // Mode 1 (`bridge_net`, `stamp_gso = false`): finalized 1514B frame keeps flags=0, gso_type=0.
+        assert_eq!(inject_one_frame(&mut q, &frame, false), Some(true));
+        let bridge_hdr = ram.data(0, VIRTIO_NET_HDR_SIZE);
+        assert_eq!(
+            &bridge_hdr[..10],
+            &[0u8; 10],
+            "bridge_net must not stamp NEEDS_CSUM/GSO"
+        );
+        assert_eq!(u16::from_le_bytes([bridge_hdr[10], bridge_hdr[11]]), 1);
+        assert_eq!(ram.data(VIRTIO_NET_HDR_SIZE, 1514), &frame[..]);
+
+        // Mode 2 (`primary_net`, `stamp_gso = true`): partial-csum >1500B frame gets NEEDS_CSUM | GSO_TCPV4.
+        assert_eq!(inject_one_frame(&mut q, &frame, true), Some(true));
+        let primary_hdr = ram.data(2048, VIRTIO_NET_HDR_SIZE);
+        assert_eq!(primary_hdr[0], 1, "flags = VIRTIO_NET_HDR_F_NEEDS_CSUM");
+        assert_eq!(primary_hdr[1], 1, "gso_type = VIRTIO_NET_HDR_GSO_TCPV4");
+        assert_eq!(u16::from_le_bytes([primary_hdr[2], primary_hdr[3]]), 54);
+        assert_eq!(u16::from_le_bytes([primary_hdr[4], primary_hdr[5]]), 1460);
+        assert_eq!(u16::from_le_bytes([primary_hdr[6], primary_hdr[7]]), 34);
+        assert_eq!(u16::from_le_bytes([primary_hdr[8], primary_hdr[9]]), 16);
+        assert_eq!(u16::from_le_bytes([primary_hdr[10], primary_hdr[11]]), 1);
     }
 
     #[test]
@@ -311,7 +360,7 @@ mod tests {
         ram.set_used_event(1);
         let mut q = ram.queue(true);
 
-        assert_eq!(inject_one_frame(&mut q, &[1u8; 32]), Some(false));
-        assert_eq!(inject_one_frame(&mut q, &[2u8; 32]), Some(true));
+        assert_eq!(inject_one_frame(&mut q, &[1u8; 32], true), Some(false));
+        assert_eq!(inject_one_frame(&mut q, &[2u8; 32], true), Some(true));
     }
 }

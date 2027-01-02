@@ -179,8 +179,9 @@ impl SandboxService {
         let mut request = sandbox_v1::CreateSandboxRequest::decode_from_slice(payload)
             .map_err(|e| SandboxError::Decode(e.to_string()))?;
         self.validate_dns_id(&request.id)?;
-        if create_uses_network(&request) {
-            self.manager.wait_startup_cleanup_complete().await;
+        if let Some(net) = request.network.as_option() {
+            let canonical = convert::network_spec_from_proto(net)?;
+            request.network = Some(convert::network_spec_to_proto(&canonical)).into();
         }
         // Catalog resolution runs BEFORE both idempotency layers: the pinned
         // canonical ref (`name:version@digest`) is substituted into the
@@ -191,6 +192,9 @@ impl SandboxService {
         // in here too, so the key hashes the effective workload and the
         // `no_default_*` flags need no key-domain change.
         let source = self.resolve_template_source(&mut request)?;
+        if create_uses_network(&request) {
+            self.manager.wait_startup_cleanup_complete().await;
+        }
         let _operation = self.operations.lock(&request.id).await;
         let create_key = crate::create_key::create_key(&request);
         if request.id.is_empty() {
@@ -238,9 +242,17 @@ impl SandboxService {
             .manager
             .get_template(request.template.trim())
             .map_err(SandboxError::from)?;
+        let network_default = self
+            .manager
+            .template_network_default(&resolved.name, &resolved.entry.version)
+            .map_err(SandboxError::from)?;
         templates::validate_template_overrides(request)?;
         request.template = resolved.canonical_ref();
-        templates::merge_template_defaults(request, &resolved.entry.defaults);
+        templates::merge_template_defaults_with_network(
+            request,
+            &resolved.entry.defaults,
+            network_default.as_ref(),
+        );
         Ok(templates::TemplateSource::Catalog(Box::new(resolved)))
     }
 
@@ -265,7 +277,7 @@ impl SandboxService {
             });
         }
 
-        let mut spec = proto_to_spec(request);
+        let mut spec = proto_to_spec(request)?;
 
         // V1 contract: reject declared-but-unimplemented spec fields
         // explicitly instead of silently ignoring them.
@@ -664,16 +676,18 @@ fn completed_create_is_stale(state: Result<ComputerState, ComputerError>) -> boo
 }
 
 /// Convert a `CreateSandboxRequest` proto to a [`ComputerSpec`].
-fn proto_to_spec(req: sandbox_v1::CreateSandboxRequest) -> ComputerSpec {
+fn proto_to_spec(req: sandbox_v1::CreateSandboxRequest) -> Result<ComputerSpec, SandboxError> {
     // An unset `limits`/`network` field derefs to the default instance, and
     // an unknown wire value falls back to UNSPECIFIED — the proto3 defaults.
     let (vcpus, memory_mib) = (req.limits.vcpus, req.limits.memory_mib);
-    let mode = match req.network.mode.as_known().unwrap_or_default() {
-        sandbox_v1::NetworkMode::None => "none",
-        // UNSPECIFIED defaults to a networked sandbox.
-        sandbox_v1::NetworkMode::Enabled | sandbox_v1::NetworkMode::Unspecified => "tap",
+    let network = match req.network.as_option() {
+        Some(net) => convert::network_spec_from_proto(net)?,
+        None => ComputerNetworkSpec {
+            mode: "tap".into(),
+            ..Default::default()
+        },
     };
-    ComputerSpec {
+    Ok(ComputerSpec {
         id: if req.id.is_empty() {
             None
         } else {
@@ -700,7 +714,7 @@ fn proto_to_spec(req: sandbox_v1::CreateSandboxRequest) -> ComputerSpec {
                 readonly: m.readonly,
             })
             .collect(),
-        network: ComputerNetworkSpec { mode: mode.into() },
+        network,
         ttl_seconds: req.ttl_seconds,
         ssh_public_key: req.ssh_public_key,
         idle_timeout_seconds: req.idle_timeout_seconds,
@@ -709,7 +723,7 @@ fn proto_to_spec(req: sandbox_v1::CreateSandboxRequest) -> ComputerSpec {
         // never names a snapshot or a probe directly (CORE-54).
         template_warm: None,
         ready_probe: None,
-    }
+    })
 }
 
 /// Map the wire idle policy onto the manager's; `UNSPECIFIED` (and unknown

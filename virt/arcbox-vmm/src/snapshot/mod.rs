@@ -1,4 +1,5 @@
 //! Snapshot and restore support for virtual machines and containers.
+#![allow(clippy::unused_async_trait_impl)]
 
 mod compression;
 mod container;

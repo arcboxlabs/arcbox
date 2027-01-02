@@ -3,13 +3,14 @@
 //! `/etc/docker/daemon.json` is the union of two sources. ArcBox owns the
 //! keys the runtime depends on — container DNS and `host-gateway` through
 //! the gateway, the bridge address pool the host routes to, direct
-//! routing, the `nofile` ulimit, and the containerd image store — and the
-//! operator supplies the rest (`registry-mirrors`, `insecure-registries`,
-//! anything else dockerd accepts) through `[docker]` in the host's
-//! `config.toml`, which the host renders into the shared data directory
-//! before boot. The operator's keys are merged last, but never over an
-//! owned key: a wrong `bip` would break every container's connectivity, so
-//! those are dropped with a warning rather than honoured.
+//! routing, the `nofile` ulimit, and the containerd image store — and
+//! also seeds overridable defaults such as BuildKit's GC retention limit.
+//! The operator supplies overrides (`registry-mirrors`, `insecure-registries`,
+//! `builder`, or anything else dockerd accepts) through `[docker]` in the
+//! host's `config.toml`, which the host renders into the shared data
+//! directory before boot. Operator keys merge over overridable defaults,
+//! while owned keys are dropped with a warning rather than honoured because
+//! a wrong `bip` or `dns` would break container connectivity.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,6 +22,17 @@ use serde_json::{Map, Value, json};
 /// Target NOFILE limit for the guest VM, matching Docker Desktop / OrbStack.
 /// Used by both the init-time rlimit raise and the `daemon.json` ulimit.
 pub const NOFILE_LIMIT: u64 = 1_048_576;
+
+/// Default BuildKit GC cache retention limit in `daemon.json`.
+///
+/// `/var/lib/docker/buildkit` is bind-mounted onto the small (~2 GiB) ext4
+/// metadata volume while layer snapshots live on the Btrfs data volume.
+/// Without an explicit budget, BuildKit derives its GC cap from `statfs` on
+/// `/var/lib/docker/buildkit` (~1.86 GiB max used space, ~488 MiB cache-mount
+/// cap) and immediately evicts multi-gigabyte builds. Kept out of
+/// [`OWNED_KEYS`] so operators can override `"builder"` via `[docker.engine]`
+/// in `config.toml`.
+pub const DEFAULT_BUILDKIT_KEEP_STORAGE: &str = "20GB";
 
 /// The guest's uplink gateway. The host datapath answers DNS on it and
 /// splices TCP and UDP addressed to it into the Mac's loopback
@@ -117,6 +129,71 @@ fn owned_keys(network: ContainerNetwork) -> Map<String, Value> {
     map
 }
 
+/// Overridable defaults seeded before operator overrides are merged.
+fn overridable_defaults() -> Map<String, Value> {
+    let Value::Object(map) = json!({
+        "builder": {
+            "gc": {
+                "defaultKeepStorage": DEFAULT_BUILDKIT_KEEP_STORAGE,
+                "enabled": true
+            }
+        }
+    }) else {
+        unreachable!("json! object literal")
+    };
+    map
+}
+
+/// Recursively merges an operator override into an overridable default value.
+///
+/// Deep-merging preserves sibling defaults — e.g. setting only
+/// `builder.gc.defaultKeepStorage` keeps `builder.gc.enabled = true` (Go's
+/// `BuilderGCConfig.Enabled` is a plain `bool` that would otherwise unmarshal
+/// as `false` and disable GC), and setting `builder.entitlements` keeps
+/// `builder.gc`. When the operator replaces the retention strategy via
+/// `defaultReservedSpace` or an explicit `policy` without naming
+/// `defaultKeepStorage`, the default `defaultKeepStorage` is cleared.
+fn merge_override(target: &mut Value, override_value: Value) {
+    match (target, override_value) {
+        (Value::Object(target_map), Value::Object(override_map)) => {
+            if (override_map.contains_key("defaultReservedSpace")
+                || override_map.contains_key("policy"))
+                && !override_map.contains_key("defaultKeepStorage")
+            {
+                target_map.remove("defaultKeepStorage");
+            }
+            for (key, value) in override_map {
+                match target_map.get_mut(&key) {
+                    Some(existing) => merge_override(existing, value),
+                    None => {
+                        target_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        (target_slot, value) => *target_slot = value,
+    }
+}
+
+fn sort_object_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            for (key, mut child) in entries {
+                sort_object_keys(&mut child);
+                map.insert(key, child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sort_object_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The rendered `daemon.json`, plus the operator keys that were refused.
 #[derive(Debug)]
 pub struct DaemonJson {
@@ -126,20 +203,28 @@ pub struct DaemonJson {
     pub refused: Vec<String>,
 }
 
-/// Builds `daemon.json` from the managed keys and the operator's overrides.
+/// Builds `daemon.json` from the managed keys, overridable defaults, and the
+/// operator's overrides.
 ///
 /// Keys are emitted in sorted order so the file is stable across boots and
 /// diffs cleanly.
 #[must_use]
 pub fn render(network: ContainerNetwork, overrides: Map<String, Value>) -> DaemonJson {
-    let mut merged: BTreeMap<String, Value> = owned_keys(network).into_iter().collect();
+    let mut merged: BTreeMap<String, Value> = overridable_defaults().into_iter().collect();
+    merged.extend(owned_keys(network));
+
     let mut refused = Vec::new();
     for (key, value) in overrides {
         if OWNED_KEYS.contains(&key.as_str()) {
             refused.push(key);
+        } else if let Some(existing) = merged.get_mut(&key) {
+            merge_override(existing, value);
         } else {
             merged.insert(key, value);
         }
+    }
+    for value in merged.values_mut() {
+        sort_object_keys(value);
     }
     let content = serde_json::to_string_pretty(&merged).expect("BTreeMap<String, Value> is JSON");
     DaemonJson { content, refused }
@@ -212,6 +297,144 @@ mod tests {
             default_daemon_json()["features"]["containerd-snapshotter"],
             true
         );
+    }
+
+    #[test]
+    fn daemon_json_sets_default_buildkit_gc_keep_storage() {
+        let value = default_daemon_json();
+        assert_eq!(value["builder"]["gc"]["enabled"], true);
+        assert_eq!(
+            value["builder"]["gc"]["defaultKeepStorage"],
+            DEFAULT_BUILDKIT_KEEP_STORAGE
+        );
+        assert!(
+            !OWNED_KEYS.contains(&"builder"),
+            "builder must remain overridable by the operator"
+        );
+    }
+
+    #[test]
+    fn owned_and_overridable_default_key_sets_do_not_overlap() {
+        for key in owned_keys(ContainerNetwork::default()).keys() {
+            assert!(
+                OWNED_KEYS.contains(&key.as_str()),
+                "owned key {key} missing from OWNED_KEYS"
+            );
+        }
+        for key in overridable_defaults().keys() {
+            assert!(
+                !OWNED_KEYS.contains(&key.as_str()),
+                "overridable default {key} must not appear in OWNED_KEYS"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_can_override_builder_keep_storage_without_losing_enabled() {
+        let Value::Object(overrides) = json!({
+            "builder": {
+                "gc": {
+                    "defaultKeepStorage": "50GB"
+                }
+            }
+        }) else {
+            unreachable!()
+        };
+
+        let rendered = render(ContainerNetwork::default(), overrides);
+        let value: Value = serde_json::from_str(&rendered.content).unwrap();
+
+        assert_eq!(rendered.refused, Vec::<String>::new());
+        assert_eq!(value["builder"]["gc"]["enabled"], true);
+        assert_eq!(value["builder"]["gc"]["defaultKeepStorage"], "50GB");
+    }
+
+    #[test]
+    fn operator_can_disable_builder_gc_or_replace_retention_strategy() {
+        let Value::Object(disable_overrides) = json!({
+            "builder": {
+                "gc": {
+                    "enabled": false
+                }
+            }
+        }) else {
+            unreachable!()
+        };
+        let disabled = render(ContainerNetwork::default(), disable_overrides);
+        let disabled_val: Value = serde_json::from_str(&disabled.content).unwrap();
+        assert_eq!(disabled.refused, Vec::<String>::new());
+        assert_eq!(disabled_val["builder"]["gc"]["enabled"], false);
+
+        let Value::Object(reserved_overrides) = json!({
+            "builder": {
+                "gc": {
+                    "defaultReservedSpace": "40GB"
+                }
+            }
+        }) else {
+            unreachable!()
+        };
+        let reserved = render(ContainerNetwork::default(), reserved_overrides);
+        let reserved_val: Value = serde_json::from_str(&reserved.content).unwrap();
+        assert_eq!(reserved.refused, Vec::<String>::new());
+        assert_eq!(reserved_val["builder"]["gc"]["enabled"], true);
+        assert_eq!(
+            reserved_val["builder"]["gc"]["defaultReservedSpace"],
+            "40GB"
+        );
+        assert!(
+            reserved_val["builder"]["gc"]
+                .get("defaultKeepStorage")
+                .is_none()
+        );
+
+        let Value::Object(policy_overrides) = json!({
+            "builder": {
+                "gc": {
+                    "policy": [{ "keepStorage": "10GB", "all": true }]
+                }
+            }
+        }) else {
+            unreachable!()
+        };
+        let policy = render(ContainerNetwork::default(), policy_overrides);
+        let policy_val: Value = serde_json::from_str(&policy.content).unwrap();
+        assert_eq!(policy.refused, Vec::<String>::new());
+        assert_eq!(policy_val["builder"]["gc"]["enabled"], true);
+        assert_eq!(
+            policy_val["builder"]["gc"]["policy"],
+            json!([{ "all": true, "keepStorage": "10GB" }])
+        );
+        assert!(
+            policy_val["builder"]["gc"]
+                .get("defaultKeepStorage")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn operator_builder_entitlements_preserve_default_gc_and_owned_keys_stay_protected() {
+        let Value::Object(overrides) = json!({
+            "builder": {
+                "entitlements": {
+                    "network-host": false
+                }
+            },
+            "default-ulimits": {
+                "nofile": { "Name": "nofile", "Soft": 1024, "Hard": 4096 }
+            }
+        }) else {
+            unreachable!()
+        };
+
+        let rendered = render(ContainerNetwork::default(), overrides);
+        let value: Value = serde_json::from_str(&rendered.content).unwrap();
+
+        assert_eq!(rendered.refused, vec!["default-ulimits"]);
+        assert_eq!(value["builder"]["entitlements"]["network-host"], false);
+        assert_eq!(value["builder"]["gc"]["enabled"], true);
+        assert_eq!(value["builder"]["gc"]["defaultKeepStorage"], "20GB");
+        assert_eq!(value["default-ulimits"]["nofile"]["Soft"], NOFILE_LIMIT);
     }
 
     #[test]

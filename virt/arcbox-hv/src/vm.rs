@@ -11,6 +11,35 @@ use crate::error::{self, HvResult};
 use crate::ffi;
 use crate::memory::MemoryPermission;
 
+/// A stage-2 (IPA) translation granule: the page size Hypervisor.framework
+/// uses to map guest physical memory onto host memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpaGranule {
+    /// 4 KiB, matching guests that use 4 KiB pages.
+    Size4KiB,
+    /// 16 KiB, the host's own page size.
+    Size16KiB,
+}
+
+impl IpaGranule {
+    /// Returns the `hv_ipa_granule_t` value.
+    const fn raw(self) -> u32 {
+        match self {
+            Self::Size4KiB => ffi::HV_IPA_GRANULE_4KB,
+            Self::Size16KiB => ffi::HV_IPA_GRANULE_16KB,
+        }
+    }
+
+    /// Returns the granule an `hv_ipa_granule_t` value names, if any.
+    const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            ffi::HV_IPA_GRANULE_4KB => Some(Self::Size4KiB),
+            ffi::HV_IPA_GRANULE_16KB => Some(Self::Size16KiB),
+            _ => None,
+        }
+    }
+}
+
 /// Handle to a Hypervisor.framework VM instance.
 ///
 /// Dropping this struct destroys the VM and releases all associated resources
@@ -39,15 +68,42 @@ impl HvVm {
     ///
     /// Available since macOS 13.0.
     pub fn with_ipa_size(ipa_bits: u32) -> HvResult<Self> {
+        Self::with_ipa_size_and_granule(ipa_bits, None).map(|(vm, _)| vm)
+    }
+
+    /// Creates a new VM with a custom IPA size and stage-2 translation
+    /// granule.
+    ///
+    /// `granule` of `None` keeps the framework's default. Choosing a granule
+    /// needs macOS 26; older systems ignore the request. Returns the VM and
+    /// the granule it was created with, or `None` for the granule when the
+    /// system cannot report it.
+    pub fn with_ipa_size_and_granule(
+        ipa_bits: u32,
+        granule: Option<IpaGranule>,
+    ) -> HvResult<(Self, Option<IpaGranule>)> {
         let config = unsafe { ffi::hv_vm_config_create() };
         if config.is_null() {
             return Err(crate::error::HvError::NoResources);
         }
         // Note: config is a framework-managed object; no explicit free needed.
         error::check(unsafe { ffi::hv_vm_config_set_ipa_size(config, ipa_bits) })?;
+        let effective = match ffi::ipa_granule_fns() {
+            Some((set, get)) => {
+                if let Some(granule) = granule {
+                    // SAFETY: `config` is a live configuration object.
+                    error::check(unsafe { set(config, granule.raw()) })?;
+                }
+                let mut raw = u32::MAX;
+                // SAFETY: as above; `raw` is written on success.
+                error::check(unsafe { get(config, &raw mut raw) })?;
+                IpaGranule::from_raw(raw)
+            }
+            None => None,
+        };
         error::check(unsafe { ffi::hv_vm_create(config) })?;
-        debug!(ipa_bits, "hypervisor VM created");
-        Ok(Self { _private: () })
+        debug!(ipa_bits, granule = ?effective, "hypervisor VM created");
+        Ok((Self { _private: () }, effective))
     }
 
     /// Maps a region of host memory into the guest physical address space.
@@ -139,6 +195,29 @@ mod tests {
     #[ignore = "requires com.apple.security.hypervisor entitlement"]
     fn create_and_destroy_vm() {
         let vm = HvVm::new().expect("hv_vm_create failed — is the entitlement set?");
+        drop(vm);
+    }
+
+    #[test]
+    fn ipa_granule_round_trips_through_its_raw_value() {
+        for granule in [IpaGranule::Size4KiB, IpaGranule::Size16KiB] {
+            assert_eq!(IpaGranule::from_raw(granule.raw()), Some(granule));
+        }
+        assert_eq!(IpaGranule::from_raw(2), None);
+    }
+
+    /// On macOS 26 and later the VM reports the granule it was asked for;
+    /// earlier systems report none.
+    #[test]
+    #[ignore = "requires com.apple.security.hypervisor entitlement"]
+    fn create_vm_with_4kib_granule() {
+        let (vm, granule) = HvVm::with_ipa_size_and_granule(40, Some(IpaGranule::Size4KiB))
+            .expect("VM create failed");
+        if ffi::ipa_granule_fns().is_some() {
+            assert_eq!(granule, Some(IpaGranule::Size4KiB));
+        } else {
+            assert_eq!(granule, None);
+        }
         drop(vm);
     }
 

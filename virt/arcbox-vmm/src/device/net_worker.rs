@@ -37,10 +37,17 @@ pub struct NetRxWorkerSlot {
     /// Channel for promoted inline (vhost-style) TCP connections.
     inline_conn_channel:
         Mutex<Option<crossbeam_channel::Receiver<arcbox_net_inject::inline_conn::InlineConn>>>,
+    /// Waker rung on shutdown/checkpoint before joining `rx-inject`.
+    inject_waker: Mutex<Option<arcbox_net_inject::wake::InjectWaker>>,
+    /// Idle event waiter handed to `RxInjectThread` at spawn time.
+    inject_waiter: Mutex<Option<arcbox_net_inject::wake::InjectWaiter>>,
+    /// Whether incoming >1500-byte TCPv4 frames carry partial checksums and
+    /// require virtio-net GSO headers (`true` on `primary_net`, `false` on `bridge_net`).
+    stamp_gso: bool,
 }
 
 impl NetRxWorkerSlot {
-    pub fn new() -> Self {
+    pub fn new(stamp_gso: bool) -> Self {
         Self {
             handle: Mutex::new(None),
             irq_callback: None,
@@ -48,6 +55,9 @@ impl NetRxWorkerSlot {
             host_fd: Mutex::new(None),
             rx_inject_channel: Mutex::new(None),
             inline_conn_channel: Mutex::new(None),
+            inject_waker: Mutex::new(None),
+            inject_waiter: Mutex::new(None),
+            stamp_gso,
         }
     }
 
@@ -89,6 +99,22 @@ impl NetRxWorkerSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
     }
 
+    /// Stores the `rx-inject` idle waker and waiter pair.
+    pub fn set_rx_inject_wake(
+        &self,
+        waker: arcbox_net_inject::wake::InjectWaker,
+        waiter: arcbox_net_inject::wake::InjectWaiter,
+    ) {
+        *self
+            .inject_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+        *self
+            .inject_waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waiter);
+    }
+
     /// Stores the inline connection channel.
     pub fn set_inline_conn_channel(
         &self,
@@ -100,8 +126,16 @@ impl NetRxWorkerSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
     }
 
-    /// Takes the thread handle for join on shutdown.
+    /// Wakes any parked `rx-inject` thread and takes the handle for join.
     pub fn take_handle(&self) -> Option<std::thread::JoinHandle<()>> {
+        let waker = self
+            .inject_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         self.handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -122,6 +156,7 @@ impl NetRxWorkerSlot {
         guest_ram_base: *mut u8,
         guest_ram_size: usize,
         guest_ram_gpa: u64,
+        thread_name: &str,
     ) {
         // Guard: only spawn once.
         {
@@ -202,6 +237,28 @@ impl NetRxWorkerSlot {
                     rx
                 });
 
+            let stored_waiter = self
+                .inject_waiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let waiter = match stored_waiter {
+                Some(waiter) => waiter,
+                None => match arcbox_net_inject::wake::pair() {
+                    Ok((waker, waiter)) => {
+                        *self
+                            .inject_waker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+                        waiter
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to create rx-inject wake pipe: {e}");
+                        return;
+                    }
+                },
+            };
+
             let inject_thread = arcbox_net_inject::inject::RxInjectThread {
                 rx: rx_channel,
                 conn_rx,
@@ -210,10 +267,12 @@ impl NetRxWorkerSlot {
                 complete_io,
                 running,
                 event_idx_enabled,
+                waiter,
+                stamp_gso: self.stamp_gso,
             };
 
             match std::thread::Builder::new()
-                .name("rx-inject".to_string())
+                .name(thread_name.to_string())
                 .spawn(move || inject_thread.run())
             {
                 Ok(handle) => {
@@ -222,11 +281,15 @@ impl NetRxWorkerSlot {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
                     tracing::info!(
-                        "Spawned rx-inject thread for primary VirtioNet (channel-based)"
+                        worker = thread_name,
+                        "Spawned rx-inject thread for VirtioNet (channel-based)"
                     );
                 }
                 Err(e) => {
-                    tracing::error!("Failed to spawn rx-inject thread: {e}");
+                    tracing::error!(
+                        worker = thread_name,
+                        "Failed to spawn rx-inject thread: {e}"
+                    );
                 }
             }
             return;
@@ -249,10 +312,16 @@ impl NetRxWorkerSlot {
                 event_idx: event_idx_enabled,
                 completion,
                 running,
+                stamp_gso: self.stamp_gso,
             };
 
+            let legacy_name = if thread_name == "rx-inject" {
+                "net-io".to_string()
+            } else {
+                format!("{thread_name}-io")
+            };
             match std::thread::Builder::new()
-                .name("net-io".to_string())
+                .name(legacy_name.clone())
                 .spawn(move || crate::net_rx_worker::net_rx_worker_loop(ctx))
             {
                 Ok(handle) => {
@@ -260,15 +329,34 @@ impl NetRxWorkerSlot {
                         .handle
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
-                    tracing::info!("Spawned net-io worker thread for primary VirtioNet (legacy)");
+                    tracing::info!(
+                        worker = %legacy_name,
+                        "Spawned net-io worker thread for VirtioNet (legacy)"
+                    );
                 }
                 Err(e) => {
-                    tracing::error!("Failed to spawn net-io worker thread: {e}");
+                    tracing::error!(
+                        worker = %legacy_name,
+                        "Failed to spawn net-io worker thread: {e}"
+                    );
                 }
             }
         }
 
         #[cfg(not(target_os = "macos"))]
         tracing::warn!("net-io: rx_inject_channel unset and no legacy RX worker on this platform");
+    }
+}
+
+impl Drop for NetRxWorkerSlot {
+    fn drop(&mut self) {
+        let waker = self
+            .inject_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }

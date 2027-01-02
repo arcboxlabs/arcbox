@@ -106,6 +106,9 @@ Also shipped, completing the data plane:
 - **events**: `Sandbox::events()` — typed lifecycle events, keepalives
   filtered.
 
+- **templates**: catalog client (`build`, `publish`, `get`, `list`, `delete`) with default limits, cmd/env, ready probe, and outbound egress defaults.
+- **egress policy**: `create` and template defaults expose `network` mode (`enabled`/`none`), `allow_host_ports`, `allow_host`, and `allow_local_network` under default `SandboxRestricted` isolation.
+
 The Rust SDK supports Unix sockets only. Use the TypeScript or Python SDK to connect through a user-managed daemon proxy URL.
 
-Deferred: `wait_for_log` (filter `output()` directly) and Template statics.
+Deferred: `wait_for_log` (filter `output()` directly).

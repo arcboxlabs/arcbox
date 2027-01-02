@@ -12,7 +12,8 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+use arcbox_agent::kubernetes_services::watcher::ServiceWatcher;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -40,11 +41,22 @@ use super::runtime_cache::ensure_local_runtime;
 use crate::rpc::{ErrorResponse, RpcResponse};
 
 const K3S_PID_FILE: &str = "/run/arcbox/k3s.pid";
+const K3S_ETC_KUBECONFIG_PATH: &str = "/etc/rancher/k3s/k3s.yaml";
 const K3S_NAMESPACE: &str = "k8s.io";
 const KUBERNETES_HOST_ENDPOINT: &str = "https://127.0.0.1:16443";
 
 const REQUIRED_KUBERNETES_BINARIES: &[&str] =
     &["containerd", "containerd-shim-runc-v2", "runc", "k3s"];
+
+fn service_watcher() -> &'static ServiceWatcher {
+    static WATCHER: OnceLock<ServiceWatcher> = OnceLock::new();
+    WATCHER.get_or_init(|| {
+        ServiceWatcher::new(vec![
+            PathBuf::from(K3S_KUBECONFIG_PATH),
+            PathBuf::from(K3S_ETC_KUBECONFIG_PATH),
+        ])
+    })
+}
 
 fn kubernetes_control_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -140,6 +152,7 @@ pub(super) async fn handle_kubernetes_load_balancers(
     _req: KubernetesLoadBalancersRequest,
 ) -> RpcResponse {
     if k3s_pid().is_none() {
+        service_watcher().invalidate();
         return RpcResponse::KubernetesLoadBalancers(KubernetesLoadBalancersResponse::default());
     }
     match list_load_balancers().await {
@@ -157,37 +170,10 @@ pub(super) async fn handle_kubernetes_load_balancers(
     }
 }
 
-/// Lists the cluster's LoadBalancer Services through the API server.
-///
-/// Bounded well inside the host's 5 s deadline for a unary RPC on the HV
-/// transport, so a wedged API server yields an error the host can retry
-/// instead of a dropped connection.
+/// Returns the cluster's `LoadBalancer` Services from the in-process HTTPS
+/// Service watcher (0% `kubectl` subprocess overhead).
 async fn list_load_balancers() -> Result<Vec<KubernetesLoadBalancer>> {
-    const LIST_TIMEOUT: Duration = Duration::from_secs(4);
-
-    let k3s_bin = PathBuf::from(ARCBOX_RUNTIME_BIN_DIR).join("k3s");
-    let output = tokio::time::timeout(
-        LIST_TIMEOUT,
-        Command::new(&k3s_bin)
-            .arg("kubectl")
-            .arg(format!("--kubeconfig={K3S_KUBECONFIG_PATH}"))
-            .arg("--request-timeout=3s")
-            .args(["get", "--raw", "/api/v1/services"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("kubectl did not answer in time")?
-    .context("failed to run kubectl")?;
-    if !output.status.success() {
-        bail!(
-            "kubectl exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    crate::kubernetes_services::load_balancers(&output.stdout)
-        .context("kubectl returned an unexpected Service list")
+    service_watcher().get_load_balancers().await
 }
 
 async fn do_start_kubernetes() -> KubernetesStartResponse {
@@ -271,6 +257,9 @@ async fn do_start_kubernetes() -> KubernetesStartResponse {
         status = collect_kubernetes_status().await;
     }
 
+    if status.api_ready {
+        service_watcher().ensure_watching();
+    }
     if !notes.is_empty() {
         status.detail = format!("{}; {}", notes.join("; "), status.detail);
     }
@@ -289,6 +278,7 @@ async fn do_stop_kubernetes() -> KubernetesStopResponse {
 }
 
 async fn do_stop_kubernetes_locked() -> KubernetesStopResponse {
+    service_watcher().invalidate();
     let Some(pid) = k3s_pid() else {
         return KubernetesStopResponse {
             stopped: true,

@@ -24,9 +24,9 @@ use tracing::{debug, warn};
 
 use crate::context::DaemonContext;
 
-/// How often the Service list is polled while Kubernetes runs. One listing
-/// costs the guest ~55 ms of CPU (a `k3s kubectl` run, measured on k3s
-/// v1.36), next to the ~70 ms per second k3s spends idle.
+/// How often the Service list is polled while Kubernetes runs. Listings
+/// read the guest agent's in-process `ServiceWatcher` cache over one kept
+/// connection without spawning `k3s kubectl` (`P-05`).
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Consecutive failed listings after which the failure is logged as a
@@ -203,6 +203,11 @@ mod tests {
     /// Counts listings and answers each with an empty cluster.
     struct CountingSource(Arc<AtomicUsize>, Arc<Runtime>);
 
+    #[allow(
+        unknown_lints,
+        clippy::unused_async_trait_impl,
+        reason = "Fake test ServiceSource implementation is synchronous"
+    )]
     impl ServiceSource for CountingSource {
         async fn list(
             &mut self,
@@ -244,8 +249,8 @@ mod tests {
             async move { reconcile_loop(&runtime, vm, hold, shutdown, source).await }
         });
 
-        settle(POLL_INTERVAL * 3).await;
-        assert_eq!(polls.load(Ordering::SeqCst), 0, "no poll without the hold");
+        settle(Duration::from_secs(3600)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "0 Hz without the hold");
 
         runtime.vm_lifecycle().set_kubernetes_hold(true).await;
         settle(POLL_INTERVAL * 3).await;
@@ -274,5 +279,98 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_source_reuses_persistent_connection_and_drops_on_vm_restart() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::net::UnixStream;
+
+        use arcbox_connect::v1::{AgentPingResponse, KubernetesLoadBalancer};
+        use arcbox_constants::wire::{AGENT_PROTOCOL_VERSION, MessageType};
+        use buffa::Message as _;
+
+        fn recv_frame(peer: &mut UnixStream, expected: MessageType) {
+            let mut len = [0u8; 4];
+            peer.read_exact(&mut len).unwrap();
+            let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+            peer.read_exact(&mut frame).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(frame[..4].try_into().unwrap()),
+                expected as u32
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = arcbox_core::runtime::NetworkFixture::default();
+        let runtime = Arc::new(
+            Runtime::new(Config::for_test(dir.path()))
+                .unwrap()
+                .with_network_fixture(fixture.clone()),
+        );
+        let expected = runtime.container_network_incarnation().unwrap();
+
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = std::thread::spawn(move || {
+            // One handshake Ping followed by three ServiceWatcher listings on the same socket.
+            recv_frame(&mut guest, MessageType::PingRequest);
+            guest
+                .write_all(&AgentClient::build_message(
+                    MessageType::PingResponse,
+                    "",
+                    &AgentPingResponse {
+                        protocol_version: AGENT_PROTOCOL_VERSION,
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ))
+                .unwrap();
+
+            for name in ["first", "second", "third"] {
+                recv_frame(&mut guest, MessageType::KubernetesLoadBalancersRequest);
+                guest
+                    .write_all(&AgentClient::build_message(
+                        MessageType::KubernetesLoadBalancersResponse,
+                        "",
+                        &KubernetesLoadBalancersResponse {
+                            running: true,
+                            load_balancers: vec![KubernetesLoadBalancer {
+                                namespace: "default".into(),
+                                name: name.into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap();
+            }
+            assert_eq!(guest.read(&mut [0u8; 1]).unwrap(), 0);
+        });
+
+        let client = AgentClient::from_fd_async(3, host.into_raw_fd()).unwrap();
+        let mut source = AgentSource {
+            runtime: Arc::clone(&runtime),
+            agent: Some((expected.clone(), client)),
+        };
+        let cancelled = CancellationToken::new();
+
+        for expected_name in ["first", "second", "third"] {
+            let (inc, response) = source.list(&cancelled).await.unwrap();
+            assert_eq!(inc, expected);
+            assert!(response.running);
+            assert_eq!(response.load_balancers.len(), 1);
+            assert_eq!(response.load_balancers[0].name, expected_name);
+        }
+
+        // Restarting the VM invalidates the cached `(VmIncarnation, AgentClient)` and closes it.
+        fixture.restart();
+        assert!(source.list(&cancelled).await.is_err());
+        assert!(source.agent.is_none());
+        peer.join().unwrap();
     }
 }

@@ -117,6 +117,9 @@ pub async fn start_system_services(
                 ctx.layout.docker_socket.display()
             )
         })?;
+        let _ = ctx
+            .bound_docker_socket
+            .set(ctx.layout.docker_socket.clone());
         Some((docker_server, listener))
     } else {
         None

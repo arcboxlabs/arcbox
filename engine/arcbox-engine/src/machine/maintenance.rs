@@ -145,7 +145,10 @@ impl MachineManager {
                 "System VM requires its paired data and metadata images",
             ));
         };
-        arcbox_storage::verify_pair(data.path.as_ref(), metadata.path.as_ref())
+        let (data_path, metadata_path) = (data.path.clone(), metadata.path.clone());
+        drop(machines);
+        super::shares::reconcile_system_storage_manifests_to_host(&self.data_dir)?;
+        arcbox_storage::verify_pair(data_path.as_ref(), metadata_path.as_ref())
             .map_err(|error| EngineError::Machine(error.to_string()))?;
         // Older agents mount storage before Ping. Check the same binary that
         // the rootfs executes through its /arcbox VirtioFS share before boot.

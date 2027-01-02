@@ -110,10 +110,18 @@ Without a `ConnSink`, host→guest bytes are drained by
 the caller must keep polling while fast-path connections are active.
 
 Each poll reads at most once per connection, up to 128 KiB within the guest's
-available receive window. The bridge segments these bytes by the peer MSS and
-configured MTU. Large-frame mode retains a 32 KiB read limit so each read fits
-one IPv4 frame when the peer accepts GSO segments; retransmissions split the
-in-flight range into frames of the same 32 KiB bound. IPv6 downloads always use normal segmentation with 20 fewer payload bytes than the IPv4 link budget and the peer MSS as an upper bound.
+available receive window. When multiple standard-MTU polled flows are open,
+each poll shares a 256 KiB aggregate burst budget (floor 4 KiB/flow) and shares
+the 2 MiB `HONORED_WINDOW_CAP` in-flight budget across active flows (floor
+32 KiB/flow) so concurrent bursts stay within batch and guest veth backlogs.
+The bridge segments these bytes by the peer MSS and configured MTU. Large-frame
+mode retains a 32 KiB read limit so each read fits one IPv4 frame when the peer
+accepts GSO segments; RTO retransmissions split the in-flight range into frames
+of the same 32 KiB bound (capped at 64 KiB per standard-MTU RTO), while fast
+retransmit uses RFC 6582 NewReno bounded recovery (2 MSS on standard MTU, one
+32 KiB frame in large-frame mode) with partial-ACK continuation and no RTO
+backoff. IPv6 downloads always use normal segmentation with 20 fewer payload
+bytes than the IPv4 link budget and the peer MSS as an upper bound.
 
 `TcpBridge::set_fast_path_mtu` also sets the MSS advertised in new guest-facing
 handshakes. An MTU of 4000 advertises MSS 3960 for IPv4 and 3940 for IPv6, so uploads can use the link's full
@@ -227,16 +235,26 @@ The L3 adapter accepts IPv4 and ordinary IPv6 packets, validates IP structure, t
 
 ## Memory and performance notes
 
-- `FrameClassifier::new` uses a large packet pool suitable for the VM datapath.
-  Memory-constrained consumers should use `with_pool_capacity`.
+- `FrameClassifier::new` uses a two-tier OS lazy zero-page packet pool (`2 KiB`
+  standard MTU tier and `64 KiB` TSO/jumbo tier) suitable for the VM datapath.
+  Memory-constrained sandbox consumers should use `FrameClassifier::compact` or
+  `with_pool_capacity`.
+- Host→guest receive window tracking honors up to `HONORED_WINDOW_CAP` (`2 MiB`),
+  and `TokioFrameConnSink` parks zero-window readers on `PromotedConn::window_wake`
+  signaled when guest ACKs advance or widen the window.
+- Both polled and inline-owned flows preserve TCP half-close: an in-order guest
+  FIN shuts only the upstream write half (`Shutdown::Write`) and returns an ACK,
+  keeping downstream reads alive until upstream EOF emits the host FIN and the
+  guest ACKs it.
 - `TcpBridge::enable_large_frames()` disables MSS segmentation for callers whose
   guest-facing transport can carry large frames. Do not enable it on standard
   MTU `utun`/packet-tunnel paths unless the entire write path is sized for those
   frames.
-- For idle event-driven loops, rely on explicit wakes: dial completion from an
-  `EgressResolver` wrapper, UDP/DNS handler wakes from the consumer, and
-  `TokioFrameConnSink` for host→guest TCP readiness. A long backstop timer is
-  fine as a missed-wake guard, but should not be the steady-state driver.
+- For idle event-driven loops, gate periodic timers with
+  `TcpBridge::{is_idle, needs_fast_poll, has_pending_timers}` and rely on
+  explicit wakes: dial completion from an `EgressResolver` wrapper, UDP/DNS
+  handler wakes from the consumer, and `TokioFrameConnSink` for host→guest TCP
+  readiness.
 
 ## Feature flags
 

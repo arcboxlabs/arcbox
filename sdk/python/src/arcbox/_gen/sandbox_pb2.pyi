@@ -96,10 +96,16 @@ RUN_LOCATION_HOST: RunLocation
 RUN_LOCATION_NESTED: RunLocation
 
 class NetworkSpec(_message.Message):
-    __slots__ = ("mode",)
+    __slots__ = ("mode", "allow_host_ports", "allow_host", "allow_local_network")
     MODE_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_HOST_PORTS_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_HOST_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_LOCAL_NETWORK_FIELD_NUMBER: _ClassVar[int]
     mode: NetworkMode
-    def __init__(self, mode: _Optional[_Union[NetworkMode, str]] = ...) -> None: ...
+    allow_host_ports: _containers.RepeatedScalarFieldContainer[int]
+    allow_host: bool
+    allow_local_network: bool
+    def __init__(self, mode: _Optional[_Union[NetworkMode, str]] = ..., allow_host_ports: _Optional[_Iterable[int]] = ..., allow_host: _Optional[bool] = ..., allow_local_network: _Optional[bool] = ...) -> None: ...
 
 class Mount(_message.Message):
     __slots__ = ("source", "target", "readonly")

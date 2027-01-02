@@ -101,7 +101,7 @@ impl FuseDispatcher {
         // SAFETY: FuseReadIn may sit at an unaligned offset in the VirtIO buffer.
         let read_in = unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseReadIn) };
 
-        match self.fs.readdir(read_in.fh, read_in.offset) {
+        match self.fs.readdir_cached(read_in.fh, read_in.offset) {
             Ok(entries) => {
                 let mut buf = Vec::new();
                 let mut offset = read_in.offset + 1;
@@ -112,24 +112,19 @@ impl FuseDispatcher {
                     let dirent_size = FuseDirent::size(name_bytes.len());
                     let entry_size = size_of::<FuseEntryOut>() + dirent_size;
 
-                    // Check if we have room in the buffer
+                    // Check if we have room in the buffer before incrementing lookup refcount.
                     if buf.len() + entry_size > read_in.size as usize {
                         break;
                     }
 
-                    // Try to get attributes for this entry via getattr.
-                    // If getattr fails (e.g. inode disappeared between opendir
-                    // and readdirplus) we skip the entry rather than failing
-                    // the entire request.
-                    let attr = match self.fs.getattr(entry.ino) {
-                        Ok(attr) => attr,
-                        Err(_) => continue,
+                    let Ok((ino, attr)) = self.fs.materialize_readdirplus_entry(&entry) else {
+                        continue;
                     };
 
                     // Build the entry_out with cache timeouts
-                    let entry_out = self.make_entry_out(entry.ino, &attr);
+                    let entry_out = self.make_entry_out(ino, &attr);
 
-                    // Write FuseEntryOut
+                    // SAFETY: FuseEntryOut is a repr(C) POD struct.
                     let entry_out_bytes = unsafe {
                         std::slice::from_raw_parts(
                             std::ptr::from_ref::<FuseEntryOut>(&entry_out) as *const u8,
@@ -140,11 +135,12 @@ impl FuseDispatcher {
 
                     // Write FuseDirent header
                     let dirent = FuseDirent {
-                        ino: entry.ino,
+                        ino,
                         off: offset,
                         namelen: name_bytes.len() as u32,
                         typ: entry.file_type.to_dirent_type(),
                     };
+                    // SAFETY: FuseDirent is a repr(C) POD struct.
                     let dirent_bytes = unsafe {
                         std::slice::from_raw_parts(
                             std::ptr::from_ref::<FuseDirent>(&dirent) as *const u8,

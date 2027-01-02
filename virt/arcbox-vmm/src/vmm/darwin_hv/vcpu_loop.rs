@@ -478,14 +478,9 @@ pub(super) fn vcpu_run_loop(vcpu_id: u32, boot: VcpuBoot, ctx: VcpuContext) {
                 break;
             }
 
-            // BSP (vCPU 0) handles bridge polling to avoid lock contention.
-            // poll_net_rx removed — handled by net-io worker thread.
-            // poll_vsock_rx removed — handled by vsock-io worker thread.
-            if vcpu_id == 0 && device_manager.poll_bridge_rx() {
-                if let Some(bid) = device_manager.bridge_device_id() {
-                    device_manager.raise_interrupt_for_device(bid, 1);
-                }
-            }
+            // Network (primary + bridge) and vsock RX injection are driven by
+            // dedicated event-driven worker threads (`rx-inject`,
+            // `rx-inject-bridge`, `vsock-io`).
 
             // ABX-367 instrumentation: retained at trace level for future
             // diagnosis of vCPUs stuck inside or between `vcpu.run()` calls
@@ -657,16 +652,8 @@ pub(super) fn vcpu_run_loop(vcpu_id: u32, boot: VcpuBoot, ctx: VcpuContext) {
                     // and this counter stays 0 for a whole boot (2026-09-30). Kept
                     // for a framework that does trap WFI; the 1 ms park below then
                     // bounds interrupt latency, since nothing unparks on an SPI.
-                    // Before parking, poll the bridge for incoming data. vsock and
-                    // net injection are handled by their dedicated worker threads.
-                    let wfi_has_bridge = device_manager.poll_bridge_rx();
-                    if wfi_has_bridge {
-                        if let Some(bid) = device_manager.bridge_device_id() {
-                            device_manager.raise_interrupt_for_device(bid, 1);
-                        }
-                        continue; // Re-enter run loop immediately.
-                    }
-                    // No pending data — park with timeout.
+                    // Park briefly if a framework ever traps WFI; primary,
+                    // bridge, and vsock RX injection run on dedicated threads.
                     std::thread::park_timeout(std::time::Duration::from_millis(1));
                     // Re-check `running` immediately after the park returns so
                     // that `stop_darwin_hv` does not have to race a fresh
@@ -691,10 +678,19 @@ pub(super) fn vcpu_run_loop(vcpu_id: u32, boot: VcpuBoot, ctx: VcpuContext) {
 
                     match func_id {
                         ARCBOX_HVC_PROBE => {
-                            // Return number of block devices available for fast path.
+                            // Disabled (returns 0): HVC block hypercalls execute
+                            // synchronous host pread/pwrite/fsync/F_PUNCHHOLE syscalls
+                            // directly on the hv-vcpu-N thread. A slow host filesystem
+                            // syscall (such as APFS clonefile CoW extent-tree unsharing
+                            // on a large fragmented image, or fsync under I/O pressure)
+                            // wedges the vCPU thread outside hv_vcpu_run, starving
+                            // virtual timer delivery, guest RCU grace periods, and
+                            // hv_vcpus_exit shutdown kicks. Returning 0 keeps the
+                            // guest's arcbox_hvc_blk driver inert so all disks use
+                            // multi-queue async VirtioBlock (/dev/vdb via blk_worker).
                             // NOTE: Hypervisor.framework auto-advances PC on HVC exit.
                             // Do NOT manually advance PC — that would skip an instruction.
-                            let _ = vcpu.set_reg(reg::X0, hvc_blk_fds.len() as u64);
+                            let _ = vcpu.set_reg(reg::X0, 0);
                         }
                         ARCBOX_HVC_BLK_READ => {
                             let result =

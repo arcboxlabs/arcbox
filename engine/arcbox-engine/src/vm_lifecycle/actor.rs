@@ -14,6 +14,7 @@
 
 mod storage;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -64,6 +65,17 @@ pub(super) enum Command {
     Shutdown {
         /// Resolved when the VM reached `Stopped` (or the stop failed).
         reply: oneshot::Sender<Result<()>>,
+    },
+    /// Stop the VM (if running), apply `reconfigure` inside the actor before
+    /// any queued `EnsureReady` boot can start, then boot and reply with CID.
+    ReconfigureAndRestart {
+        /// Optional startup budget override; `None` computes `startup_timeout()`
+        /// after `reconfigure` updates backend/resource settings.
+        timeout: Option<Duration>,
+        /// Mutates desired backend/resources once the previous VM has stopped.
+        reconfigure: Box<dyn FnOnce() -> Result<()> + Send>,
+        /// Resolved with the restarted VM's agent CID.
+        reply: oneshot::Sender<Result<u32>>,
     },
     /// Force-terminate the VM, preempting any in-flight boot or stop.
     ForceStop {
@@ -335,6 +347,13 @@ impl PressureWatch for AgentPressureWatch {
     }
 }
 
+/// A deferred reconfigure hook queued behind an in-flight stop (or boot+stop).
+struct PendingReconfigure {
+    timeout: Option<Duration>,
+    reconfigure: Box<dyn FnOnce() -> Result<()> + Send>,
+    reply: oneshot::Sender<Result<u32>>,
+}
+
 /// The lifecycle actor: owns the statig machine and executes its effects.
 pub(super) struct LifecycleActor {
     storage_start: Option<crate::machine::StorageMaintenance>,
@@ -357,6 +376,8 @@ pub(super) struct LifecycleActor {
     waiters: Vec<oneshot::Sender<Result<u32>>>,
     /// Parked `shutdown` callers, resolved when the stop completes.
     stop_waiters: Vec<oneshot::Sender<Result<()>>>,
+    /// Queued atomic reconfigure hooks to execute strictly before the next boot.
+    pending_reconfigures: VecDeque<PendingReconfigure>,
     /// Startup budget for a boot deferred until the current stop finishes.
     pending_timeout: Option<Duration>,
     /// A graceful stop requested while a boot was in flight, dispatched as
@@ -402,6 +423,7 @@ impl LifecycleActor {
             effects: Effects::default(),
             waiters: Vec::new(),
             stop_waiters: Vec::new(),
+            pending_reconfigures: VecDeque::new(),
             pending_timeout: None,
             pending_stop: false,
             inflight: None,
@@ -647,6 +669,11 @@ impl LifecycleActor {
                 self.on_ensure_ready(machine, timeout, reply);
             }
             Command::Shutdown { reply } => self.on_shutdown(machine, reply),
+            Command::ReconfigureAndRestart {
+                timeout,
+                reconfigure,
+                reply,
+            } => self.on_reconfigure_and_restart(machine, timeout, reconfigure, reply),
             Command::ForceStop { reply } => {
                 if let Err(error) = self
                     .shared
@@ -657,6 +684,9 @@ impl LifecycleActor {
                     return;
                 }
                 self.stop_waiters.push(reply);
+                self.fail_pending_reconfigures(|| {
+                    EngineError::Vm("VM force-stopped before reconfigure completed".to_string())
+                });
                 if matches!(machine.state(), State::Removing {}) {
                     return;
                 }
@@ -737,23 +767,115 @@ impl LifecycleActor {
                 self.dispatch(machine, VmEvent::Stop);
             }
             _ => {
-                if self.inflight.is_none()
-                    && self
-                        .shared
-                        .machine_manager
-                        .get(&self.shared.machine_name)
-                        .is_some_and(|machine| {
-                            matches!(
-                                machine.state,
-                                crate::machine::MachineState::Running
-                                    | crate::machine::MachineState::Stopping
-                            )
-                        })
-                {
+                if self.inflight.is_none() && self.has_running_physical_vm() {
                     self.stop_waiters.push(reply);
                     self.dispatch(machine, VmEvent::StopUnready);
                 } else {
                     let _ = reply.send(Ok(()));
+                }
+            }
+        }
+    }
+
+    fn on_reconfigure_and_restart(
+        &mut self,
+        machine: &mut Machine,
+        timeout: Option<Duration>,
+        reconfigure: Box<dyn FnOnce() -> Result<()> + Send>,
+        reply: oneshot::Sender<Result<u32>>,
+    ) {
+        if let Err(error) = self
+            .shared
+            .machine_manager
+            .ensure_storage_available(&self.shared.machine_name)
+        {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        self.shared.record_activity();
+        let pending = PendingReconfigure {
+            timeout,
+            reconfigure,
+            reply,
+        };
+
+        if matches!(machine.state(), State::Removing {}) {
+            self.pending_reconfigures.push_back(pending);
+            return;
+        }
+
+        match self.public() {
+            VmLifecycleState::Stopping => {
+                self.pending_reconfigures.push_back(pending);
+            }
+            VmLifecycleState::Creating | VmLifecycleState::Starting => {
+                self.pending_reconfigures.push_back(pending);
+                self.pending_stop = true;
+            }
+            state if state.is_ready() => {
+                self.pending_reconfigures.push_back(pending);
+                self.dispatch(machine, VmEvent::Stop);
+            }
+            _ => {
+                if self.inflight.is_some() {
+                    self.pending_reconfigures.push_back(pending);
+                } else if self.has_running_physical_vm() {
+                    self.pending_reconfigures.push_back(pending);
+                    self.dispatch(machine, VmEvent::StopUnready);
+                } else {
+                    self.pending_reconfigures.push_back(pending);
+                    self.apply_pending_reconfigures();
+                    self.start_if_pending(machine);
+                }
+            }
+        }
+    }
+
+    fn has_running_physical_vm(&self) -> bool {
+        self.shared
+            .machine_manager
+            .get(&self.shared.machine_name)
+            .is_some_and(|machine| {
+                matches!(
+                    machine.state,
+                    crate::machine::MachineState::Running | crate::machine::MachineState::Stopping
+                )
+            })
+    }
+
+    pub(super) fn fail_pending_reconfigures(&mut self, make_err: impl Fn() -> EngineError) {
+        while let Some(pending) = self.pending_reconfigures.pop_front() {
+            let _ = pending.reply.send(Err(make_err()));
+        }
+    }
+
+    fn apply_pending_reconfigures(&mut self) {
+        if self.pending_reconfigures.is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .shared
+            .machine_manager
+            .ensure_storage_available(&self.shared.machine_name)
+        {
+            let msg = error.to_string();
+            self.fail_pending_reconfigures(|| EngineError::invalid_state(msg.clone()));
+            return;
+        }
+        while let Some(pending) = self.pending_reconfigures.pop_front() {
+            match (pending.reconfigure)() {
+                Ok(()) => {
+                    let desired_timeout = pending
+                        .timeout
+                        .unwrap_or_else(|| self.shared.startup_timeout());
+                    self.pending_timeout = Some(
+                        self.pending_timeout
+                            .map_or(desired_timeout, |existing| existing.max(desired_timeout)),
+                    );
+                    self.waiters.push(pending.reply);
+                }
+                Err(error) => {
+                    let _ = pending.reply.send(Err(error));
                 }
             }
         }
@@ -791,9 +913,9 @@ impl LifecycleActor {
         match completion.outcome {
             InternalEvent::AgentReady => {
                 self.dispatch(machine, VmEvent::AgentReady);
-                // Serve a shutdown that arrived mid-boot now that the boot
-                // (and its waiters) have resolved.
-                if std::mem::take(&mut self.pending_stop) {
+                // Serve a shutdown or reconfigure that arrived mid-boot now
+                // that the boot (and its waiters) have resolved.
+                if std::mem::take(&mut self.pending_stop) || !self.pending_reconfigures.is_empty() {
                     self.dispatch(machine, VmEvent::Stop);
                 }
             }
@@ -808,6 +930,13 @@ impl LifecycleActor {
                         let _ = waiter.send(Ok(()));
                     }
                 }
+                if !self.pending_reconfigures.is_empty() {
+                    if self.has_running_physical_vm() {
+                        self.dispatch(machine, VmEvent::StopUnready);
+                    } else {
+                        self.apply_pending_reconfigures();
+                    }
+                }
             }
             outcome @ (InternalEvent::Stopped | InternalEvent::Removed) => {
                 self.dispatch(
@@ -820,18 +949,21 @@ impl LifecycleActor {
                 for waiter in self.stop_waiters.drain(..) {
                     let _ = waiter.send(Ok(()));
                 }
+                self.apply_pending_reconfigures();
             }
             InternalEvent::StopFailed(reason) => {
                 self.dispatch(machine, VmEvent::Failure);
                 for waiter in self.stop_waiters.drain(..) {
                     let _ = waiter.send(Err(EngineError::Vm(reason.clone())));
                 }
+                self.fail_pending_reconfigures(|| EngineError::Vm(reason.clone()));
             }
             InternalEvent::RemoveFailed(reason) => {
                 self.dispatch(machine, VmEvent::Failure);
                 for waiter in self.stop_waiters.drain(..) {
                     let _ = waiter.send(Err(EngineError::Vm(reason.clone())));
                 }
+                self.fail_pending_reconfigures(|| EngineError::Vm(reason.clone()));
                 self.apply(Effect::FailWaiters(reason));
                 self.pending_timeout = None;
             }

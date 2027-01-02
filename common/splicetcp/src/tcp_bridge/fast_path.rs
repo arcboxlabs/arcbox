@@ -1,5 +1,133 @@
-use super::segmentation::{FrameCtx, emit_data_frames};
-use super::{SynFlowKey, TcpBridge};
+use super::segmentation::{FrameCtx, emit_data_frames, segment_payload_len};
+use super::{FastPathConn, SynFlowKey, TcpBridge};
+
+/// Returns `true` if `a >= b` in 32-bit modular TCP sequence space.
+#[inline]
+fn seq_ge(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) < 0x8000_0000
+}
+
+/// Returns `true` if `a > b` in 32-bit modular TCP sequence space.
+#[inline]
+fn seq_gt(a: u32, b: u32) -> bool {
+    a != b && seq_ge(a, b)
+}
+
+impl FastPathConn {
+    fn recovery_max_bytes(&self, ctx: &FrameCtx, is_fast: bool) -> usize {
+        let is_gso_v4 = ctx.large_frames
+            && self.remote_ip.is_ipv4()
+            && self.guest_ip.is_ipv4()
+            && self.peer_mss >= super::GSO_SEGMENT_MSS;
+        if is_fast {
+            if is_gso_v4 {
+                super::LARGE_FRAME_MAX_PAYLOAD
+            } else {
+                // Two MSS segments clear Linux's delayed-ACK threshold even when
+                // the guest OOO queue is empty (e.g. after a capped RTO).
+                segment_payload_len(ctx, self).saturating_mul(2)
+            }
+        } else if is_gso_v4 {
+            usize::MAX
+        } else {
+            super::RTO_RETRANSMIT_MAX_BYTES
+        }
+    }
+
+    /// Commits recovery state after [`Self::emit_recovery_frames`].
+    /// Fast retransmits preserve `rto` (RFC 6298 §5.5); only RTO timeouts double it.
+    fn finish_recovery_step(
+        &mut self,
+        acked: u32,
+        sent: u32,
+        emitted: usize,
+        emitted_fin: bool,
+        is_fast: bool,
+        now: std::time::Instant,
+    ) {
+        if emitted == 0 && !emitted_fin {
+            return;
+        }
+        tracing::debug!(
+            "Fast path{} retransmit {}:{} → {}:{} ({} bytes{} from seq={acked}, in_flight={}, cause={}, rto={:?})",
+            if self.inline_owned { " inline" } else { "" },
+            self.remote_ip,
+            self.remote_port,
+            self.guest_ip,
+            self.guest_port,
+            emitted,
+            if emitted_fin { "+FIN" } else { "" },
+            sent.wrapping_sub(acked),
+            if is_fast { "dup-acks" } else { "rto" },
+            self.rto,
+        );
+        let new_sent_to = acked
+            .wrapping_add(emitted as u32)
+            .wrapping_add(u32::from(emitted_fin));
+        self.retx_base = acked;
+        self.retx_sent_to = new_sent_to;
+        if is_fast {
+            self.fast_recovery_until.get_or_insert(sent);
+        } else {
+            self.rto = (self.rto * 2).min(super::MAX_RTO);
+            self.fast_recovery_until = seq_gt(sent, new_sent_to).then_some(sent);
+        }
+        self.fast_retransmit = false;
+        self.dup_acks = 0;
+        self.retransmits += 1;
+        self.last_progress = now;
+    }
+    /// Emits recovery frames from `buf` starting at `acked` (capped by
+    /// `max_bytes` and committed `our_seq`), plus our FIN when reached.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_recovery_frames(
+        &self,
+        ctx: &FrameCtx,
+        buf: &std::collections::VecDeque<u8>,
+        buf_base: u32,
+        fin_seq: Option<u32>,
+        acked: u32,
+        sent: u32,
+        max_bytes: usize,
+        frames: &mut Vec<Vec<u8>>,
+    ) -> (usize, bool) {
+        let in_flight = sent.wrapping_sub(acked);
+        let offset = acked.wrapping_sub(buf_base) as usize;
+        let mut emitted = 0usize;
+        if offset < buf.len() {
+            let take_len = (buf.len() - offset).min(in_flight as usize).min(max_bytes);
+            if take_len > 0 {
+                let data: Vec<u8> = buf.iter().skip(offset).take(take_len).copied().collect();
+                emit_data_frames(ctx, self, acked, &data, frames);
+                emitted = data.len();
+            }
+        }
+        let end_data_seq = acked.wrapping_add(emitted as u32);
+        let emitted_fin = if let Some(fin_seq) = fin_seq
+            && seq_ge(sent, fin_seq)
+            && seq_ge(fin_seq, acked)
+            && seq_ge(end_data_seq, fin_seq)
+        {
+            frames.push(crate::ethernet::build_tcp_fin_frame(
+                &crate::ethernet::TcpFrameParams {
+                    src_ip: self.remote_ip,
+                    dst_ip: self.guest_ip,
+                    src_port: self.remote_port,
+                    dst_port: self.guest_port,
+                    seq: fin_seq,
+                    ack: self.last_ack,
+                    window: 65535,
+                    src_mac: ctx.gw_mac,
+                    dst_mac: ctx.guest_mac,
+                },
+            ));
+            true
+        } else {
+            false
+        };
+        (emitted, emitted_fin)
+    }
+}
 
 impl TcpBridge {
     pub(super) fn intercept_open_at<const IP_START: usize, T: AsRef<[u8]>>(
@@ -74,32 +202,53 @@ impl TcpBridge {
             // and move retransmit_seq beyond our_seq, so those bytes could
             // never be retransmitted — the flow would truncate or wedge.
             let sent = conn.our_seq.load(std::sync::atomic::Ordering::Relaxed);
-            let beyond_sent =
-                guest_ack.wrapping_sub(sent) != 0 && guest_ack.wrapping_sub(sent) < 0x8000_0000;
+            let beyond_sent = seq_gt(guest_ack, sent);
             if advance < 0x8000_0000 && !beyond_sent {
+                let prev_win = conn.guest_window.load(std::sync::atomic::Ordering::Relaxed);
                 let scaled_win = u32::from(tcp.window()) << conn.guest_wscale;
                 // FIN|SYN|RST all clear — `trailing_zeros` (clippy's
                 // suggestion) would obscure that this is a flag test.
                 let plain_ack = flags & (0x01 | 0x02 | 0x04) == 0;
-                if advance == 0
-                    && payload_len == 0
-                    && plain_ack
-                    && scaled_win == conn.guest_window.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    let in_flight = sent.wrapping_sub(guest_ack);
-                    if in_flight > 0 && in_flight < 0x8000_0000 {
-                        conn.dup_acks = conn.dup_acks.saturating_add(1);
-                        if conn.dup_acks >= 3 {
-                            conn.fast_retransmit = true;
+                if advance == 0 && payload_len == 0 && plain_ack && scaled_win == prev_win {
+                    if seq_gt(sent, guest_ack) {
+                        // RFC 6582 NewReno: trigger fast retransmit once per
+                        // hole so stale dup-ACKs from the same flight cannot
+                        // cause Go-Back-N storms or back off RTO.
+                        let already_recovering_hole = conn.fast_recovery_until.is_some()
+                            && !seq_gt(guest_ack, conn.retx_base);
+                        if !already_recovering_hole {
+                            conn.dup_acks = conn.dup_acks.saturating_add(1);
+                            if conn.dup_acks == 3 {
+                                conn.fast_retransmit = true;
+                                conn.fast_recovery_until.get_or_insert(sent);
+                                conn.retx_base = guest_ack;
+                                conn.retx_sent_to = guest_ack;
+                            }
                         }
                     }
                 } else if advance > 0 {
                     conn.dup_acks = 0;
+                    if let Some(recover) = conn.fast_recovery_until {
+                        if seq_ge(guest_ack, recover) {
+                            conn.fast_recovery_until = None;
+                            conn.fast_retransmit = false;
+                        } else if seq_ge(guest_ack, conn.retx_sent_to) {
+                            // RFC 6582 §3.2 partial ACK: repair next hole immediately.
+                            conn.fast_retransmit = true;
+                        }
+                    } else {
+                        conn.fast_retransmit = false;
+                    }
                 }
                 conn.guest_acked
-                    .store(guest_ack, std::sync::atomic::Ordering::Relaxed);
+                    .store(guest_ack, std::sync::atomic::Ordering::Release);
                 conn.guest_window
-                    .store(scaled_win, std::sync::atomic::Ordering::Relaxed);
+                    .store(scaled_win, std::sync::atomic::Ordering::Release);
+                if (advance > 0 || scaled_win > prev_win)
+                    && let Some(wake) = &conn.window_wake
+                {
+                    wake.notify_one();
+                }
             }
         }
 
@@ -202,65 +351,40 @@ impl TcpBridge {
         // gap and the FIN; until then it gets the dup-ACK below.
         if flags & 0x01 != 0 {
             let fin_seq = guest_seq.wrapping_add(payload_len as u32);
-            if fin_seq == conn.last_ack {
+            if conn.guest_fin_at.is_none() && fin_seq == conn.last_ack {
                 // FIN consumes 1 sequence number (in addition to any data
-                // bytes already accounted for above).
+                // bytes already accounted for above). Shut only the upstream's
+                // write side (both non-inline and inline-owned flows) and emit
+                // a plain ACK so upstream responses keep streaming until host
+                // EOF emits OUR FIN; `poll_fast_path` reaps once both sides
+                // have FIN'd and been ACKed (or after HALF_CLOSE_TIMEOUT).
                 conn.set_last_ack(conn.last_ack.wrapping_add(1));
                 let guest_mac = self.fast_path_guest_mac.unwrap_or([0xFF; 6]);
-                // Non-inline flow: shut only the upstream's write side (the guest
-                // will send no more) and just ACK the FIN here. If the host is
-                // still open, poll keeps relaying host→guest until the host EOFs
-                // and then emits OUR FIN. If the host already closed, our FIN
-                // and any unacknowledged download bytes stay in the recovery
-                // state, so poll retransmits them with the original sequence
-                // numbers. Reaping happens in poll once both sides are closed.
-                // A full close here would discard that recovery state, send a
-                // second FIN at a new sequence number, and, with unread bytes
-                // buffered, RST the real upstream.
-                // Inline flows (whose reader owns host→guest) fall through to
-                // the full teardown.
-                if !conn.inline_owned {
-                    tracing::debug!(
-                        "Fast path: guest half-close {src_ip}:{src_port}→{dst_ip}:{dst_port}"
-                    );
-                    let _ = conn.stream.shutdown(std::net::Shutdown::Write);
-                    conn.guest_fin_at = Some(std::time::Instant::now());
-                    let ack =
-                        crate::ethernet::build_tcp_ack_frame(&crate::ethernet::TcpFrameParams {
-                            src_ip: conn.remote_ip,
-                            dst_ip: conn.guest_ip,
-                            src_port: conn.remote_port,
-                            dst_port: conn.guest_port,
-                            seq: conn.our_seq.load(std::sync::atomic::Ordering::Relaxed),
-                            ack: conn.last_ack,
-                            window: 65535,
-                            src_mac: self.fast_path_gateway_mac,
-                            dst_mac: guest_mac,
-                        });
-                    return Some((consumed, ack));
-                }
                 tracing::debug!(
-                    "Fast path: FIN from guest {src_ip}:{src_port}→{dst_ip}:{dst_port}"
+                    "Fast path: guest half-close {src_ip}:{src_port}→{dst_ip}:{dst_port} (inline={})",
+                    conn.inline_owned
                 );
-                let fin_ack =
-                    crate::ethernet::build_tcp_fin_frame(&crate::ethernet::TcpFrameParams {
-                        src_ip: conn.remote_ip,
-                        dst_ip: conn.guest_ip,
-                        src_port: conn.remote_port,
-                        dst_port: conn.guest_port,
-                        seq: conn.our_seq.load(std::sync::atomic::Ordering::Relaxed),
-                        ack: conn.last_ack,
-                        window: 65535,
-                        src_mac: self.fast_path_gateway_mac,
-                        dst_mac: guest_mac,
-                    });
-                self.close_fast_path(&key);
-                return Some((consumed, fin_ack));
+                let _ = conn.stream.shutdown(std::net::Shutdown::Write);
+                conn.guest_fin_at = Some(std::time::Instant::now());
+                let ack = crate::ethernet::build_tcp_ack_frame(&crate::ethernet::TcpFrameParams {
+                    src_ip: conn.remote_ip,
+                    dst_ip: conn.guest_ip,
+                    src_port: conn.remote_port,
+                    dst_port: conn.guest_port,
+                    seq: conn.our_seq.load(std::sync::atomic::Ordering::Relaxed),
+                    ack: conn.last_ack,
+                    window: 65535,
+                    src_mac: self.fast_path_gateway_mac,
+                    dst_mac: guest_mac,
+                });
+                return Some((consumed, ack));
             }
-            tracing::debug!(
-                "Fast path: FIN from guest {src_ip}:{src_port}→{dst_ip}:{dst_port} deferred (fin_seq={fin_seq}, last_ack={})",
-                conn.last_ack
-            );
+            if conn.guest_fin_at.is_none() {
+                tracing::debug!(
+                    "Fast path: FIN from guest {src_ip}:{src_port}→{dst_ip}:{dst_port} deferred (fin_seq={fin_seq}, last_ack={})",
+                    conn.last_ack
+                );
+            }
         }
 
         // Only ACK frames that carried payload, a deferred FIN, or a SYN.
@@ -309,11 +433,23 @@ impl TcpBridge {
         };
         let now = std::time::Instant::now();
         let dead_flow_timeout = self.dead_flow_timeout;
+        let polled_open = self
+            .fast_path_conns
+            .values()
+            .filter(|c| !c.inline_owned && !c.host_eof)
+            .count();
         let read_buf = &mut self.fast_path_read_buf;
-        let read_cap = if ctx.large_frames {
-            super::LARGE_FRAME_MAX_PAYLOAD
+        let (read_cap, effective_window_cap) = if ctx.large_frames {
+            (super::LARGE_FRAME_MAX_PAYLOAD, super::HONORED_WINDOW_CAP)
         } else {
-            read_buf.len()
+            let n = polled_open.max(1);
+            let per_flow_read = (super::POLLED_POLL_BURST_BYTES / n)
+                .max(super::MIN_POLLED_READ_CAP)
+                .min(read_buf.len());
+            let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+            let per_flow_window = (super::HONORED_WINDOW_CAP / n_u32)
+                .clamp(super::MIN_POLLED_WINDOW_CAP, super::HONORED_WINDOW_CAP);
+            (per_flow_read, per_flow_window)
         };
 
         for (key, conn) in &mut self.fast_path_conns {
@@ -445,9 +581,11 @@ impl TcpBridge {
                 // Retransmissions travel the ordinary polled frame path
                 // (guest_tx), not the zero-copy inject path — correct and
                 // rare, so the cost is irrelevant.
+                let mut inline_fin_seq = None;
                 if let Some(retx) = conn.retx.as_ref().map(std::sync::Arc::clone) {
                     let mut ring = retx.lock().unwrap();
                     let (ref mut base, ref mut ring_buf, fin_seq) = *ring;
+                    inline_fin_seq = fin_seq;
                     let drained = acked.wrapping_sub(*base);
                     if drained > 0 && drained < 0x8000_0000 {
                         // The guest ACKed more of our stream — release the
@@ -458,69 +596,61 @@ impl TcpBridge {
                         conn.last_progress = now;
                         conn.rto = super::INITIAL_RTO;
                         conn.dup_acks = 0;
+                        if conn.guest_fin_at.is_some() {
+                            conn.guest_fin_at = Some(now);
+                        }
                     }
                     if !nothing_in_flight {
                         let timed_out = now.duration_since(conn.last_progress) >= conn.rto;
                         if conn.fast_retransmit || timed_out {
-                            let offset = acked.wrapping_sub(*base) as usize;
-                            if offset < ring_buf.len() {
-                                // Clamp to in-flight bytes: the owner tees
-                                // after advancing SND.NXT, but never emit
-                                // past `sent` even if a racing tee briefly
-                                // runs ahead — the guest would ACK bytes
-                                // the intercept then rejects as beyond
-                                // `our_seq`.
-                                let data: Vec<u8> = ring_buf
-                                    .iter()
-                                    .skip(offset)
-                                    .take(in_flight as usize)
-                                    .copied()
-                                    .collect();
-                                emit_data_frames(&ctx, conn, acked, &data, &mut frames);
-                            }
-                            if let Some(fin_seq) = fin_seq
-                                && sent.wrapping_sub(fin_seq) < 0x8000_0000
-                                && fin_seq.wrapping_sub(acked) < 0x8000_0000
-                            {
-                                frames.push(crate::ethernet::build_tcp_fin_frame(
-                                    &crate::ethernet::TcpFrameParams {
-                                        src_ip: conn.remote_ip,
-                                        dst_ip: conn.guest_ip,
-                                        src_port: conn.remote_port,
-                                        dst_port: conn.guest_port,
-                                        seq: fin_seq,
-                                        ack: conn.last_ack,
-                                        window: 65535,
-                                        src_mac: gw_mac,
-                                        dst_mac: guest_mac,
-                                    },
-                                ));
-                            }
-                            tracing::debug!(
-                                "Fast path inline retransmit {}:{} → {}:{} ({} bytes from seq={acked}, cause={}, rto={:?})",
-                                conn.remote_ip,
-                                conn.remote_port,
-                                conn.guest_ip,
-                                conn.guest_port,
-                                in_flight,
-                                if conn.fast_retransmit {
-                                    "dup-acks"
-                                } else {
-                                    "rto"
-                                },
-                                conn.rto,
+                            let is_fast = conn.fast_retransmit;
+                            let ring_base = *base;
+                            let max_bytes = conn.recovery_max_bytes(&ctx, is_fast);
+                            let (emitted, emitted_fin) = conn.emit_recovery_frames(
+                                &ctx,
+                                ring_buf,
+                                ring_base,
+                                fin_seq,
+                                acked,
+                                sent,
+                                max_bytes,
+                                &mut frames,
                             );
-                            conn.fast_retransmit = false;
-                            conn.dup_acks = 0;
-                            conn.retransmits += 1;
-                            conn.last_progress = now;
-                            conn.rto = (conn.rto * 2).min(super::MAX_RTO);
+                            conn.finish_recovery_step(
+                                acked,
+                                sent,
+                                emitted,
+                                emitted_fin,
+                                is_fast,
+                                now,
+                            );
                         }
                     } else {
                         // Nothing in flight — keep the RTO clock parked so
                         // the next send starts a fresh timeout window.
                         conn.last_progress = now;
                         conn.fast_retransmit = false;
+                        conn.fast_recovery_until = None;
+                    }
+                }
+                if let Some(fin_at) = conn.guest_fin_at {
+                    if let Some(fin_seq) = inline_fin_seq {
+                        let acked_past_fin = acked.wrapping_sub(fin_seq);
+                        if (1..0x8000_0000).contains(&acked_past_fin) {
+                            to_remove.push(*key);
+                            continue;
+                        }
+                    }
+                    if now.duration_since(fin_at) >= super::HALF_CLOSE_TIMEOUT {
+                        tracing::debug!(
+                            "Fast path: inline half-close idle timeout, reaping {}:{} → {}:{}",
+                            key.src_ip,
+                            key.src_port,
+                            key.dst_ip,
+                            key.dst_port,
+                        );
+                        to_remove.push(*key);
+                        continue;
                     }
                 }
                 if super::send_budget(sent, acked, window) == 0 && nothing_in_flight {
@@ -648,75 +778,41 @@ impl TcpBridge {
             if in_flight > 0 && in_flight < 0x8000_0000 {
                 let timed_out = now.duration_since(conn.last_progress) >= conn.rto;
                 if conn.fast_retransmit || timed_out {
-                    // Resend everything from the guest's ack point: buffered
-                    // data first, then the FIN if it is still unACKed. The
-                    // path beyond guest eth0 (bridge → veth → container
-                    // backlog) drops under burst; without this a single
-                    // dropped frame wedges the flow forever.
-                    let offset = acked.wrapping_sub(conn.retransmit_seq) as usize;
-                    if offset < conn.retransmit_buf.len() {
-                        let data: Vec<u8> =
-                            conn.retransmit_buf.iter().skip(offset).copied().collect();
-                        emit_data_frames(&ctx, conn, acked, &data, &mut frames);
-                    }
-                    if let Some(fin_seq) = conn.fin_seq
-                        && sent.wrapping_sub(fin_seq) < 0x8000_0000
-                        && fin_seq.wrapping_sub(acked) < 0x8000_0000
-                    {
-                        frames.push(crate::ethernet::build_tcp_fin_frame(
-                            &crate::ethernet::TcpFrameParams {
-                                src_ip: conn.remote_ip,
-                                dst_ip: conn.guest_ip,
-                                src_port: conn.remote_port,
-                                dst_port: conn.guest_port,
-                                seq: fin_seq,
-                                ack: conn.last_ack,
-                                window: 65535,
-                                src_mac: gw_mac,
-                                dst_mac: guest_mac,
-                            },
-                        ));
-                    }
-                    tracing::debug!(
-                        "Fast path retransmit {}:{} → {}:{} ({} bytes from seq={acked}, cause={}, rto={:?})",
-                        conn.remote_ip,
-                        conn.remote_port,
-                        conn.guest_ip,
-                        conn.guest_port,
-                        in_flight,
-                        if conn.fast_retransmit {
-                            "dup-acks"
-                        } else {
-                            "rto"
-                        },
-                        conn.rto,
+                    let is_fast = conn.fast_retransmit;
+                    let max_bytes = conn.recovery_max_bytes(&ctx, is_fast);
+                    let (emitted, emitted_fin) = conn.emit_recovery_frames(
+                        &ctx,
+                        &conn.retransmit_buf,
+                        conn.retransmit_seq,
+                        conn.fin_seq,
+                        acked,
+                        sent,
+                        max_bytes,
+                        &mut frames,
                     );
-                    conn.fast_retransmit = false;
-                    conn.dup_acks = 0;
-                    conn.retransmits += 1;
-                    conn.last_progress = now;
-                    conn.rto = (conn.rto * 2).min(super::MAX_RTO);
+                    conn.finish_recovery_step(acked, sent, emitted, emitted_fin, is_fast, now);
                 }
             } else {
                 // Nothing in flight — keep the RTO clock parked so the next
                 // send starts a fresh timeout window.
                 conn.last_progress = now;
                 conn.fast_retransmit = false;
+                conn.fast_recovery_until = None;
             }
 
-            if conn.host_eof {
+            if conn.host_eof || conn.fast_recovery_until.is_some() {
                 continue;
             }
 
             // Never read (hence send) beyond the guest's advertised receive
-            // window (capped: the cap bounds both the retransmission buffer
-            // and the burst a flow can throw at the guest's bridge/veth
-            // backlog). Unread bytes stay in the host socket buffer —
-            // kernel-level backpressure toward the upstream.
+            // window, bounded by the fair-share cap so concurrent flows do not
+            // collectively overrun the guest's bridge/veth backlog. Unread
+            // bytes stay in the host socket buffer — kernel-level backpressure
+            // toward the upstream.
             let window = conn
                 .guest_window
                 .load(std::sync::atomic::Ordering::Relaxed)
-                .min(super::HONORED_WINDOW_CAP);
+                .min(effective_window_cap);
             let budget = super::send_budget(sent, acked, window) as usize;
             let cap = if budget == 0 {
                 if !conn.window_stalled {

@@ -12,8 +12,9 @@ use crate::{driver_error, wire};
 
 /// The deadline of a request that only reads state.
 pub const QUICK: Duration = Duration::from_secs(10);
-/// The deadline of a vsock dial: the machine waits up to 30 s for a vCPU
-/// to queue the request.
+/// The deadline of a vsock dial: exceeds the VMM's 10 s handshake timeout so
+/// guest rejections and timeouts surface as structured `WireError`s instead
+/// of control-socket read timeouts.
 pub const DIAL: Duration = Duration::from_secs(35);
 /// The deadline of a boot, restore or checkpoint, which write or map all
 /// of guest memory.
@@ -31,6 +32,10 @@ impl Control {
     }
 
     /// Sends `request` and waits up to `deadline` for the answer. Blocks.
+    ///
+    /// Dropping the one-shot `conn` on return immediately after `wire::recv`
+    /// signals the VMM process's fd-handoff wait to release its copy of any
+    /// descriptor transferred via `SCM_RIGHTS`.
     pub fn call_blocking(
         &self,
         request: &Request,

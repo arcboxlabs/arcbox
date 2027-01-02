@@ -70,6 +70,7 @@ fn main() {
             host_path: arcbox_share,
             tag: "arcbox".to_string(),
             read_only: false,
+            dax: false,
         }],
         networking: false,
         vsock: true,

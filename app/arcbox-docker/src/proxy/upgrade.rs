@@ -25,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_UPGRADE_RESPONSE_HEADERS: usize = 64;
 const MAX_UPGRADE_RESPONSE_HEAD_BYTES: usize = 8192;
+const MAX_UPGRADE_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct RawUpgradeRequest<'a> {
     method: &'a Method,
@@ -186,10 +187,7 @@ pub async fn proxy_with_upgrade(
     // Upgrade request bodies (e.g. exec-start JSON) are small.
     let body_bytes = {
         let body = std::mem::take(client_req.body_mut());
-        http_body_util::BodyExt::collect(body)
-            .await
-            .map_err(|e| DockerError::Server(format!("failed to read request body: {e}")))?
-            .to_bytes()
+        crate::error::read_bounded_body(body, MAX_UPGRADE_REQUEST_BODY_BYTES).await?
     };
 
     let (status, response_headers, upgraded_prefix) = tokio::time::timeout(

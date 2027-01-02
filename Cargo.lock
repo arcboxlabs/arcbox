@@ -1083,6 +1083,7 @@ version = "0.11.3"
 dependencies = [
  "arcbox-virtio-core",
  "crossbeam-channel",
+ "libc",
  "socket2 0.6.4",
  "tracing",
 ]
@@ -1421,6 +1422,7 @@ name = "arcbox-virtio-net"
 version = "0.11.3"
 dependencies = [
  "arcbox-virtio-core",
+ "arcbox-xnu-net",
  "async-trait",
  "getrandom 0.2.17",
  "libc",

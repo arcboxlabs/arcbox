@@ -39,6 +39,32 @@ impl FuseDispatcher {
         let _ = response;
     }
 
+    pub(super) fn handle_batch_forget(&self, body: &[u8], response: &mut ResponseBuilder) {
+        let _ = response;
+        let hdr_size = size_of::<FuseBatchForgetIn>();
+        if body.len() < hdr_size {
+            return;
+        }
+
+        // SAFETY: FuseBatchForgetIn is a repr(C) header; read_unaligned handles arbitrary offset.
+        let batch_in =
+            unsafe { std::ptr::read_unaligned(body.as_ptr().cast::<FuseBatchForgetIn>()) };
+        let entries = &body[hdr_size..];
+        let entry_size = size_of::<FuseForgetOne>();
+        let max_entries = entries.len() / entry_size;
+        let count = (batch_in.count as usize).min(max_entries);
+
+        for i in 0..count {
+            let offset = i * entry_size;
+            // SAFETY: `offset + entry_size <= entries.len()` is bounded by `max_entries`,
+            // and `read_unaligned` handles arbitrary byte alignment.
+            let item = unsafe {
+                std::ptr::read_unaligned(entries[offset..].as_ptr().cast::<FuseForgetOne>())
+            };
+            self.fs.forget(item.nodeid, item.nlookup);
+        }
+    }
+
     pub(super) fn handle_getattr(
         &self,
         ctx: &RequestContext,
@@ -97,21 +123,27 @@ impl FuseDispatcher {
             None
         };
 
-        let atime = if setattr_in.valid & FATTR_ATIME != 0 {
+        let atime = if setattr_in.valid & crate::fuse::FATTR_ATIME_NOW != 0 {
+            Some((0, libc::UTIME_NOW as u32))
+        } else if setattr_in.valid & FATTR_ATIME != 0 {
             Some((setattr_in.atime as i64, setattr_in.atimensec))
         } else {
             None
         };
 
-        let mtime = if setattr_in.valid & FATTR_MTIME != 0 {
+        let mtime = if setattr_in.valid & crate::fuse::FATTR_MTIME_NOW != 0 {
+            Some((0, libc::UTIME_NOW as u32))
+        } else if setattr_in.valid & FATTR_MTIME != 0 {
             Some((setattr_in.mtime as i64, setattr_in.mtimensec))
         } else {
             None
         };
 
+        let fh = (setattr_in.valid & crate::fuse::FATTR_FH != 0).then_some(setattr_in.fh);
+
         match self
             .fs
-            .setattr(ctx.nodeid, mode, uid, gid, size, atime, mtime)
+            .setattr_with_handle(ctx.nodeid, fh, mode, uid, gid, size, atime, mtime)
         {
             Ok(attr) => {
                 let attr_out = FuseAttrOut {

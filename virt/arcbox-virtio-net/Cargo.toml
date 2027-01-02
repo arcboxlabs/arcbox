@@ -16,5 +16,8 @@ libc = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+arcbox-xnu-net.workspace = true
+
 [lints]
 workspace = true

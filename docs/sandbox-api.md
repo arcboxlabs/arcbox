@@ -56,7 +56,7 @@ daemon can run and why not; ask it rather than inferring from the hardware.
 
 ## Connection
 
-- Socket: `~/.arcbox/run/arcbox.sock` (Unix domain socket, HTTP/2).
+- Socket: `~/.arcbox/run/arcbox.sock` (Unix domain socket, HTTP/2, mode `0600` inside `0700` runtime dir).
 - Sandbox V1 runs only in the System VM. An absent, empty, or explicit
   `x-machine: default` header targets it; every other value returns
   `INVALID_ARGUMENT`. Supporting sandboxes in multiple VMs later requires
@@ -153,7 +153,8 @@ Key fields:
 | `template` | opaque reference to what boots — see **Templates** below |
 | `cmd`, `env`, `working_dir`, `user` | initial workload launched automatically once ready; exit returns the sandbox to `READY` with an `IDLE` event |
 | `no_default_cmd`, `no_default_env` | explicit-empty overrides of a catalog template's default cmd/env — proto3 repeated/map fields cannot distinguish omitted from empty |
-| `network.mode` | `NETWORK_MODE_ENABLED` (default, IP from 172.20.0.0/16) or `NETWORK_MODE_NONE` |
+| `network.mode` | `NETWORK_MODE_ENABLED` (default) or `NETWORK_MODE_NONE` (disables outbound egress; cannot be combined with any `allow_*` field) |
+| `network.allow_host_ports`, `network.allow_host`, `network.allow_local_network` | opt-in egress exceptions under default `SandboxRestricted` isolation ([ADR 0014](adr/0014-sandbox-egress-policy-model.md)): by default only public Internet + gateway DHCP/DNS are reachable while host loopback (`10.0.2.1`) and non-global-unicast/private ranges are denied; also configurable in `TemplateDefaults` |
 | `ttl_seconds` | hard maximum lifetime from creation (not reset by activity; re-armable via `SetLifecycle`); always destroys |
 | `idle_timeout_seconds`, `on_idle` | idle reaping after this many seconds without a running execution: `KILL` (default) destroys, `PAUSE` checkpoints (CORE-21); both knobs are replaceable via `SetLifecycle` |
 | `run_location` | where the sandbox runs — see **Run locations**; unset = the daemon's default |
@@ -307,12 +308,11 @@ rpc ReadFile(ReadFileRequest) returns (stream FileChunk)
 rpc WriteFile(stream WriteFileRequest) returns (Empty)
 ```
 
-File transfer with a 256 MiB per-file cap, usable while the sandbox is
-`ready` **or** `running`:
+File transfer with a 256 MiB per-file cap, streamed in 64 KiB chunks by `arcbox-sandbox-service` and PID 1 `vm-agent` (regular files only via `fstat`, with atomic mode-preserving replacement on overwrite), usable while the sandbox is `ready` **or** `running`:
 
-- `ReadFile{id, path}` streams chunks; the last has `done == true`.
+- `ReadFile{id, path}` streams 64 KiB chunks; the last has `done == true`.
 - `WriteFile` starts with `WriteFileRequest{open: {id, path, mode}}`
-  (mode 0 → 0644), followed by `chunk` payloads, last one `done == true`.
+  (mode 0 preserves the existing file mode on overwrite, or defaults to `0644` for new files), followed by `chunk` payloads, last one `done == true`.
 
 CLI: `abctl sandbox cp ./local <id>:/path` and
 `abctl sandbox cp <id>:/path ./local`.
@@ -511,7 +511,7 @@ any sandbox exists):
 | `ListSnapshots` / `DeleteSnapshot` | catalog management; `ListSnapshots` paginates like `List` |
 
 A restored sandbox starts with its TCP flows and vsock connections reset
-(see **Pause / Resume**). A host checkpoint restores only on the Mac, user
+(see **Pause / Resume**), `VirtioRng` enabled, and its guest kernel CRNG reseeded from 32 bytes of fresh host CSPRNG entropy carried in `MSG_CLOCK_SYNC` (`RNDADDENTROPY` + `RNDRESEEDCRNG`) before reporting `READY`. A host checkpoint restores only on the Mac, user
 and macOS build that wrote it; `Restore` from another build answers
 `FAILED_PRECONDITION` naming both builds, and a VZ `Checkpoint` is refused
 while the macOS session is locked.

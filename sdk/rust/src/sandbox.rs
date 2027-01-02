@@ -17,10 +17,10 @@ use crate::client::ClientContext;
 use crate::connection::Connection;
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::{
-    Capabilities, IdlePolicy, LifecycleUpdate, RunLocation, SandboxEvent, SandboxInfo,
-    SandboxState, SandboxSummary, Snapshot, Update, capabilities_from_wire, idle_action_to_wire,
-    info_from_wire, run_location_to_wire, seconds_to_wire, state_to_wire, summary_from_wire,
-    time_from_wire,
+    Capabilities, IdlePolicy, LifecycleUpdate, NetworkMode, NetworkSpec, RunLocation, SandboxEvent,
+    SandboxInfo, SandboxState, SandboxSummary, Snapshot, Update, capabilities_from_wire,
+    idle_action_to_wire, info_from_wire, run_location_to_wire, seconds_to_wire, state_to_wire,
+    summary_from_wire, time_from_wire,
 };
 
 /// The one concrete client this SDK drives: the generated Connect
@@ -74,6 +74,13 @@ pub struct CreateOptions {
     pub labels: BTreeMap<String, String>,
     /// `Some(false)` disables networking entirely (no network device).
     pub network: Option<bool>,
+    /// Host loopback TCP/UDP ports (`1..=65535`) explicitly reachable via
+    /// the sandbox virtual gateway when `allow_host` is `false`.
+    pub allow_host_ports: Vec<u16>,
+    /// Allow unrestricted egress to the host loopback via the virtual gateway.
+    pub allow_host: bool,
+    /// Allow egress to private, link-local, and local-network address ranges.
+    pub allow_local_network: bool,
     /// Where the sandbox runs. Unset = the daemon's default: the host when
     /// it runs host sandboxes, else nested. A location the daemon cannot
     /// run is refused rather than replaced; [`ArcBox::capabilities`] lists
@@ -81,6 +88,33 @@ pub struct CreateOptions {
     pub run_location: Option<RunLocation>,
     /// Resolve only once the sandbox is READY (default `true`).
     pub wait_until_ready: bool,
+}
+
+impl CreateOptions {
+    /// Apply a complete [`NetworkSpec`] to these creation options.
+    #[must_use]
+    pub fn with_network_spec(mut self, spec: NetworkSpec) -> Self {
+        self.network = spec.mode.map(|mode| mode == NetworkMode::Enabled);
+        self.allow_host_ports = spec.allow_host_ports;
+        self.allow_host = spec.allow_host;
+        self.allow_local_network = spec.allow_local_network;
+        self
+    }
+
+    pub(crate) fn network_spec(&self) -> NetworkSpec {
+        NetworkSpec {
+            mode: self.network.map(|enabled| {
+                if enabled {
+                    NetworkMode::Enabled
+                } else {
+                    NetworkMode::None
+                }
+            }),
+            allow_host_ports: self.allow_host_ports.clone(),
+            allow_host: self.allow_host,
+            allow_local_network: self.allow_local_network,
+        }
+    }
 }
 
 impl Default for CreateOptions {
@@ -95,6 +129,9 @@ impl Default for CreateOptions {
             env: BTreeMap::new(),
             labels: BTreeMap::new(),
             network: None,
+            allow_host_ports: Vec::new(),
+            allow_host: false,
+            allow_local_network: false,
             run_location: None,
             wait_until_ready: true,
         }
@@ -202,6 +239,10 @@ impl ArcBox {
         SandboxServiceClient::new(self.ctx.transport.clone(), self.ctx.config.clone())
     }
 
+    pub(crate) fn ctx(&self) -> &ClientContext {
+        &self.ctx
+    }
+
     fn snapshots(&self) -> SnapshotClient {
         SandboxSnapshotServiceClient::new(self.ctx.transport.clone(), self.ctx.config.clone())
     }
@@ -265,8 +306,12 @@ impl ArcBox {
     /// READY is [`ErrorKind::SandboxState`]. On failure the minted id
     /// gets a best-effort forced removal so nothing leaks.
     pub async fn create(&self, template: &str, options: CreateOptions) -> Result<Sandbox> {
+        let wire_network = options.network_spec().to_wire("sandbox.create")?;
         let id = uuid::Uuid::new_v4().to_string();
-        match self.create_inner(&id, template, &options).await {
+        match self
+            .create_inner(&id, template, &options, wire_network)
+            .await
+        {
             Ok(sandbox) => Ok(sandbox),
             Err(error) => {
                 // The sandbox may exist even though create() failed
@@ -291,6 +336,7 @@ impl ArcBox {
         id: &str,
         template: &str,
         options: &CreateOptions,
+        wire_network: Option<pb::NetworkSpec>,
     ) -> Result<Sandbox> {
         let client = self.client();
         // Arm the readiness subscription before Create so no transition
@@ -315,6 +361,7 @@ impl ArcBox {
             labels: options.labels.clone().into_iter().collect(),
             cmd: options.cmd.clone(),
             env: options.env.clone().into_iter().collect(),
+            network: wire_network.into(),
             ttl_seconds: seconds_to_wire(options.ttl),
             idle_timeout_seconds: seconds_to_wire(options.idle_timeout),
             on_idle: idle_action_to_wire(options.on_idle).into(),
@@ -327,17 +374,6 @@ impl ArcBox {
             request.limits = pb::ResourceLimits {
                 vcpus: options.vcpus.unwrap_or(0),
                 memory_mib: options.memory_mib.unwrap_or(0),
-                ..Default::default()
-            }
-            .into();
-        }
-        if let Some(enabled) = options.network {
-            request.network = pb::NetworkSpec {
-                mode: if enabled {
-                    pb::NetworkMode::NETWORK_MODE_ENABLED.into()
-                } else {
-                    pb::NetworkMode::NETWORK_MODE_NONE.into()
-                },
                 ..Default::default()
             }
             .into();

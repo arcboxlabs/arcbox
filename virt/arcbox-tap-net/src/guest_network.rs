@@ -134,6 +134,15 @@ impl GuestNetwork for TapNetwork {
     async fn activate(&self, lease: &NetworkLease, mode: AttachMode) -> Result<NicSpec> {
         let allocation = self.allocation(lease)?;
         Self::activate(self, &allocation, mode)?;
+        let policy = self.vm_egress_policy(lease.vm.as_str());
+        if let Err(err) = self.set_tap_egress_policy(&allocation.tap_name, policy) {
+            let _ = self.release_checked(&allocation);
+            return Err(err.into());
+        }
+        self.vm_taps
+            .lock()
+            .unwrap()
+            .insert(lease.vm.as_str().to_owned(), allocation.tap_name.clone());
         Ok(Self::nic_spec(lease, &allocation))
     }
 
@@ -141,7 +150,14 @@ impl GuestNetwork for TapNetwork {
     /// host state around it and leaves the device alone.
     async fn adopt(&self, lease: &NetworkLease, mode: AttachMode) -> Result<()> {
         let allocation = self.allocation(lease)?;
-        Ok(Self::adopt(self, lease.vm.as_str(), &allocation, mode)?)
+        Self::adopt(self, lease.vm.as_str(), &allocation, mode)?;
+        let policy = self.vm_egress_policy(lease.vm.as_str());
+        self.set_tap_egress_policy(&allocation.tap_name, policy)?;
+        self.vm_taps
+            .lock()
+            .unwrap()
+            .insert(lease.vm.as_str().to_owned(), allocation.tap_name);
+        Ok(())
     }
 
     async fn quarantine(&self, lease: NetworkLease) -> Result<()> {
@@ -794,5 +810,39 @@ mod tests {
             "10.0.0.4".parse::<Ipv4Addr>().unwrap(),
             "10.0.0.3 is the skipped marker's address and must not be reissued"
         );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn vm_egress_policy_follows_activate_pause_resume_and_remove() {
+        let network = network();
+        let policy_cfg = crate::TapEgressPolicy::sandbox_restricted().with_allow_host_ports([8080]);
+        network
+            .set_vm_egress_policy("box", policy_cfg.clone())
+            .unwrap();
+
+        let lease = GuestNetwork::reserve(&network, &vm("box"), policy(NetworkMode::Nat))
+            .await
+            .unwrap();
+        GuestNetwork::activate(&network, &lease, AttachMode::Invariant)
+            .await
+            .unwrap();
+        assert_eq!(
+            network.tap_policies.lock().unwrap().get("vmtap0-2"),
+            Some(&policy_cfg)
+        );
+
+        GuestNetwork::release(&network, lease).await.unwrap();
+        assert!(
+            !network
+                .tap_policies
+                .lock()
+                .unwrap()
+                .contains_key("vmtap0-2")
+        );
+        assert_eq!(network.vm_egress_policy("box"), policy_cfg);
+
+        network.clear_vm_egress_policy("box").unwrap();
+        assert!(network.vm_egress_policy("box").is_default_restricted());
     }
 }

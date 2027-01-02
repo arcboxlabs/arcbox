@@ -15,6 +15,9 @@ use axum::extract::{OriginalUri, State};
 use axum::http::{Request, Uri};
 use axum::response::Response;
 
+/// Maximum JSON request body size accepted by `/networks/{id}/connect|disconnect` (4 MiB).
+const MAX_NETWORK_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// Connect a container to a network, then refresh its host DNS entry.
 ///
 /// # Errors
@@ -62,10 +65,7 @@ async fn proxy_then_refresh_dns(
     req: Request<Body>,
 ) -> Result<Response> {
     let (mut parts, body) = req.into_parts();
-    let body_bytes = http_body_util::BodyExt::collect(body)
-        .await
-        .map_err(|e| DockerError::Server(format!("failed to read body: {e}")))?
-        .to_bytes();
+    let body_bytes = crate::error::read_bounded_body(body, MAX_NETWORK_REQUEST_BODY_BYTES).await?;
     let mut request = NetworkRequest::parse(&body_bytes)?;
     let orphan_disconnect = uri.path().ends_with("/disconnect")
         && request
@@ -136,5 +136,59 @@ mod tests {
         ] {
             assert!(NetworkRequest::parse(body).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_network_request_returns_payload_too_large() {
+        use crate::proxy::{GuestConnector, ProxyState};
+        use arcbox_core::{Config, Runtime};
+        use arcbox_engine::vm_lifecycle::VmLifecycleConfig;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+        use std::sync::Arc;
+
+        struct UnreachableConnector;
+        impl GuestConnector for UnreachableConnector {
+            fn connect(
+                &self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<hyper_util::rt::TokioIo<crate::proxy::GuestStream>>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { panic!("oversized network request must not reach guest") })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(
+            Runtime::with_vm_lifecycle_config(
+                Config::for_test(tmp.path()),
+                VmLifecycleConfig {
+                    skip_vm_check: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let state = AppState::new(
+            runtime,
+            Arc::new(ProxyState::new(Arc::new(UnreachableConnector))),
+        );
+        let uri: Uri = "/networks/bridge/connect".parse().unwrap();
+        let oversized = vec![b'a'; MAX_NETWORK_REQUEST_BODY_BYTES + 1];
+        let req = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .body(Body::from(oversized))
+            .unwrap();
+        let err = network_connect(State(state), OriginalUri(uri), req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

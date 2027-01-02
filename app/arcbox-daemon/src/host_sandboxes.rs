@@ -55,8 +55,12 @@ pub fn start(ctx: &DaemonContext, runtime: &Arc<Runtime>) {
 
 /// Hands the host computers over before the runtime stops.
 pub async fn shutdown(ctx: &DaemonContext) {
-    if let Some(host) = ctx
-        .early_runtime
+    shutdown_runtime(&ctx.early_runtime).await;
+}
+
+/// Hands the host computers over using the shared early runtime handle.
+pub async fn shutdown_runtime(early_runtime: &arcbox_api::SharedRuntime) {
+    if let Some(host) = early_runtime
         .get()
         .and_then(|runtime| runtime.host_sandboxes())
     {

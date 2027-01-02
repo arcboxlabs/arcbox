@@ -3,36 +3,48 @@
 //! Maps guest filesystem operations directly to host filesystem.
 //! This is the core filesystem backend that provides actual file I/O.
 
-// Allow casts that are necessary for system calls (libc interop)
+// Allow casts and cross-platform mode_t/dev_t widening necessary for libc interop
 #![allow(
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::unnecessary_cast,
+    clippy::useless_conversion
 )]
 
 mod directories;
+mod fd_ops;
 mod file_handles;
 mod inode_ops;
+mod inode_table;
 mod metadata;
 mod node_ops;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hardening;
 mod types;
 
 use crate::cache::{NegativeCache, NegativeCacheConfig};
 use crate::error::{FsError, Result};
+use fd_ops::{
+    fstat_fd, fstatat_nofollow, stat_file_type, stat_key, stat_to_attr, validate_component,
+};
+pub(crate) use inode_table::InodeKey;
+use inode_table::InodeTable;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub use types::{DirEntry, FileType, PassthroughConfig};
-use types::{DirHandleData, HandleData, InodeData};
+use types::{DirHandleData, HandleData};
 
 /// Passthrough filesystem.
 ///
@@ -42,8 +54,10 @@ use types::{DirHandleData, HandleData, InodeData};
 pub struct PassthroughFs {
     /// Root directory path on host.
     root: PathBuf,
-    /// Inode to data mapping.
-    inodes: RwLock<HashMap<u64, InodeData>>,
+    /// Anchored host file descriptor for the share root directory.
+    root_dir: File,
+    /// Synchronized inode table and `O(1)` reverse indexes.
+    inodes: RwLock<InodeTable>,
     /// Next inode number.
     next_inode: AtomicU64,
     /// File handle to data mapping.
@@ -81,13 +95,37 @@ impl PassthroughFs {
     /// Returns [`FsError::InvalidPath`] if the root path is not a directory.
     pub fn with_config(root: impl Into<PathBuf>, config: PassthroughConfig) -> Result<Self> {
         let root = root.into();
-        if !root.is_dir() {
+        let root_cstr = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            FsError::InvalidPath(format!("root path contains NUL: {}", root.display()))
+        })?;
+        // SAFETY: `root_cstr` is NUL-terminated; `O_DIRECTORY | O_CLOEXEC` guarantees we only open a directory.
+        let raw_root_fd = unsafe {
+            libc::open(
+                root_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw_root_fd < 0 {
             return Err(FsError::InvalidPath(format!(
                 "root path is not a directory: {}",
                 root.display()
             )));
         }
-
+        // SAFETY: `raw_root_fd` is a valid, freshly opened descriptor owned solely by `root_dir`.
+        let root_dir = unsafe { File::from_raw_fd(raw_root_fd) };
+        let root_stat = fstat_fd(root_dir.as_raw_fd()).map_err(|e| {
+            FsError::io(std::io::Error::new(
+                e.kind(),
+                format!("failed to stat root path '{}': {e}", root.display()),
+            ))
+        })?;
+        if stat_file_type(&root_stat) != FileType::Directory {
+            return Err(FsError::InvalidPath(format!(
+                "root path is not a directory: {}",
+                root.display()
+            )));
+        }
+        let root_key = stat_key(&root_stat);
         let negative_cache = if config.negative_cache_enabled {
             Some(NegativeCache::new(NegativeCacheConfig {
                 max_entries: config.negative_cache_max_entries,
@@ -98,32 +136,10 @@ impl PassthroughFs {
             None
         };
 
-        // Initialize root inode — stat the root directory to capture its
-        // kernel st_ino at registration time for TOCTOU detection.
-        // Propagating the error here rather than silently falling back to 0:
-        // a kernel_ino of 0 would cause every subsequent DAX TOCTOU check on
-        // the root inode to silently pass (any real st_ino is non-zero), turning
-        // the guard into a no-op and masking rename-based attacks on the root.
-        let root_kernel_ino = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(&root)
-                .map(|m| m.ino())
-                .map_err(|e| {
-                    FsError::io(std::io::Error::new(
-                        e.kind(),
-                        format!("failed to stat root path '{}': {e}", root.display()),
-                    ))
-                })?
-        };
-        let mut inodes = HashMap::new();
-        inodes.insert(
-            Self::ROOT_INODE,
-            InodeData::new(PathBuf::new(), FileType::Directory, root_kernel_ino),
-        );
-
         Ok(Self {
             root,
-            inodes: RwLock::new(inodes),
+            root_dir,
+            inodes: RwLock::new(InodeTable::with_root(Self::ROOT_INODE, root_key)),
             next_inode: AtomicU64::new(Self::ROOT_INODE + 1),
             handles: RwLock::new(HashMap::new()),
             dir_handles: RwLock::new(HashMap::new()),
@@ -156,92 +172,13 @@ impl PassthroughFs {
         self.next_handle.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Gets the full host path for an inode.
-    pub(crate) fn inode_path(&self, inode: u64) -> Result<PathBuf> {
-        if inode == Self::ROOT_INODE {
-            return Ok(self.root.clone());
-        }
-
-        let inodes = self
-            .inodes
-            .read()
-            .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-
-        let data = inodes.get(&inode).ok_or(FsError::InvalidHandle(inode))?;
-        Ok(self.root.join(&data.path))
-    }
-
-    /// Returns the host kernel `st_ino` that was recorded when this inode was
-    /// first registered (at `lookup` / `create` / `mkdir` / `mknod` time).
-    ///
-    /// Used by `DaxFsExt::open_inode_for_dax` to detect TOCTOU swaps: if the
-    /// opened fd's `st_ino` differs from this value the directory entry was
-    /// renamed between resolution and open.
-    pub(crate) fn kernel_ino_for(&self, inode: u64) -> Option<u64> {
-        let inodes = self
+    /// Returns the host `(st_dev, st_ino)` and file type recorded when `inode` was registered.
+    pub(crate) fn inode_identity(&self, inode: u64) -> Option<(InodeKey, FileType)> {
+        let table = self
             .inodes
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inodes.get(&inode).map(|d| d.kernel_ino)
-    }
-
-    /// Constructs the full host path for a given parent inode and name.
-    #[allow(clippy::significant_drop_tightening)]
-    fn get_path(&self, parent: u64, name: &OsStr) -> Result<PathBuf> {
-        // A FUSE name must be a single safe path component. The guest must
-        // never escape the shared root via `/`, `..`, `.`, an empty name, or an
-        // absolute path — `Path::join` replaces the base on an absolute arg and
-        // never lexically resolves `..`, so an unchecked name is a full
-        // host-filesystem escape (reachable read/write, incl. via DAX
-        // SETUPMAPPING). This is the single choke point for every name-taking
-        // opcode (lookup/create/mkdir/mknod/link/symlink/unlink/rmdir/rename).
-        let bytes = name.as_encoded_bytes();
-        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
-            return Err(FsError::InvalidPath(format!(
-                "unsafe FUSE name: {}",
-                name.display()
-            )));
-        }
-        if parent == Self::ROOT_INODE {
-            return Ok(self.root.join(name));
-        }
-
-        let inodes = self
-            .inodes
-            .read()
-            .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
-
-        let parent_data = inodes.get(&parent).ok_or(FsError::InvalidHandle(parent))?;
-        Ok(self.root.join(&parent_data.path).join(name))
-    }
-
-    /// Gets the relative path from full path.
-    fn relative_path(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root)
-            .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
-    }
-
-    /// Creates `FuseAttr` from metadata.
-    #[allow(clippy::cast_possible_truncation)]
-    fn metadata_to_attr(ino: u64, metadata: &std::fs::Metadata) -> crate::fuse::FuseAttr {
-        crate::fuse::FuseAttr {
-            ino,
-            size: metadata.len(),
-            blocks: metadata.blocks(),
-            atime: metadata.atime() as u64,
-            mtime: metadata.mtime() as u64,
-            ctime: metadata.ctime() as u64,
-            atimensec: metadata.atime_nsec() as u32,
-            mtimensec: metadata.mtime_nsec() as u32,
-            ctimensec: metadata.ctime_nsec() as u32,
-            mode: metadata.mode(),
-            nlink: metadata.nlink() as u32,
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            rdev: metadata.rdev() as u32,
-            blksize: metadata.blksize() as u32,
-            padding: 0,
-        }
+        table.entries.get(&inode).map(|d| (d.key, d.file_type))
     }
 
     /// Invalidates negative cache for a path.
@@ -249,6 +186,14 @@ impl PassthroughFs {
         if let Some(ref cache) = self.negative_cache {
             tracing::trace!(path = %path.display(), "invalidating negative cache");
             cache.invalidate(path);
+        }
+    }
+
+    /// Invalidates negative cache for `prefix` and any cached descendants.
+    fn invalidate_negative_cache_prefix(&self, prefix: &Path) {
+        if let Some(ref cache) = self.negative_cache {
+            tracing::trace!(prefix = %prefix.display(), "invalidating negative cache prefix");
+            cache.invalidate_prefix(prefix);
         }
     }
 
@@ -278,31 +223,60 @@ impl PassthroughFs {
         self.inodes
             .write()
             .map_err(poisoned)?
-            .retain(|&inode, _| inode == Self::ROOT_INODE);
+            .retain_only_root(Self::ROOT_INODE);
+        if let Some(ref cache) = self.negative_cache {
+            cache.clear();
+        }
         Ok(())
     }
 
-    /// Applies a guest's (Linux) open flags to `OpenOptions`.
-    ///
-    /// With writeback caching the guest kernel owns the page cache: it reads
-    /// pages back through write-only handles to complete partial writes, and
-    /// computes append offsets itself, writing back whole pages at their
-    /// offset. A write-only open becomes read-write and `O_APPEND` is
-    /// dropped, as virtiofsd does; a host `O_APPEND` would move each
-    /// page write-back to the end of the file.
-    fn apply_flags(&self, opts: &mut OpenOptions, flags: u32) {
-        use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_RDWR, O_TRUNC, O_WRONLY};
+    fn register_inode_key(
+        &self,
+        rel_path: PathBuf,
+        file_type: FileType,
+        key: InodeKey,
+    ) -> Result<u64> {
+        let mut table = self
+            .inodes
+            .write()
+            .map_err(|_| FsError::Cache("failed to acquire inode lock".to_string()))?;
+        Ok(table.register_or_inc(|| self.alloc_inode(), rel_path, file_type, key))
+    }
+
+    pub(super) fn host_open_flags(&self, flags: u32, creating: bool) -> libc::c_int {
+        use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_EXCL, O_RDWR, O_TRUNC, O_WRONLY};
         let writeback = self.writeback_cache.load(Ordering::Relaxed);
-        match flags & O_ACCMODE {
-            O_WRONLY if !writeback => opts.write(true),
-            O_WRONLY | O_RDWR => opts.read(true).write(true),
-            _ => opts.read(true),
+        let mut out = match flags & O_ACCMODE {
+            O_WRONLY if !writeback => libc::O_WRONLY,
+            O_WRONLY | O_RDWR => libc::O_RDWR,
+            _ => libc::O_RDONLY,
         };
-        if flags & O_APPEND != 0 && !writeback {
-            opts.append(true);
+        if (flags & O_APPEND) != 0 && !writeback {
+            out |= libc::O_APPEND;
         }
-        if flags & O_TRUNC != 0 {
-            opts.truncate(true);
+        if (flags & O_TRUNC) != 0 {
+            out |= libc::O_TRUNC;
+        }
+        if creating {
+            out |= libc::O_CREAT;
+            if (flags & O_EXCL) != 0 {
+                out |= libc::O_EXCL;
+            }
+        }
+        out | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    }
+
+    fn make_handle_data(&self, file: File, inode: u64, flags: u32) -> HandleData {
+        use crate::fuse::open_flags::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY};
+        let writeback = self.writeback_cache.load(Ordering::Relaxed);
+        let writable = matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR);
+        let host_append = (flags & O_APPEND) != 0 && !writeback;
+        HandleData {
+            file: Arc::new(file),
+            inode,
+            flags,
+            host_append,
+            writable,
         }
     }
 }

@@ -9,19 +9,30 @@
 //! [`register_template_draft`]: ComputerManager::register_template_draft
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::ComputerManager;
-use super::types::{ComputerId, ComputerSpec, ComputerState};
+use super::types::{ComputerId, ComputerNetworkSpec, ComputerSpec, ComputerState};
 use crate::error::{ComputerError, Result};
 use crate::snapshot::{SnapshotDraft, SnapshotGeometry};
 use crate::template_catalog::{
     ReleasedArtifacts, ResolvedTemplate, TEMPLATE_LABEL, TemplateDefaultsSpec, TemplateEntry,
 };
 use arcbox_snapshot::SnapshotError;
+
+const TEMPLATE_NETWORK_DIR: &str = "template-network-defaults";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TemplateNetworkRecord {
+    #[serde(default)]
+    draft: Option<ComputerNetworkSpec>,
+    #[serde(default)]
+    versions: HashMap<String, ComputerNetworkSpec>,
+}
 
 /// A checkpoint copied into template ownership: everything the build
 /// orchestrator needs to assemble the catalog entry.
@@ -39,9 +50,32 @@ pub struct PromotedSnapshot {
     pub artifact_bytes: u64,
 }
 
+fn validate_template_name_id(name: &str) -> Result<()> {
+    crate::template_catalog::validate_template_name(name)?;
+    arcbox_snapshot::validate_snapshot_id(name)?;
+    Ok(())
+}
+
+fn validate_template_version_id(version: &str) -> Result<()> {
+    crate::template_catalog::validate_template_version(version)?;
+    arcbox_snapshot::validate_snapshot_id(version)?;
+    Ok(())
+}
+
+fn validate_template_reference_ids(reference: &str) -> Result<()> {
+    match reference.split_once(':') {
+        None => validate_template_name_id(reference),
+        Some((name, version)) => {
+            validate_template_name_id(name)?;
+            validate_template_version_id(version)
+        }
+    }
+}
+
 impl ComputerManager {
     /// Resolve a `name[:version]` catalog reference.
     pub fn get_template(&self, reference: &str) -> Result<ResolvedTemplate> {
+        validate_template_reference_ids(reference)?;
         self.templates.resolve(reference).map_err(Into::into)
     }
 
@@ -58,17 +92,76 @@ impl ComputerManager {
         name: &str,
         entry: TemplateEntry,
     ) -> Result<TemplateEntry> {
+        self.register_template_draft_with_network(name, entry, None)
+            .await
+    }
+
+    /// Install a built entry and optional default [`ComputerNetworkSpec`] as `name`'s draft.
+    pub async fn register_template_draft_with_network(
+        &self,
+        name: &str,
+        entry: TemplateEntry,
+        network: Option<ComputerNetworkSpec>,
+    ) -> Result<TemplateEntry> {
+        validate_template_name_id(name)?;
+        if !entry.version.is_empty() {
+            validate_template_version_id(&entry.version)?;
+        }
+        if let Some(ref net) = network {
+            net.validate()?;
+        }
+        if let Some(ref warm) = entry.warm {
+            arcbox_snapshot::validate_snapshot_id(&warm.snapshot_id)?;
+            let warm_meta = self.snapshots.restore(&warm.snapshot_id)?;
+            self.snapshots
+                .validate_vmstate_path(&warm_meta.vmstate_path)?;
+        }
         let outcome = self.templates.put_draft(name, entry)?;
+        self.update_template_network(name, |record| {
+            record.draft = network;
+        })?;
         self.delete_released_snapshots(&outcome.released).await;
         info!(template = name, digest = %outcome.entry.digest, "template draft registered");
         Ok(outcome.entry)
+    }
+
+    /// Read the persisted default [`ComputerNetworkSpec`] for template `name` and `version`
+    /// (`version == ""` reads the unpublished draft).
+    pub fn template_network_default(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<ComputerNetworkSpec>> {
+        validate_template_name_id(name)?;
+        if !version.is_empty() {
+            validate_template_version_id(version)?;
+        }
+        let _guard = self.template_network_lock.lock().unwrap();
+        let Some(record) = self.read_template_network_unlocked(name)? else {
+            return Ok(None);
+        };
+        Ok(if version.is_empty() {
+            record.draft
+        } else {
+            record.versions.get(version).cloned()
+        })
     }
 
     /// Freeze `name`'s draft as immutable `version`, reclaiming the draft's
     /// exclusively-owned artifacts when an idempotent re-publish collapses a
     /// same-digest rebuild.
     pub async fn publish_template(&self, name: &str, version: &str) -> Result<TemplateEntry> {
+        validate_template_name_id(name)?;
+        validate_template_version_id(version)?;
         let outcome = self.templates.publish(name, version)?;
+        self.update_template_network(name, |record| {
+            let draft_net = record.draft.take();
+            if !record.versions.contains_key(version)
+                && let Some(net) = draft_net
+            {
+                record.versions.insert(version.to_owned(), net);
+            }
+        })?;
         self.delete_released_snapshots(&outcome.released).await;
         Ok(outcome.entry)
     }
@@ -79,9 +172,71 @@ impl ComputerManager {
     /// [`Self::pinned_rootfs_paths`] stops reporting them.
     pub async fn delete_template(&self, reference: &str) -> Result<()> {
         self.check_reconcile()?;
+        validate_template_reference_ids(reference)?;
         let released = self.templates.delete(reference)?;
+        match reference.split_once(':') {
+            None => self.remove_template_network_file(reference)?,
+            Some((name, version)) => {
+                self.update_template_network(name, |record| {
+                    record.versions.remove(version);
+                })?;
+            }
+        }
         self.delete_released_snapshots(&released).await;
         info!(template = reference, "template deleted");
+        Ok(())
+    }
+
+    fn template_network_path(&self, name: &str) -> PathBuf {
+        Path::new(&self.config.firecracker.data_dir)
+            .join(TEMPLATE_NETWORK_DIR)
+            .join(format!("{name}.json"))
+    }
+
+    fn read_template_network_unlocked(&self, name: &str) -> Result<Option<TemplateNetworkRecord>> {
+        let path = self.template_network_path(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| ComputerError::Config(format!("parse {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ComputerError::Io(e)),
+        }
+    }
+
+    fn remove_template_network_file(&self, name: &str) -> Result<()> {
+        let _guard = self.template_network_lock.lock().unwrap();
+        match std::fs::remove_file(self.template_network_path(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ComputerError::Io(e)),
+        }
+    }
+
+    fn update_template_network(
+        &self,
+        name: &str,
+        mutate: impl FnOnce(&mut TemplateNetworkRecord),
+    ) -> Result<()> {
+        let _guard = self.template_network_lock.lock().unwrap();
+        let mut record = self
+            .read_template_network_unlocked(name)?
+            .unwrap_or_default();
+        mutate(&mut record);
+        let path = self.template_network_path(name);
+        if record.draft.is_none() && record.versions.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(ComputerError::Io(e)),
+            };
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(ComputerError::Io)?;
+        }
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| ComputerError::Config(format!("serialize template network: {e}")))?;
+        arcbox_atomic_file::write(&path, &bytes)?;
         Ok(())
     }
 
@@ -90,14 +245,21 @@ impl ComputerManager {
     /// template's lifetime from the user checkpoint. Files are reflinked
     /// where the filesystem supports it (the data dir is Btrfs), so the copy
     /// is cheap; the origin's rootfs stays pinned through the copied meta.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public async API compatibility"
+    )]
     pub async fn promote_snapshot_to_template(
         &self,
         source_snapshot_id: &str,
         template_name: &str,
     ) -> Result<PromotedSnapshot> {
         self.check_reconcile()?;
-        crate::template_catalog::validate_template_name(template_name)?;
-        let source = self.snapshots.find_by_id(source_snapshot_id)?;
+        arcbox_snapshot::validate_snapshot_id(source_snapshot_id)?;
+        validate_template_name_id(template_name)?;
+        let source = self.snapshots.restore(source_snapshot_id)?;
+        let source_dir = self.snapshots.validate_vmstate_path(&source.vmstate_path)?;
         if source.name.as_deref() == Some(super::pause::PAUSE_SNAPSHOT_NAME) {
             return Err(ComputerError::FailedPrecondition(format!(
                 "snapshot {source_snapshot_id} is the internal pause checkpoint of a \
@@ -117,15 +279,16 @@ impl ComputerManager {
             ))
         })?;
 
-        let pending = self.snapshots.begin(&format!("template-{template_name}"))?;
+        let pending_owner = format!("template-{template_name}");
+        arcbox_snapshot::validate_snapshot_id(&pending_owner)?;
+        let pending = self.snapshots.begin(&pending_owner)?;
         let staging = pending.dir();
-        let source_dir = source.vmstate_path.parent().ok_or_else(|| {
-            ComputerError::Snapshot(format!("snapshot {source_snapshot_id} is in no directory"))
-        })?;
         let mut artifact_bytes = 0;
-        for file in arcbox_snapshot::snapshot::image_files(source_dir).map_err(ComputerError::Io)? {
+        for file in
+            arcbox_snapshot::snapshot::image_files(&source_dir).map_err(ComputerError::Io)?
+        {
             let relative = file
-                .strip_prefix(source_dir)
+                .strip_prefix(&source_dir)
                 .expect("image files are under the image");
             let target = staging.join(relative);
             if let Some(parent) = target.parent() {
@@ -170,6 +333,7 @@ impl ComputerManager {
         rootfs_path: &str,
         defaults: &TemplateDefaultsSpec,
     ) -> Result<PrewarmOutcome> {
+        validate_template_name_id(name)?;
         if self.config.firecracker.jailer.is_none() {
             return Err(ComputerError::FailedPrecondition(
                 "prewarm requires jailer mode (snapshot restore does)".into(),
@@ -294,6 +458,9 @@ impl ComputerManager {
     /// registration failed — without it the copy would sit as a
     /// (recoverable) orphan until an operator noticed the log line.
     pub async fn discard_promoted_snapshot(&self, snapshot_id: &str) {
+        if arcbox_snapshot::validate_snapshot_id(snapshot_id).is_err() {
+            return;
+        }
         self.delete_released_snapshots(&ReleasedArtifacts {
             snapshot_ids: vec![snapshot_id.to_owned()],
         })
@@ -587,5 +754,120 @@ mod tests {
             "snapshot must be reclaimed"
         );
         assert!(m.get_template("code").is_err());
+    }
+
+    #[tokio::test]
+    async fn template_entry_points_reject_traversal_ids_and_symlink_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path()).await;
+        let catalog = SnapshotCatalog::new(dir.path().to_str().unwrap());
+
+        let pending = catalog.begin("box-valid").unwrap();
+        std::fs::write(pending.dir().join("vmstate"), b"vmstate").unwrap();
+        let source = pending
+            .commit(crate::snapshot::SnapshotDraft {
+                name: Some("snap".into()),
+                labels: HashMap::new(),
+                snapshot_type: crate::config::SnapshotType::Full,
+                parent_id: None,
+                kernel_path: Some("/kernel".into()),
+                rootfs_path: Some("/cache/rootfs-tpl.ext4".into()),
+                net_invariant: true,
+                geometry: Some(crate::snapshot::SnapshotGeometry {
+                    vcpus: 2,
+                    memory_mib: 512,
+                }),
+                format: crate::sandbox::checkpoint::CHECKPOINT_FORMAT.to_owned(),
+            })
+            .unwrap();
+
+        // Snapshot IDs and template names/versions with traversal or leading dots fail.
+        for bad_snap in ["", ".", "..", ".partial", "../escape", "a/b"] {
+            assert!(
+                m.promote_snapshot_to_template(bad_snap, "code")
+                    .await
+                    .is_err(),
+                "must reject snapshot id {bad_snap:?}"
+            );
+        }
+        for bad_name in ["", ".", "..", ".hidden", "../escape", "a/b"] {
+            assert!(
+                m.promote_snapshot_to_template(&source.id, bad_name)
+                    .await
+                    .is_err(),
+                "must reject template name {bad_name:?}"
+            );
+            assert!(m.get_template(bad_name).is_err());
+            assert!(m.delete_template(bad_name).await.is_err());
+        }
+
+        m.register_template_draft("code", entry_with_warm(&source.id))
+            .await
+            .unwrap();
+        for bad_version in ["", ".", "..", ".draft", "../v1", "v1/v2"] {
+            assert!(
+                m.publish_template("code", bad_version).await.is_err(),
+                "must reject version {bad_version:?}"
+            );
+            assert!(m.get_template(&format!("code:{bad_version}")).is_err());
+            assert!(
+                m.delete_template(&format!("code:{bad_version}"))
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Replace `vmstate` inside the snapshot directory with a symlink pointing outside
+        // the catalog root and verify promotion refuses to clone it.
+        let outside = tempfile::tempdir().unwrap();
+        let leaked = outside.path().join("secret");
+        std::fs::write(&leaked, b"TOP-SECRET").unwrap();
+        std::fs::remove_file(&source.vmstate_path).unwrap();
+        std::os::unix::fs::symlink(&leaked, &source.vmstate_path).unwrap();
+        assert!(
+            m.promote_snapshot_to_template(&source.id, "escaped")
+                .await
+                .is_err(),
+            "promotion must reject symlinked vmstate_path escaping SnapshotCatalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_network_defaults_round_trip_across_draft_publish_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path()).await;
+        let catalog = SnapshotCatalog::new(dir.path().to_str().unwrap());
+        let snap_id = publish_template_snapshot(&catalog, "net-tpl");
+        let net = crate::sandbox::ComputerNetworkSpec {
+            mode: "tap".into(),
+            allow_host_ports: std::collections::BTreeSet::from([8080, 11434]),
+            allow_host: false,
+            allow_local_network: true,
+        };
+        m.register_template_draft_with_network(
+            "net-tpl",
+            entry_with_warm(&snap_id),
+            Some(net.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            m.template_network_default("net-tpl", "").unwrap(),
+            Some(net.clone())
+        );
+
+        m.publish_template("net-tpl", "v1").await.unwrap();
+        assert_eq!(m.template_network_default("net-tpl", "").unwrap(), None);
+        assert_eq!(
+            m.template_network_default("net-tpl", "v1").unwrap(),
+            Some(net)
+        );
+
+        m.delete_template("net-tpl:v1").await.unwrap();
+        assert_eq!(m.template_network_default("net-tpl", "v1").unwrap(), None);
+        assert!(
+            !m.template_network_path("net-tpl").exists(),
+            "empty network sidecar must be removed"
+        );
     }
 }

@@ -189,6 +189,7 @@ impl VmManager {
                 host_path: PathBuf::from(&sd.host_path),
                 tag: sd.tag.clone(),
                 read_only: sd.read_only,
+                dax: sd.dax,
             })
             .collect();
 

@@ -150,6 +150,11 @@ impl RootfsBuilder {
     /// has. Images this builder converts get the agent from [`write_agent`]
     /// on every platform.
     #[cfg(not(target_os = "linux"))]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "matches async Linux implementation"
+    )]
     pub(super) async fn inject_agent(&self, _image: &Path) -> Result<()> {
         bail!(
             "injecting vm-agent into an existing image needs a Linux loop mount; \

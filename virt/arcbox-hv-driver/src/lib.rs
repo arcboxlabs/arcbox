@@ -35,6 +35,7 @@
 
 mod control;
 pub mod driver;
+pub mod egress;
 mod handle;
 mod prepared;
 mod process;
@@ -47,6 +48,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use arcbox_vm_driver::{CheckpointImage, CheckpointKind, Error, Result};
 pub use driver::HvDriver;
+pub use egress::EgressPolicy;
+pub use prepared::HvPrepared;
 
 /// The driver's name, as `VmDriver::name` and `VmRecord::driver` report it.
 pub const NAME: &str = arcbox_vmm::hv_driver::NAME;

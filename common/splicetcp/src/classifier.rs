@@ -17,10 +17,10 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(test)]
 use std::sync::Arc;
 
-use arcbox_datapath::FrameBuf;
-use arcbox_datapath::pool::PacketPool;
+use arcbox_datapath::{FrameBuf, TieredPacketPool};
 use arcbox_packet::ip::{IpPacketView, TcpPacketView};
 
 use crate::ethernet::{ArpResponder, ETH_HEADER_LEN};
@@ -103,8 +103,8 @@ pub struct FrameClassifier {
     pending_arp_replies: Vec<Vec<u8>>,
     /// ARP responder (gateway IP only).
     arp: ArpResponder,
-    /// Pre-allocated packet pool for zero-alloc frame ownership.
-    pool: Arc<PacketPool>,
+    /// Two-tier pre-allocated packet pool (`2 KiB` standard MTU + `64 KiB` TSO/jumbo).
+    pool: TieredPacketPool,
     /// Buffer-sizing MTU (excludes Ethernet header). At least the device's
     /// configured MTU; see [`ENHANCED_ETHERNET_MTU`].
     #[allow(dead_code)]
@@ -114,25 +114,22 @@ pub struct FrameClassifier {
 }
 
 impl FrameClassifier {
-    /// Default packet-pool capacity: 4096 buffers. Each buffer is
-    /// `MAX_PACKET_SIZE` (64 KiB), so resident pool memory is ~256 MiB. This is
-    /// acceptable for the VM datapath because:
-    /// - One pool per VM (not per connection)
-    /// - Idle pages are compressed by macOS memory compressor
-    /// - Smaller pools increase heap fallback frequency, defeating the purpose
-    /// - At ~300K frames/sec (10 Gbps / 4000 MTU), 4096 gives ~13 ms burst headroom
+    /// Default `2 KiB` standard-MTU packet-pool capacity (4096 buffers).
     ///
-    /// Memory-constrained hosts (e.g. an iOS Network Extension) should construct
-    /// with [`with_pool_capacity`](Self::with_pool_capacity) and a smaller count.
-    ///
-    /// Note: this is deliberately distinct from `arcbox_datapath::DEFAULT_POOL_CAPACITY`
-    /// (8192) — it preserves the classifier's own historical pool size and is
-    /// unrelated to the datapath ring/pool default. Pass *this* constant to
-    /// [`with_pool_capacity`](Self::with_pool_capacity), not the `arcbox_datapath` one.
+    /// Backed by OS lazy zero pages so untouched slots consume zero dirty
+    /// physical memory, while giving ~13 ms burst headroom at 10 Gbps+.
     pub const DEFAULT_POOL_CAPACITY: usize = 4096;
 
-    /// Creates a new classifier with the
-    /// [default pool capacity](Self::DEFAULT_POOL_CAPACITY).
+    /// Default `64 KiB` (`65,600 B` slot) TSO/jumbo packet-pool capacity.
+    pub const DEFAULT_LARGE_POOL_CAPACITY: usize = arcbox_datapath::DEFAULT_LARGE_POOL_CAPACITY;
+
+    /// Compact `2 KiB` standard-MTU tier capacity for Sandbox processes.
+    pub const COMPACT_POOL_CAPACITY: usize = arcbox_datapath::COMPACT_SMALL_POOL_CAPACITY;
+
+    /// Compact `64 KiB` TSO/jumbo tier capacity for Sandbox processes.
+    pub const COMPACT_LARGE_POOL_CAPACITY: usize = arcbox_datapath::COMPACT_LARGE_POOL_CAPACITY;
+
+    /// Creates a new classifier with the default two-tier pool capacity.
     ///
     /// `mtu` sizes internal buffers and must be at least the device's
     /// configured MTU; `ENHANCED_ETHERNET_MTU` (4000) is safe headroom for a
@@ -141,26 +138,45 @@ impl FrameClassifier {
     /// The gateway MAC (needed to synthesize ARP replies) is set later via
     /// [`set_gateway_mac`](Self::set_gateway_mac), once it is known.
     pub fn new(gateway_ip: Ipv4Addr, mtu: usize) -> Self {
-        Self::with_pool_capacity(gateway_ip, mtu, Self::DEFAULT_POOL_CAPACITY)
+        Self::with_tiered_pool_capacity(
+            gateway_ip,
+            mtu,
+            Self::DEFAULT_POOL_CAPACITY,
+            Self::DEFAULT_LARGE_POOL_CAPACITY,
+        )
     }
 
-    /// Creates a classifier with an explicit packet-pool capacity (buffer count).
+    /// Creates a classifier using the compact Sandbox pool preset
+    /// (`256` × `2 KiB` + `32` × `64 KiB`, lazy zero-page backed).
+    #[must_use]
+    pub fn compact(gateway_ip: Ipv4Addr, mtu: usize) -> Self {
+        Self::with_tiered_pool_capacity(
+            gateway_ip,
+            mtu,
+            Self::COMPACT_POOL_CAPACITY,
+            Self::COMPACT_LARGE_POOL_CAPACITY,
+        )
+    }
+
+    /// Creates a classifier with an explicit `2 KiB` tier capacity and a
+    /// proportional (`1/16`, min 1) `64 KiB` TSO/jumbo tier.
     ///
-    /// Each pooled buffer is `MAX_PACKET_SIZE` (64 KiB), so resident pool memory
-    /// is `pool_capacity * 64 KiB`. The default
-    /// ([`DEFAULT_POOL_CAPACITY`](Self::DEFAULT_POOL_CAPACITY), 4096 ⇒ ~256 MiB)
-    /// suits the VM datapath but is far too large for a memory-constrained host
-    /// such as an iOS Network Extension (capped near 50 MiB) — pass a small count
-    /// there (e.g. 256 ⇒ ~16 MiB).
-    ///
-    /// The pool only bounds burst headroom: once it is exhausted the classifier
-    /// falls back to heap allocation, so a small pool trades throughput under
-    /// bursts for a bounded footprint, never correctness. `pool_capacity` is
-    /// clamped to a minimum of 1 by the pool.
+    /// Once a tier is exhausted the classifier falls back to heap allocation,
+    /// so smaller pools bound resident memory without dropping frames.
     pub fn with_pool_capacity(gateway_ip: Ipv4Addr, mtu: usize, pool_capacity: usize) -> Self {
-        // `PacketPool::new` is infallible in practice (it clamps capacity to ≥1);
-        // `expect` documents the `Result` contract.
-        let pool = Arc::new(PacketPool::new(pool_capacity).expect("packet pool allocation"));
+        Self::with_tiered_pool_capacity(gateway_ip, mtu, pool_capacity, (pool_capacity / 16).max(1))
+    }
+
+    /// Creates a classifier with explicit `2 KiB` and `64 KiB` tier capacities.
+    #[must_use]
+    pub fn with_tiered_pool_capacity(
+        gateway_ip: Ipv4Addr,
+        mtu: usize,
+        small_capacity: usize,
+        large_capacity: usize,
+    ) -> Self {
+        let pool = TieredPacketPool::new(small_capacity, large_capacity)
+            .expect("tiered packet pool allocation");
         Self {
             gateway_ip,
             gateway_mac: [0; 6],
@@ -380,7 +396,9 @@ impl FrameClassifier {
                     });
                 } else {
                     self.rx_queue
-                        .push_back(FrameBuf::from_pool_with_prefix(&self.pool, header, packet));
+                        .push_back(FrameBuf::from_tiered_pool_with_prefix(
+                            &self.pool, header, packet,
+                        ));
                 }
             }
             PROTO_UDP => {
@@ -399,11 +417,11 @@ impl FrameClassifier {
                 } else {
                     InterceptedKind::Udp
                 };
-                let frame = FrameBuf::from_pool_with_prefix(&self.pool, header, packet);
+                let frame = FrameBuf::from_tiered_pool_with_prefix(&self.pool, header, packet);
                 self.intercepted.push(InterceptedFrame { frame, kind });
             }
             PROTO_ICMP if ip.source().is_ipv4() => {
-                let frame = FrameBuf::from_pool_with_prefix(&self.pool, header, packet);
+                let frame = FrameBuf::from_tiered_pool_with_prefix(&self.pool, header, packet);
                 self.intercepted.push(InterceptedFrame {
                     frame,
                     kind: InterceptedKind::Icmp,
@@ -891,6 +909,44 @@ mod tests {
             "Non-SYN TCP should go to rx_queue"
         );
         assert!(device.gated_syns.is_empty());
+    }
+
+    #[test]
+    fn compact_classifier_routes_standard_and_jumbo_frames_across_tiers() {
+        let gateway_ip = Ipv4Addr::new(192, 168, 64, 1);
+        let mut device = FrameClassifier::compact(gateway_ip, ENHANCED_ETHERNET_MTU);
+        assert_eq!(
+            device.pool.small().capacity(),
+            FrameClassifier::COMPACT_POOL_CAPACITY
+        );
+        assert_eq!(
+            device.pool.large().capacity(),
+            FrameClassifier::COMPACT_LARGE_POOL_CAPACITY
+        );
+
+        let mut guest_mac = None;
+        device.classify_frame(&make_tcp_frame(), &mut guest_mac);
+        assert_eq!(device.pool.small().allocated_count(), 1);
+        assert_eq!(device.pool.large().allocated_count(), 0);
+
+        // Build a 4000-byte jumbo TCP ACK frame (> 2048 B -> 64 KiB tier).
+        let mut jumbo = vec![0u8; ETH_HEADER_LEN + 4000];
+        jumbo[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        jumbo[6..12].copy_from_slice(&[0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+        jumbo[12..14].copy_from_slice(&[0x08, 0x00]);
+        let ip = ETH_HEADER_LEN;
+        jumbo[ip] = 0x45;
+        jumbo[ip + 2..ip + 4].copy_from_slice(&4000u16.to_be_bytes());
+        jumbo[ip + 9] = PROTO_TCP;
+        jumbo[ip + 12..ip + 16].copy_from_slice(&[192, 168, 64, 2]);
+        jumbo[ip + 16..ip + 20].copy_from_slice(&[1, 1, 1, 1]);
+        jumbo[ip + 20 + 12] = 0x50;
+        jumbo[ip + 20 + 13] = 0x10;
+        device.classify_frame(&jumbo, &mut guest_mac);
+
+        assert_eq!(device.rx_queue.len(), 2);
+        assert_eq!(device.pool.small().allocated_count(), 1);
+        assert_eq!(device.pool.large().allocated_count(), 1);
     }
 }
 

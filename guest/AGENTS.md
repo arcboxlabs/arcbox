@@ -162,15 +162,7 @@ non-obvious invariants and failure signatures.
   every running machine hourly; the agent issues the ioctl
   (`agent/linux/disk.rs`) and runs no loop of its own. The rootfs ships no
   `fstrim` binary — never shell out to it.
-  A distro machine also serves its root export on request:
-  `EnsureMachineExport` starts an `nfs3_server` on
-  `127.0.0.1:0` and a relay on `<bridge ip>:0` that admits the host
-  addresses named in the request and drops every other peer
-  (`machine_export/server.rs`). It takes no well-known port and no file a
-  distro service may want (the kernel's nfsd would claim 2049 and
-  `/etc/exports`); the System VM answers the RPC with `EINVAL`, and a
-  machine whose bridge NIC has no address yet answers `EAGAIN` so the host
-  retries.
+  A distro machine also serves its root export on request: `EnsureMachineExport` binds `nfs3_server` directly on `<bridge_ip>:0` (never `127.0.0.1`) and installs top-of-`INPUT` `iptables` rules via `/usr/lib/arcbox/iptables` admitting only the host's bridge IPv4 peer(s) while dropping all other local or remote traffic (`machine_export/server.rs`). The export VFS also blocks symlink traversal into `/arcbox`. It takes no well-known port and no file a distro service may want (the kernel's nfsd would claim 2049 and `/etc/exports`); the System VM answers the RPC with `EINVAL`, and a machine whose bridge NIC has no address yet answers `EAGAIN` so the host retries.
 - Machine web configuration uses an exclusive host-only connection in `agent/machine_web.rs`. Reject other peers and guest kinds before decoding. Compare the supplied IPv4 with the live bridge interface before admission. Trust the host-assigned exact canonical hostname; Core derives and checks its exact DNS claim. Store the fixed identity and complete validated policy as EndpointFacts. Keep the exact claim in a private Registry. Publish the claim and acknowledge Open only after the owned-rule sweep and frontend/signing listener binds succeed. Use `/usr/lib/arcbox/iptables`; do not start System VM DNS, Docker watchers, or the index. Require positive, increasing source revisions. Await route tracking replacement before Ack; Ack does not confirm installed NAT. Withdraw configuration, ownership, public-root authority, and publication on EOF or caller cancellation. Retain admission until both real stream shutdown and actor cleanup finish. Never abort in-flight iptables or the route actor. Initialization failures must also finish asynchronous cleanup and propagate errors.
 - **A distro machine's identity and second NIC are `machine-init`'s, set up
   before the distro's init runs** (`init.rs`, `machine_identity.rs`,
@@ -260,13 +252,9 @@ non-obvious invariants and failure signatures.
   Regression signature: siblings get RST on `<name>.arcbox.local:80` while the Mac works — check
   `iptables -t nat -S PREROUTING | grep arcbox-domain` and
   `/proc/sys/net/bridge/bridge-nf-call-iptables`.
-- **k3s runs servicelb (traefik stays disabled), and `KubernetesLoadBalancers`
-  lists through `k3s kubectl get --raw /api/v1/services`,** bounded at 4 s to
-  stay inside the HV blocking transport's 5 s unary limit
-  (`BLOCKING_RPC_TIMEOUT`), and deliberately not under
-  `kubernetes_control_lock`, which a start holds for up to 30 s. The daemon
-  polls it every 2 s, so `MessageType::is_periodic_poll` requests and
-  per-connection accepts log at debug.
+- **k3s runs servicelb (traefik stays disabled), and `KubernetesLoadBalancers` is served from the in-process HTTPS mTLS `ServiceWatcher` (`kubernetes_services/`)** over a persistent agent connection rather than shelling out to `k3s kubectl`, and deliberately not under `kubernetes_control_lock`, which a start holds for up to 30 s. `MessageType::is_periodic_poll` requests and per-connection accepts log at debug.
+- **Every host-exclusive vsock listener must call `accept_host_only` (ADR 0015).** Port 1024 (agent RPC), port 2375 (Docker API proxy), port 16443 (k3s API proxy), port 2049 (NFSv4 relay), SSH auth forwarding, and the CA signing channel must reject any peer with `cid != VMADDR_CID_HOST (2)` at accept time. Diagnostic RPCs `KillAgentRequest` and `MmapReadFileRequest` stay `#[cfg(test)]`-gated so production builds reject them at decode time.
+- **Firecracker `JAILER_CHROOT_BASE` (`/var/jail`) must stay a symlink to `SANDBOX_JAIL_DIR` (`/var/lib/arcbox/sandbox/jail`) on the `@sandboxes` Btrfs subvolume.** Do not mount a separate `tmpfs` or bind-mount at `/var/jail`: Linux `linkat(2)` rejects cross-`vfsmount` hard links with `EXDEV`, forcing `link_or_copy_for_jailer` to copy every 512 MiB snapshot `mem` file into the 50%-RAM tmpfs (`ENOSPC` under concurrent clone storms) and duplicating guest page cache. Do not lengthen `JAILER_CHROOT_BASE` either — `AF_UNIX` `sun_path` leaves 52 bytes of `id_budget` at `/var/jail` (control-plane `inst-<uuid v7>` ids need 41). Keep `@sandboxes` mounted without `nodev` so jailer `mknod` works inside the chroot, and sweep stale entries in `SANDBOX_JAIL_DIR` only on a fresh `@sandboxes` boot mount — never on an agent respawn over an already-mounted volume.
 - **The agent rootfs links every busybox applet into `/bin`** (boot bundle
   0.8.8 on; earlier bundles linked only the 17 applets the boot sequence
   runs, so a bare `fstrim` exec failed with ENOENT). There is no `/usr`; the
@@ -286,7 +274,7 @@ non-obvious invariants and failure signatures.
   (`engine/arcbox-engine/src/agent_client.rs`). Stage paired daemon and agent
   builds together; the handshake does not detect different builds at protocol 7.
 - **"engine ready" then intermittent 500/EOF on first API calls** →
-  read `~/.arcbox/log/agent.log`, grep for `DockerProbe` / `/_ping`. Cause:
+  read `~/.arcbox/share/system/log/agent.log`, grep for `DockerProbe` / `/_ping`. Cause:
   readiness gated on socket rather than the `/_ping` probe (ABX-408 regression).
 - **TLS / cert-validation failures early in boot** → check whether the host's
   post-readiness Ping was delivered (`sync_clock_from_host` log line in
@@ -296,10 +284,7 @@ non-obvious invariants and failure signatures.
   grep `agent.log` for `verify_critical_mounts` / missing mount targets. Cause:
   a critical tmpfs (`/etc /run /var /tmp`) didn't mount and the init-path check
   was bypassed.
-- **Forensic entry point**: guest logs go to `/arcbox/log/agent.log` (VirtioFS,
-  visible host-side as `~/.arcbox/log/agent.log`) with a `/dev/hvc1` console
-  fallback (`main.rs`). e2e failures self-preserve the data dir and capture
-  `virtio-debug.json` while the VM is alive — read those before re-running.
+- **Forensic entry point**: System VM guest logs go to `/arcbox/log/agent.log` (VirtioFS, visible host-side as `~/.arcbox/share/system/log/agent.log`) with a `/dev/hvc1` console fallback (`main.rs`). `DistroMachine` and `StorageRecovery` mount `share/agent/` read-only and fall back directly to `/dev/hvc1` console logging. e2e failures self-preserve the data dir and capture `virtio-debug.json` while the VM is alive — read those before re-running.
 
 ## Extending: add or change an RPC (lockstep set)
 

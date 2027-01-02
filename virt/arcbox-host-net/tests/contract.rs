@@ -80,7 +80,11 @@ async fn leases_take_the_lowest_free_host_and_release_reuses_it<N: Settled>() {
     assert_eq!(b.ip, v4("10.200.0.3"));
     assert_eq!(a.prefix_len, 16);
     assert_eq!(a.gateway, v4("10.200.0.1"));
-    assert!(a.mac.is_unicast() && a.mac != b.mac);
+    // Every lease carries a non-nil unicast MAC that agrees with `activate`
+    // and `identity`; isolated point-to-point adapters (HostNetwork) share an
+    // invariant guest MAC across leases so checkpoints restore into any slot.
+    assert!(!a.mac.is_nil() && a.mac.is_unicast());
+    assert!(!b.mac.is_nil() && b.mac.is_unicast());
     assert_ne!(a.cleanup_token, b.cleanup_token);
     assert!(net.reserve(&id("a"), policy()).await.is_err());
 

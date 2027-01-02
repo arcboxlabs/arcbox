@@ -9,19 +9,24 @@ impl FuseDispatcher {
     ) {
         use crate::fuse::FuseSetupMappingIn;
 
-        let Some(ref mapper) = self.dax_mapper else {
-            response.write_error(ctx.unique, libc::ENOSYS);
-            return;
-        };
-
         if body.len() < std::mem::size_of::<FuseSetupMappingIn>() {
             response.write_error(ctx.unique, libc::EINVAL);
             return;
         }
 
+        // SAFETY: FuseSetupMappingIn may sit at an unaligned offset in the VirtIO buffer.
         let req = unsafe { std::ptr::read_unaligned(body.as_ptr().cast::<FuseSetupMappingIn>()) };
 
         let writable = req.flags & crate::fuse::FUSE_SETUPMAPPING_FLAG_WRITE != 0;
+        if self.config.read_only && writable {
+            response.write_error(ctx.unique, libc::EROFS);
+            return;
+        }
+
+        let Some(ref mapper) = self.dax_mapper else {
+            response.write_error(ctx.unique, libc::ENOSYS);
+            return;
+        };
 
         // The Linux virtiofs DAX client sends `fh = FUSE_NO_FH` (u64::MAX) when
         // it wants to map a file for which it has no open file handle — typically
@@ -60,8 +65,13 @@ impl FuseDispatcher {
                 }
             }
         } else {
-            match self.fs.get_file_raw_fd(req.fh) {
-                Some(host_fd) => {
+            match self
+                .fs
+                .verified_handle_for_dax(ctx.nodeid, req.fh, writable)
+            {
+                Ok(file) => {
+                    use std::os::unix::io::AsRawFd;
+                    let host_fd = file.as_raw_fd();
                     tracing::debug!(
                         "FUSE SETUPMAPPING: fh={:#x} host_fd={} foffset={:#x} moffset={:#x} len={:#x} writable={}",
                         req.fh,
@@ -73,16 +83,18 @@ impl FuseDispatcher {
                     );
                     mapper.setup_mapping(host_fd, req.foffset, req.moffset, req.len, writable)
                 }
-                None => {
+                Err(errno) => {
                     tracing::warn!(
-                        "FUSE SETUPMAPPING: unknown fh={:#x} (foffset={:#x} moffset={:#x} len={:#x} flags={:#x})",
+                        "FUSE SETUPMAPPING: rejected fh={:#x} nodeid={} errno={} (foffset={:#x} moffset={:#x} len={:#x} flags={:#x})",
                         req.fh,
+                        ctx.nodeid,
+                        errno,
                         req.foffset,
                         req.moffset,
                         req.len,
                         req.flags,
                     );
-                    Err(libc::EBADF)
+                    Err(errno)
                 }
             }
         };
@@ -183,6 +195,39 @@ impl FuseDispatcher {
         }
     }
 
+    pub(super) fn handle_listxattr(
+        &self,
+        ctx: &RequestContext,
+        body: &[u8],
+        response: &mut ResponseBuilder,
+    ) {
+        if body.len() < size_of::<FuseGetxattrIn>() {
+            response.write_error(ctx.unique, libc::EINVAL);
+            return;
+        }
+
+        // SAFETY: FuseGetxattrIn may sit at an unaligned offset in the VirtIO buffer.
+        let listxattr_in =
+            unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseGetxattrIn) };
+        const MAX_XATTR_LIST_SIZE: u32 = 64 * 1024;
+        let size = listxattr_in.size.min(MAX_XATTR_LIST_SIZE);
+
+        match self.fs.listxattr(ctx.nodeid, size) {
+            Ok(names) => {
+                if size == 0 {
+                    let out = FuseGetxattrOut {
+                        size: names.len() as u32,
+                        padding: 0,
+                    };
+                    response.write_data(ctx.unique, &out);
+                } else {
+                    response.write_bytes(ctx.unique, &names);
+                }
+            }
+            Err(e) => response.write_error(ctx.unique, e.to_errno()),
+        }
+    }
+
     pub(super) fn handle_setxattr(
         &self,
         ctx: &RequestContext,
@@ -259,6 +304,11 @@ impl FuseDispatcher {
 
         // SAFETY: FuseAccessIn may sit at an unaligned offset in the VirtIO buffer.
         let access_in = unsafe { std::ptr::read_unaligned(body.as_ptr() as *const FuseAccessIn) };
+
+        if self.config.read_only && (access_in.mask & (libc::W_OK as u32) != 0) {
+            response.write_error(ctx.unique, libc::EROFS);
+            return;
+        }
 
         match self.fs.access(ctx.nodeid, access_in.mask) {
             Ok(()) => response.write_empty(ctx.unique),

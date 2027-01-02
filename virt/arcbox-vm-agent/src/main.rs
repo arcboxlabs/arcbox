@@ -393,10 +393,9 @@ mod agent {
         READY_PORT, StartCommand, WaitPortReq,
     };
     use arcbox_vm_proto::file::{
-        ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FILE_ACK, FILE_DATA, FILE_DONE,
-        FILE_ERR, FILE_EVENT, FILE_LIST, FILE_LIST_REQ, FILE_MKDIR_REQ, FILE_MOVE_REQ, FILE_PORT,
-        FILE_READ_REQ, FILE_REMOVE_REQ, FILE_STAT, FILE_STAT_REQ, FILE_WATCH_REQ, FILE_WRITE_REQ,
-        FileStatDto, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK, ListDirReq, MAX_FILE_SIZE,
+        FILE_ACK, FILE_ERR, FILE_EVENT, FILE_LIST, FILE_LIST_REQ, FILE_MKDIR_REQ, FILE_MOVE_REQ,
+        FILE_PORT, FILE_READ_REQ, FILE_REMOVE_REQ, FILE_STAT, FILE_STAT_REQ, FILE_WATCH_REQ,
+        FILE_WRITE_REQ, FileStatDto, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK, ListDirReq,
         MakeDirReq, MoveReq, RemoveReq, StatReq, WatchReq,
     };
 
@@ -573,34 +572,14 @@ mod agent {
     }
 
     fn handle_clock_sync(mut conn: VsockStream, payload: &[u8]) {
-        if payload.len() < 12 {
-            eprintln!(
-                "agent: MSG_CLOCK_SYNC: payload too short ({} bytes)",
-                payload.len()
-            );
-            let _ = write_frame(&mut conn, MSG_EXIT, &(-1i32).to_le_bytes());
-            return;
-        }
-        let secs = i64::from_le_bytes(payload[..8].try_into().unwrap());
-        let nanos = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-
-        // SAFETY: clock_settime requires CAP_SYS_TIME; vm-agent runs as root inside guest.
-        let ret = unsafe {
-            let ts = libc::timespec {
-                tv_sec: secs,
-                tv_nsec: libc::c_long::from(nanos),
-            };
-            libc::clock_settime(libc::CLOCK_REALTIME, &raw const ts)
+        let code = match arcbox_vm_agent::clock_sync::apply_clock_sync(payload) {
+            Ok(()) => 0i32,
+            Err(e) => {
+                eprintln!("agent: MSG_CLOCK_SYNC failed: {e}");
+                1i32
+            }
         };
-        if ret != 0 {
-            eprintln!(
-                "agent: clock_settime failed: {}",
-                std::io::Error::last_os_error()
-            );
-            let _ = write_frame(&mut conn, MSG_EXIT, &(-1i32).to_le_bytes());
-            return;
-        }
-        let _ = write_frame(&mut conn, MSG_EXIT, &0i32.to_le_bytes());
+        let _ = write_frame(&mut conn, MSG_EXIT, &code.to_le_bytes());
     }
 
     fn handle_net_reconfig(mut conn: VsockStream, payload: &[u8]) {
@@ -715,6 +694,101 @@ mod agent {
             Ok(())
         }
 
+        /// Build an `ifreq` for `ifname` with `ifr_ifru.ifru_flags` zeroed.
+        fn ifreq_named(ifname: &[u8]) -> libc::ifreq {
+            // SAFETY: ifreq is POD; fully initialized below.
+            let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+            for (dst, src) in req.ifr_name.iter_mut().zip(ifname) {
+                // c_char is i8 on x86_64 and u8 on aarch64 Linux; keep the byte unchanged on both.
+                *dst = libc::c_char::from_ne_bytes([*src]);
+            }
+            req
+        }
+
+        /// Ensure `ifname` is administratively `IFF_UP` (idempotent).
+        pub fn bring_up(ifname: &[u8]) -> Result<(), String> {
+            // SAFETY: plain socket(2) call; result checked below.
+            let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if raw < 0 {
+                return Err(format!("socket: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: raw is a freshly opened, owned socket fd.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            bring_up_with_fd(&fd, ifname)
+        }
+
+        fn bring_up_with_fd(fd: &OwnedFd, ifname: &[u8]) -> Result<(), String> {
+            let mut req = ifreq_named(ifname);
+            ioctl(fd, libc::SIOCGIFFLAGS, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCGIFFLAGS: {e}"))?;
+            // SAFETY: `ifr_ifru.ifru_flags` is populated by SIOCGIFFLAGS above.
+            let flags = unsafe { req.ifr_ifru.ifru_flags };
+            let up = libc::IFF_UP as libc::c_short;
+            if flags & up != 0 {
+                return Ok(());
+            }
+            req.ifr_ifru.ifru_flags = flags | up;
+            ioctl(fd, libc::SIOCSIFFLAGS, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCSIFFLAGS: {e}"))?;
+            Ok(())
+        }
+
+        /// Returns whether `eth0` already has an IPv4 address and is `IFF_UP`
+        /// (e.g. configured by a kernel compiled with `CONFIG_IP_PNP=y`).
+        fn eth0_configured(fd: &OwnedFd) -> bool {
+            let mut req = ifreq_named(IFNAME);
+            if ioctl(fd, libc::SIOCGIFFLAGS, (&raw mut req).cast()).is_err() {
+                return false;
+            }
+            // SAFETY: `ifr_ifru.ifru_flags` is populated by SIOCGIFFLAGS above.
+            let flags = unsafe { req.ifr_ifru.ifru_flags };
+            if flags & (libc::IFF_UP as libc::c_short) == 0 {
+                return false;
+            }
+            let mut addr_req = ifreq_named(IFNAME);
+            ioctl(fd, libc::SIOCGIFADDR, (&raw mut addr_req).cast()).is_ok()
+        }
+
+        /// Configure `eth0` from a boot-time kernel `ip=` parameter when the
+        /// guest kernel did not already apply it (`CONFIG_IP_PNP` absent, as
+        /// on macOS VZ/HV host sandboxes booting the shared System VM kernel).
+        pub fn apply_boot_ip(
+            ip: Ipv4Addr,
+            netmask: Ipv4Addr,
+            gateway: Ipv4Addr,
+        ) -> Result<bool, String> {
+            // SAFETY: plain socket(2) call; result checked below.
+            let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if raw < 0 {
+                return Err(format!("socket: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: raw is a freshly opened, owned socket fd.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            if eth0_configured(&fd) {
+                return Ok(false);
+            }
+            let mut req = ifreq_with_addr(sockaddr_in(ip));
+            ioctl(&fd, libc::SIOCSIFADDR, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCSIFADDR: {e}"))?;
+            let mut req = ifreq_with_addr(sockaddr_in(netmask));
+            ioctl(&fd, libc::SIOCSIFNETMASK, (&raw mut req).cast())
+                .map_err(|e| format!("SIOCSIFNETMASK: {e}"))?;
+            bring_up_with_fd(&fd, IFNAME)?;
+
+            // SAFETY: rtentry is POD; fields set below, rest zeroed.
+            let mut route: libc::rtentry = unsafe { std::mem::zeroed() };
+            route.rt_dst = sockaddr_in(Ipv4Addr::UNSPECIFIED);
+            route.rt_genmask = sockaddr_in(Ipv4Addr::UNSPECIFIED);
+            route.rt_gateway = sockaddr_in(gateway);
+            route.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+            if let Err(e) = ioctl(&fd, libc::SIOCADDRT, (&raw mut route).cast())
+                && e.raw_os_error() != Some(libc::EEXIST)
+            {
+                return Err(format!("SIOCADDRT default via {gateway}: {e}"));
+            }
+            Ok(true)
+        }
+
         /// Set eth0's address + netmask and replace the default route.
         ///
         /// Returns per-step micros `[addr, netmask, delrt, addrt]` so the
@@ -811,123 +885,23 @@ mod agent {
         }
     }
 
-    #[derive(serde::Deserialize)]
-    struct WriteReq {
-        path: String,
-        #[serde(default)]
-        mode: u32,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct ReadReq {
-        path: String,
-    }
-
     fn handle_file_write(mut conn: VsockStream, header_payload: &[u8]) {
-        let req: WriteReq = match serde_json::from_slice(header_payload) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut conn,
-                    FILE_ERR,
-                    format!("parse WriteReq: {e}").as_bytes(),
-                );
-                return;
-            }
-        };
-        let mode = if req.mode == 0 { 0o644 } else { req.mode };
-
-        // Collect FILE_DATA chunks until FILE_DONE.
-        let mut data: Vec<u8> = Vec::new();
-        loop {
-            match read_frame(&mut conn) {
-                Ok((FILE_DATA, chunk)) => {
-                    data.extend_from_slice(&chunk);
-                    if data.len() > MAX_FILE_SIZE {
-                        let _ = write_frame(
-                            &mut conn,
-                            FILE_ERR,
-                            format!("file too large (>{} bytes)", MAX_FILE_SIZE).as_bytes(),
-                        );
-                        return;
-                    }
-                }
-                Ok((FILE_DONE, _)) => break,
-                Ok((other, _)) => {
-                    let _ = write_frame(
-                        &mut conn,
-                        FILE_ERR,
-                        format!("expected FILE_DATA/DONE, got 0x{other:02x}").as_bytes(),
-                    );
-                    return;
-                }
-                Err(e) => {
-                    let _ = write_frame(&mut conn, FILE_ERR, format!("read data: {e}").as_bytes());
-                    return;
-                }
-            }
-        }
-
-        let path = std::path::Path::new(&req.path);
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            let msg = path_err_payload("create dirs", &req.path, &e);
-            let _ = write_frame(&mut conn, FILE_ERR, msg.as_bytes());
+        // SAFETY: `conn.fd` is a live connected socket; `F_DUPFD_CLOEXEC`
+        // duplicates it with `FD_CLOEXEC` so `file_io::handle_file_write` can
+        // borrow separate Read and Write handles cleanly.
+        let write_fd = unsafe { libc::fcntl(conn.fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if write_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = write_frame(&mut conn, FILE_ERR, format!("dup vsock: {err}").as_bytes());
             return;
         }
-
-        use std::os::unix::fs::OpenOptionsExt;
-        let result = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(&data)
-            });
-
-        match result {
-            Ok(()) => {
-                let _ = write_frame(&mut conn, FILE_ACK, &[]);
-            }
-            Err(e) => {
-                let msg = path_err_payload("write", &req.path, &e);
-                let _ = write_frame(&mut conn, FILE_ERR, msg.as_bytes());
-            }
-        }
+        // SAFETY: `write_fd` is a freshly duplicated socket descriptor.
+        let mut writer = unsafe { VsockStream::from_raw_fd(write_fd) };
+        arcbox_vm_agent::file_io::handle_file_write(&mut conn, &mut writer, header_payload);
     }
 
     fn handle_file_read(mut conn: VsockStream, header_payload: &[u8]) {
-        let req: ReadReq = match serde_json::from_slice(header_payload) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut conn,
-                    FILE_ERR,
-                    format!("parse ReadReq: {e}").as_bytes(),
-                );
-                return;
-            }
-        };
-
-        let data = match std::fs::read(&req.path) {
-            Ok(d) => d,
-            Err(e) => {
-                let msg = path_err_payload("read", &req.path, &e);
-                let _ = write_frame(&mut conn, FILE_ERR, msg.as_bytes());
-                return;
-            }
-        };
-
-        for chunk in data.chunks(MAX_FRAME_SIZE) {
-            if write_frame(&mut conn, FILE_DATA, chunk).is_err() {
-                return;
-            }
-        }
-        let _ = write_frame(&mut conn, FILE_DONE, &[]);
+        arcbox_vm_agent::file_io::handle_file_read(&mut conn, header_payload);
     }
 
     /// Decode a JSON request payload, answering `FILE_ERR` on parse failure.
@@ -944,16 +918,8 @@ mod agent {
         }
     }
 
-    /// Format a file-op failure with the machine-readable errno prefix the
-    /// host maps onto typed errors (`decode_file_err`, in the
-    /// arcbox-computer-runtime vm-proto file client).
     fn path_err_payload(op: &str, path: &str, e: &std::io::Error) -> String {
-        match e.raw_os_error() {
-            Some(libc::ENOENT) => format!("{ERR_NOT_FOUND}{path}"),
-            Some(libc::ENOTDIR) => format!("{ERR_NOT_A_DIRECTORY}{path}"),
-            Some(libc::ENOTEMPTY) => format!("{ERR_NOT_EMPTY}{path}"),
-            _ => format!("{op} '{path}': {e}"),
-        }
+        arcbox_vm_agent::file_io::path_err_payload(op, path, e)
     }
 
     /// Stat one path without following symlinks (the wire contract reports
@@ -963,9 +929,8 @@ mod agent {
         let md = std::fs::symlink_metadata(path)?;
         let ft = md.file_type();
         let (kind, symlink_target) = if ft.is_symlink() {
-            let target = std::fs::read_link(path)
-                .map(|t| t.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let target =
+                std::fs::read_link(path).map_or_default(|t| t.to_string_lossy().into_owned());
             (KIND_SYMLINK, target)
         } else if ft.is_dir() {
             (KIND_DIR, String::new())
@@ -1948,9 +1913,15 @@ mod agent {
     ///
     /// Skipped when the `ip=` parameter is absent (e.g. `network: none`
     /// sandboxes or custom rootfs with their own resolver config).
-    fn setup_dns() {
+    /// Bring up `lo` and configure `eth0` from `/proc/cmdline`'s `ip=` token
+    /// when the kernel did not already configure `eth0` (as happens on macOS
+    /// VZ/HV host sandboxes running the shared System VM kernel).
+    fn setup_network() {
+        if let Err(e) = net_reconfig::bring_up(b"lo") {
+            eprintln!("vm-agent: failed to bring up lo: {e}");
+        }
         let Some(token) = cmdline_token("ip=") else {
-            eprintln!("vm-agent: no ip= parameter in cmdline, skipping DNS setup");
+            eprintln!("vm-agent: no ip= parameter in cmdline, skipping eth0/DNS setup");
             return;
         };
         let ip_param = match token.parse::<KernelIpParam>() {
@@ -1960,6 +1931,15 @@ mod agent {
                 return;
             }
         };
+
+        match net_reconfig::apply_boot_ip(ip_param.client, ip_param.netmask, ip_param.gateway) {
+            Ok(true) => eprintln!(
+                "vm-agent: configured eth0 to {}/{} via {}",
+                ip_param.client, ip_param.netmask, ip_param.gateway
+            ),
+            Ok(false) => {}
+            Err(e) => eprintln!("vm-agent: failed to configure eth0 from ip=: {e}"),
+        }
 
         let content = format!("nameserver {}\n", ip_param.gateway);
         match std::fs::write("/etc/resolv.conf", &content) {
@@ -2008,7 +1988,7 @@ mod agent {
 
     pub fn run() {
         mount_filesystems();
-        setup_dns();
+        setup_network();
         // Set the wall clock from the hypervisor before anything can care:
         // /dev/ptp0 needs no host RPC, so a guest whose kernel lacks
         // RTC_HCTOSYS still boots with correct time. Verbose on purpose —
@@ -2236,14 +2216,17 @@ mod agent {
         }
 
         #[test]
-        fn read_of_a_directory_reports_the_fallback_message() {
+        fn read_of_a_directory_is_rejected_with_invalid_input() {
             let dir = tempfile::tempdir().unwrap();
             let (conn, mut host) = conn_pair();
             handle_file_read(conn, &path_req(dir.path()));
             let (ty, payload) = read_frame(&mut host).unwrap();
             assert_eq!(ty, FILE_ERR);
             let msg = std::str::from_utf8(&payload).unwrap();
-            assert!(msg.starts_with("read '"), "unexpected payload: {msg}");
+            assert!(
+                msg.starts_with(arcbox_vm_proto::file::ERR_INVALID_INPUT),
+                "unexpected payload: {msg}"
+            );
         }
 
         #[test]

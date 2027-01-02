@@ -26,7 +26,7 @@ use arcbox_constants::paths::DOCKER_API_UNIX_SOCKET;
 use arcbox_constants::ports::KUBERNETES_API_GUEST_PORT;
 
 use super::cmdline::{docker_api_vsock_port, kubernetes_api_vsock_port};
-use super::vsock::bind_vsock_listener_with_retry;
+use super::vsock::{accept_host_only, bind_vsock_listener_with_retry};
 
 pub(super) async fn run_docker_api_proxy() -> Result<()> {
     let port = docker_api_vsock_port();
@@ -34,9 +34,9 @@ pub(super) async fn run_docker_api_proxy() -> Result<()> {
     tracing::info!("Docker API proxy listening on vsock port {}", port);
 
     loop {
-        match listener.accept().await {
+        match accept_host_only(&mut listener, "docker api proxy").await {
             Ok((stream, peer_addr)) => {
-                tracing::info!("Docker API proxy accepted connection from {:?}", peer_addr);
+                tracing::debug!("Docker API proxy accepted connection from {:?}", peer_addr);
                 tokio::spawn(async move {
                     if let Err(e) = proxy_docker_api_connection(stream).await {
                         tracing::warn!("Docker API proxy connection error: {}", e);
@@ -54,7 +54,7 @@ async fn proxy_docker_api_connection(vsock_stream: VsockStream) -> Result<()> {
     let mut unix_stream = UnixStream::connect(DOCKER_API_UNIX_SOCKET)
         .await
         .context("failed to connect guest docker unix socket")?;
-    tracing::info!("Docker proxy: connected to {}", DOCKER_API_UNIX_SOCKET);
+    tracing::debug!("Docker proxy: connected to {}", DOCKER_API_UNIX_SOCKET);
 
     // `copy_bidirectional` shuts down the write half of one side when the
     // other side's reader hits EOF. Towards dockerd that is a real
@@ -67,7 +67,7 @@ async fn proxy_docker_api_connection(vsock_stream: VsockStream) -> Result<()> {
     let result = tokio::io::copy_bidirectional(&mut host, &mut unix_stream).await;
     match result {
         Ok((host_to_docker, docker_to_host)) => {
-            tracing::info!(
+            tracing::debug!(
                 "Docker proxy session done: vsock→unix={} bytes, unix→vsock={} bytes",
                 host_to_docker,
                 docker_to_host,
@@ -100,7 +100,7 @@ pub(super) async fn run_kubernetes_api_proxy() -> Result<()> {
     tracing::info!("Kubernetes API proxy listening on vsock port {}", port);
 
     loop {
-        match listener.accept().await {
+        match accept_host_only(&mut listener, "kubernetes api proxy").await {
             Ok((stream, peer_addr)) => {
                 tracing::debug!(
                     "Kubernetes API proxy accepted connection from {:?}",

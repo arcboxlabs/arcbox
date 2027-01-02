@@ -153,9 +153,28 @@ pub(crate) const TCP_MIN_MSS: u16 = 536;
 
 /// Cap on the guest receive window the download path honors. Bounds both
 /// the per-flow retransmission buffer and the burst a single flow can
-/// inject toward the guest's bridge/veth backlog. 256 KiB sustains
-/// multi-GB/s at sub-millisecond local RTTs.
-pub(crate) const HONORED_WINDOW_CAP: u32 = 256 * 1024;
+/// inject toward the guest's bridge/veth backlog. 2 MiB sustains
+/// >50 Gbps single-stream throughput across virtio/utun links.
+pub const HONORED_WINDOW_CAP: u32 = 2 * 1024 * 1024;
+
+/// Target aggregate bytes read per `poll_fast_path()` call across all open
+/// standard-MTU (non-large-frame) polled flows. Fits within a single
+/// `sendmsg_x` batch (256 frames) and stays well below Linux's default
+/// 1000-packet `netdev_max_backlog`, while leaving 1–2 flows at 128 KiB.
+pub(crate) const POLLED_POLL_BURST_BYTES: usize = 256 * 1024;
+
+/// Minimum bytes read per open polled flow per poll pass (~3 MSS frames) so
+/// every flow advances fairly even under hundreds of concurrent flows.
+pub(crate) const MIN_POLLED_READ_CAP: usize = 4 * 1024;
+
+/// Minimum per-flow in-flight window cap when sharing [`HONORED_WINDOW_CAP`]
+/// across concurrent standard-MTU polled flows (64 flows → 32 KiB/flow,
+/// 2 MiB aggregate instead of 128 MiB).
+pub(crate) const MIN_POLLED_WINDOW_CAP: u32 = 32 * 1024;
+
+/// Maximum payload bytes re-emitted in one standard-MTU RTO retransmission.
+/// Remaining unACKed bytes continue via NewReno partial-ACK recovery.
+pub(crate) const RTO_RETRANSMIT_MAX_BYTES: usize = 64 * 1024;
 
 /// Initial retransmission timeout for unACKed download bytes; doubles per
 /// retransmission up to [`MAX_RTO`]. Local RTTs are sub-millisecond, so
@@ -280,6 +299,10 @@ pub struct TcpBridge {
     /// DNS resolution log for mapping IPs back to domain names (used by
     /// the proxy resolver).
     dns_log: Option<arcbox_fakeip::dns_log::DnsResolutionLog>,
+    /// System proxy configuration applied to the built-in [`DefaultEgress`].
+    proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+    /// Host outbound isolation policy applied to the built-in [`DefaultEgress`].
+    egress_policy: crate::EgressPolicy,
     /// Egress resolver: decides + dials the upstream transport for each
     /// outbound SYN. Injectable so a consumer can replace the policy; the
     /// default reproduces the historical inline proxy-aware connect.
@@ -414,9 +437,15 @@ pub(super) struct FastPathConn {
     /// Consecutive duplicate ACKs at the same `guest_acked` while data is
     /// in flight — three trigger fast retransmit.
     dup_acks: u8,
-    /// Set by the intercept when the dup-ACK threshold fires; consumed by
-    /// the next poll pass.
+    /// Set by the intercept when the dup-ACK threshold or a NewReno partial
+    /// ACK fires; consumed by the next poll pass.
     fast_retransmit: bool,
+    /// RFC 6582 NewReno recovery target (`our_seq` at recovery entry).
+    fast_recovery_until: Option<u32>,
+    /// `guest_acked` cursor for which the current recovery step already emitted.
+    retx_base: u32,
+    /// Sequence number past the bytes emitted by the last recovery step.
+    retx_sent_to: u32,
     /// Sequence number of our FIN when `host_eof` (the FIN needs
     /// retransmission too — a lost FIN wedges the close the same way).
     fin_seq: Option<u32>,
@@ -425,11 +454,11 @@ pub(super) struct FastPathConn {
     /// True if host stream has reached EOF.
     host_eof: bool,
     /// `Some(t)` once the guest half-closed (sent an in-order FIN) while the
-    /// host side was still open: the poll path shuts the upstream's write side,
+    /// host side was still open: the shim shuts the upstream's write side,
     /// keeps relaying host→guest until the host EOFs, then reaps once its own
-    /// FIN is ACKed. Only set on the non-inline path (inline flows full-close).
-    /// `t` is the FIN_WAIT2 clock — set at the FIN and refreshed on every
-    /// host→guest byte; if it goes idle for [`HALF_CLOSE_TIMEOUT`] the entry is
+    /// FIN is ACKed (both non-inline and `inline_owned` flows).
+    /// `t` is the FIN_WAIT2 clock — set at the FIN and refreshed on host→guest
+    /// progress; if it goes idle for [`HALF_CLOSE_TIMEOUT`] the entry is
     /// reaped so a peer that keeps its write side open forever (or a guest that
     /// silently drops FIN_WAIT2) can't leak the bridge entry and host fd.
     guest_fin_at: Option<StdInstant>,
@@ -468,6 +497,10 @@ pub(super) struct FastPathConn {
     /// re-emits on dup-ACK/RTO — the inline counterpart of
     /// `retransmit_buf`. See [`crate::direct_rx::RetxRing`].
     retx: Option<crate::direct_rx::RetxRing>,
+    /// Wakes an inline [`crate::direct_rx`] reader parked on a zero send
+    /// window when a guest ACK advances or widens the window (`Some` iff
+    /// `inline_owned`).
+    window_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl Drop for FastPathConn {
@@ -476,7 +509,10 @@ impl Drop for FastPathConn {
         // Inline readers can outlive a replaced entry or the bridge.
         if self.inline_owned {
             if let Some(dead) = &self.dead {
-                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                dead.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(wake) = &self.window_wake {
+                wake.notify_one();
             }
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
         }
@@ -564,6 +600,8 @@ impl TcpBridge {
         Self {
             next_ephemeral: INBOUND_EPHEMERAL_START,
             dns_log: None,
+            proxy_env: None,
+            egress_policy: crate::EgressPolicy::Permissive,
             egress: std::sync::Arc::new(crate::egress::DefaultEgress::new(
                 gateway_ip,
                 None,
@@ -640,6 +678,77 @@ impl TcpBridge {
     #[must_use]
     pub fn handshake_count(&self) -> usize {
         self.handshake_conns.len()
+    }
+
+    /// Returns the number of abandoned discard-state flows awaiting idle expiry.
+    #[must_use]
+    pub fn abandoned_count(&self) -> usize {
+        self.abandoned_conns.len()
+    }
+
+    /// Returns true when the bridge tracks zero handshakes, fast-path flows,
+    /// or abandoned discard-state entries (`O(1)`).
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.fast_path_conns.is_empty()
+            && self.handshake_conns.is_empty()
+            && self.abandoned_conns.is_empty()
+    }
+
+    /// Returns true when high-frequency (`fastpath_tick`) polling has work to
+    /// perform: non-inline open socket reads, parked upload retries, fast
+    /// retransmits, half-close reaping, or dead/cancelled/abandoned teardown.
+    #[must_use]
+    pub fn needs_fast_poll(&self) -> bool {
+        if self.fast_path_conns.is_empty() && self.flow_controls.is_empty() {
+            return false;
+        }
+        if self
+            .flow_controls
+            .values()
+            .any(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return true;
+        }
+        self.fast_path_conns.values().any(|conn| {
+            (!conn.inline_owned && !conn.host_eof)
+                || !conn.ooo_segs.is_empty()
+                || conn.fast_retransmit
+                || conn.guest_fin_at.is_some()
+                || conn.stream.is_cancelled()
+                || conn
+                    .dead
+                    .as_ref()
+                    .is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire))
+        })
+    }
+
+    /// Returns true when 200 ms-class TCP timers (handshake retransmission,
+    /// download RTO, or zero-window persist) are armed.
+    #[must_use]
+    pub fn has_retransmit_timers(&self) -> bool {
+        if !self.handshake_conns.is_empty() {
+            return true;
+        }
+        self.fast_path_conns.values().any(|conn| {
+            let sent = conn.our_seq.load(std::sync::atomic::Ordering::Relaxed);
+            let acked = conn.guest_acked.load(std::sync::atomic::Ordering::Relaxed);
+            let in_flight = sent.wrapping_sub(acked);
+            let win = conn
+                .guest_window
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(HONORED_WINDOW_CAP);
+            (in_flight > 0 && in_flight < 0x8000_0000)
+                || conn.window_stalled_at.is_some()
+                || send_budget(sent, acked, win) == 0
+        })
+    }
+
+    /// Returns true when periodic timer ticks (`poll_handshakes` / RTO /
+    /// zero-window persist / half-close / abandoned expiry) have pending work.
+    #[must_use]
+    pub fn has_pending_timers(&self) -> bool {
+        !self.abandoned_conns.is_empty() || self.needs_fast_poll() || self.has_retransmit_timers()
     }
 }
 

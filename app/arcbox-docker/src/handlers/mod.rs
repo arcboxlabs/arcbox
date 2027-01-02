@@ -10,6 +10,7 @@ mod container;
 mod identity;
 mod network;
 mod proxying;
+mod volume;
 
 pub(crate) use admission::require_amd64_runtime;
 pub(crate) use identity::extract_container_id;
@@ -19,11 +20,14 @@ pub(crate) use proxying::{
 };
 
 pub(crate) use build::build_image;
+#[cfg(test)]
+pub(crate) use container::CaTestHooks;
 pub(crate) use container::{
-    create_container, kill_container, remove_container, rename_container, restart_container,
-    start_container, stop_container,
+    CaInjectionCache, create_container, kill_container, remove_container, rename_container,
+    restart_container, start_container, stop_container,
 };
 pub(crate) use network::{network_connect, network_disconnect};
+pub(crate) use volume::create_volume;
 
 pub use container::extract_container_dns_info;
 pub use container::extract_container_name;

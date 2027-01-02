@@ -211,9 +211,9 @@ mod tests {
     impl StatsSource for FakeSource {
         type Stream = FakeStream;
 
-        async fn open(&self) -> Result<FakeStream> {
+        fn open(&self) -> impl Future<Output = Result<FakeStream>> {
             self.opens.fetch_add(1, Ordering::SeqCst);
-            Ok(FakeStream)
+            std::future::ready(Ok(FakeStream))
         }
     }
 

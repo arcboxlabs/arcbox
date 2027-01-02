@@ -55,6 +55,7 @@ pub fn vmm_config(spec: &VmSpec) -> Result<VmmConfig> {
                 host_path: share.host_path.clone(),
                 tag: share.tag.clone(),
                 read_only: share.read_only,
+                dax: false,
             })
             .collect(),
         networking,
@@ -255,6 +256,7 @@ mod tests {
         );
         assert_eq!(config.shared_dirs[0].tag, "arcbox");
         assert!(config.shared_dirs[0].read_only);
+        assert!(!config.shared_dirs[0].dax);
         assert!(config.networking);
         assert_eq!(config.bridge_nic_mac.as_deref(), Some("02:ab:cd:ef:01:23"));
         assert_eq!((config.vsock, config.guest_cid), (true, Some(7)));

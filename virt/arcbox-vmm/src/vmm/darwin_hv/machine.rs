@@ -50,6 +50,10 @@ pub struct HvMachine {
     pub(super) shared_dns: Option<arcbox_net::dns::SharedDns>,
     /// Proxy the guest's egress is tunnelled through; `None` is direct.
     pub(super) proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+    /// Selects the compact per-VM NAT packet pool when true.
+    pub(super) compact_network_pool: bool,
+    /// Outbound egress policy for the primary NAT datapath.
+    pub(super) egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy,
     /// Kernel entry address for the custom HV VMM path (stored during
     /// `initialize_darwin_hv`, consumed by `start_darwin_hv`).
     pub(super) hv_kernel_entry: Option<u64>,
@@ -103,22 +107,30 @@ pub struct HvMachine {
     pub(super) hv_blk_devices: Vec<(crate::device::DeviceId, i32, u32, u64, bool, String, u16)>,
     /// Block I/O worker thread handles for join on shutdown.
     pub(super) hv_blk_worker_threads: Vec<std::thread::JoinHandle<()>>,
+    /// VirtioFS device info captured during initialize for async worker spawn.
+    pub(super) hv_fs_devices: Vec<(
+        crate::device::DeviceId,
+        String,
+        std::sync::Arc<std::sync::Mutex<arcbox_virtio::fs::VirtioFs>>,
+    )>,
+    /// VirtioFS async worker thread handles for join on shutdown / checkpoint.
+    pub(super) hv_fs_worker_threads: Vec<std::thread::JoinHandle<()>>,
     /// HVC fast path: the block devices by device index. Shared with vCPU threads.
     pub(super) hvc_blk_fds: HvcBlkTable,
     /// Per-VirtioFS-share DAX mappers (concrete type).
     ///
-    /// One `Arc<HvDaxMapper>` per configured shared directory, in the
-    /// same order as `config.shared_dirs`. The mapper itself is also
-    /// handed to the `FsServer` as a `dyn DaxMapper` trait object —
-    /// both Arcs point to the same underlying counters, so
-    /// `dax_stats(share_idx)` reports live values as the guest issues
-    /// `FUSE_SETUPMAPPING` / `FUSE_REMOVEMAPPING` requests.
+    /// One slot per configured shared directory, in the exact same order as
+    /// `config.shared_dirs`: `Some(mapper)` for shares with `dax == true` and
+    /// `None` for non-DAX shares. When present, the mapper is also handed to
+    /// `FsServer` as a `dyn DaxMapper` trait object so `dax_stats(share_idx)`
+    /// preserves 1:1 `config.shared_dirs` indexing and reports live values as
+    /// the guest issues `FUSE_SETUPMAPPING` / `FUSE_REMOVEMAPPING` requests.
     ///
     /// Declared before `hv_vm` so implicit Drop order is safe: any
     /// remaining `Arc<HvDaxMapper>` refs call `hv_vm_unmap` before
     /// `hv_vm_destroy` runs. `stop_darwin_hv` explicitly calls
     /// `drain_all` first, making implicit drop a no-op for the normal path.
-    pub(super) hv_dax_mappers: Vec<std::sync::Arc<crate::dax::HvDaxMapper>>,
+    pub(super) hv_dax_mappers: Vec<Option<std::sync::Arc<crate::dax::HvDaxMapper>>>,
     /// HV backend balloon device handle (ABX-363).
     ///
     /// `None` until `initialize_darwin_hv` registers the device (only
@@ -126,6 +138,10 @@ pub struct HvMachine {
     /// path in `darwin.rs` for `set_balloon_target` / `get_balloon_stats`.
     pub(super) hv_balloon:
         Option<std::sync::Arc<std::sync::Mutex<arcbox_virtio::balloon::VirtioBalloon>>>,
+    /// Registered `DeviceId` for the HV balloon device, used to wire its async worker.
+    pub(super) hv_balloon_device_id: Option<crate::device::DeviceId>,
+    /// Background worker thread executing Stage-2 balloon page releases off vCPU threads.
+    pub(super) hv_balloon_worker: Option<std::thread::JoinHandle<()>>,
     /// GICv3 handle (custom VMM path, macOS 15+).
     ///
     /// **Drop order — must be declared before `hv_vm`.**
@@ -200,6 +216,8 @@ impl HvMachine {
             inbound_listener_manager: None,
             shared_dns: None,
             proxy_env: None,
+            compact_network_pool: false,
+            egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy::Permissive,
             hv_kernel_entry: None,
             hv_fdt_addr: None,
             hv_vcpu_threads: Vec::new(),
@@ -220,9 +238,13 @@ impl HvMachine {
             hv_bridge_net_fd: None,
             hv_blk_devices: Vec::new(),
             hv_blk_worker_threads: Vec::new(),
+            hv_fs_devices: Vec::new(),
+            hv_fs_worker_threads: Vec::new(),
             hvc_blk_fds: Arc::new(Vec::new()),
             hv_dax_mappers: Vec::new(),
             hv_balloon: None,
+            hv_balloon_device_id: None,
+            hv_balloon_worker: None,
             #[cfg(feature = "gic")]
             hv_gic: None,
             hv_vm: None,
@@ -250,18 +272,55 @@ impl HvMachine {
         self.proxy_env = Some(env);
     }
 
+    /// Selects the compact per-VM NAT packet pool. Must be called before [`Self::initialize`].
+    pub(in crate::vmm) fn set_compact_network_pool(&mut self, compact: bool) {
+        self.compact_network_pool = compact;
+    }
+
+    /// Returns whether the compact per-VM NAT packet pool is enabled.
+    #[allow(dead_code)]
+    pub(in crate::vmm) const fn compact_network_pool(&self) -> bool {
+        self.compact_network_pool
+    }
+
+    /// Sets the outbound egress policy for the primary NAT datapath.
+    /// Must be called before [`Self::initialize`].
+    pub(in crate::vmm) fn set_egress_policy(
+        &mut self,
+        policy: arcbox_net::darwin::guest_nat::EgressPolicy,
+    ) {
+        self.egress_policy = policy;
+    }
+
+    /// Returns the outbound egress policy for the primary NAT datapath.
+    #[allow(dead_code)]
+    pub(in crate::vmm) const fn egress_policy(
+        &self,
+    ) -> &arcbox_net::darwin::guest_nat::EgressPolicy {
+        &self.egress_policy
+    }
+
     /// Builds the VM, guest memory, devices and the boot image.
     pub(in crate::vmm) fn initialize(&mut self) -> Result<()> {
         self.initialize_darwin_hv()
     }
 
     /// Starts the vCPU threads and io workers, then the event loop.
+    ///
+    /// On partial-startup failure, immediately tears down any already-spawned
+    /// workers and vCPUs before returning the error.
     pub(in crate::vmm) fn start(&mut self) -> Result<()> {
-        self.start_darwin_hv()?;
-        if let Some(ref mut event_loop) = self.event_loop {
-            event_loop.start()?;
+        let result = (|| {
+            self.start_darwin_hv()?;
+            if let Some(ref mut event_loop) = self.event_loop {
+                event_loop.start()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.stop();
         }
-        Ok(())
+        result
     }
 
     /// Parks every vCPU thread.
@@ -344,6 +403,15 @@ impl HvMachine {
         self.hv_reset_requested.store(false, Ordering::SeqCst);
     }
 
+    /// Enqueues a host-initiated vsock `OP_REQUEST` to `port` in the guest and
+    /// returns a handle that completes when the guest replies.
+    pub(in crate::vmm) fn start_connect_vsock(
+        &self,
+        port: u32,
+    ) -> Result<super::PendingVsockConnect> {
+        self.start_connect_vsock_hv(port)
+    }
+
     /// Opens a host-initiated vsock connection to `port` in the guest.
     pub(in crate::vmm) fn connect_vsock(&self, port: u32) -> Result<std::os::unix::io::RawFd> {
         self.connect_vsock_hv(port)
@@ -384,9 +452,13 @@ impl HvMachine {
         })
     }
 
-    /// DAX counters for VirtioFS share `share_idx`.
+    /// DAX counters for VirtioFS share `share_idx` (`None` when out of range or
+    /// when DAX is disabled on that share).
     pub(in crate::vmm) fn dax_stats(&self, share_idx: usize) -> Option<crate::dax::DaxStats> {
-        self.hv_dax_mappers.get(share_idx).map(|m| m.stats())
+        self.hv_dax_mappers
+            .get(share_idx)
+            .and_then(|m| m.as_ref())
+            .map(|m| m.stats())
     }
 
     /// Virtio MMIO device and queue state.
@@ -427,5 +499,14 @@ impl HvMachine {
         &mut self,
     ) -> Option<arcbox_net::darwin::inbound_relay::InboundListenerManager> {
         self.inbound_listener_manager.take()
+    }
+}
+
+impl Drop for HvMachine {
+    fn drop(&mut self) {
+        // Ensure all vCPU and background worker threads are stopped and joined,
+        // and guest memory pointers are cleared on `DeviceManager`, BEFORE
+        // `hv_vm` and `hv_guest_mem` drop. `stop()` is idempotent.
+        let _ = self.stop();
     }
 }

@@ -46,6 +46,8 @@ pub struct QemuMachine {
     reset_requested: Arc<AtomicBool>,
     shared_dns: Option<arcbox_net::dns::SharedDns>,
     proxy_env: Option<arcbox_fakeip::proxy_detect::ProxyEnvironment>,
+    compact_network_pool: bool,
+    egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy,
     /// This run's pidfile, under [`QemuHost::run_dir`].
     pidfile: PathBuf,
     /// Built by `initialize`, spent by `start`.
@@ -96,6 +98,8 @@ impl QemuMachine {
             reset_requested: Arc::new(AtomicBool::new(false)),
             shared_dns: None,
             proxy_env: None,
+            compact_network_pool: false,
+            egress_policy: arcbox_net::darwin::guest_nat::EgressPolicy::Permissive,
             pidfile,
             launch: None,
             consoles: None,
@@ -120,6 +124,30 @@ impl QemuMachine {
     /// Sets the egress proxy. Must be called before [`Self::initialize`].
     pub fn set_proxy_env(&mut self, env: arcbox_fakeip::proxy_detect::ProxyEnvironment) {
         self.proxy_env = Some(env);
+    }
+
+    /// Selects the compact per-VM NAT packet pool. Must be called before [`Self::initialize`].
+    pub fn set_compact_network_pool(&mut self, compact: bool) {
+        self.compact_network_pool = compact;
+    }
+
+    /// Returns whether the compact per-VM NAT packet pool is enabled.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn compact_network_pool(&self) -> bool {
+        self.compact_network_pool
+    }
+
+    /// Sets the outbound egress policy. Must be called before [`Self::initialize`].
+    pub fn set_egress_policy(&mut self, policy: arcbox_net::darwin::guest_nat::EgressPolicy) {
+        self.egress_policy = policy;
+    }
+
+    /// Returns the outbound egress policy.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn egress_policy(&self) -> &arcbox_net::darwin::guest_nat::EgressPolicy {
+        &self.egress_policy
     }
 
     /// Creates every channel into the guest and renders the command line.
@@ -152,8 +180,15 @@ impl QemuMachine {
         let net_fd = if self.config.networking {
             // Untagged frames at the default MTU; QEMU's dgram netdev
             // carries no virtio-net header, as VZ's file handle does not.
-            let nic =
-                darwin_net::GuestNic::new(1500, self.shared_dns.as_ref(), self.proxy_env.clone())?;
+            let nic = darwin_net::GuestNic::new(
+                1500,
+                self.shared_dns.as_ref(),
+                self.proxy_env.clone(),
+                arcbox_net::darwin::guest_nat::GuestNatOptions {
+                    egress_policy: self.egress_policy.clone(),
+                    compact_pool: self.compact_network_pool,
+                },
+            )?;
             self.net_cancel = Some(nic.cancel);
             self.inbound_listener_manager = Some(nic.inbound);
             let fd = nic.guest_fd.as_raw_fd();
@@ -164,11 +199,12 @@ impl QemuMachine {
         };
 
         // Each back-end serves before QEMU starts, which blocks in device
-        // realize until it answers. Like HV, a share has no read-only mode.
+        // realize until it answers. Read-only shares enforce EROFS in the host
+        // FUSE dispatcher, matching HV.
         let mut shares = Vec::with_capacity(self.config.shared_dirs.len());
         for dir in &self.config.shared_dirs {
             let (ours, theirs) = stream_pair()?;
-            let backend = FsShare::new(&dir.tag, &dir.host_path)
+            let backend = qemu_fs_share(dir)
                 .spawn(ours)
                 .map_err(|e| VmmError::Device(format!("virtio-fs share {}: {e}", dir.tag)))?;
             self.shares.push(backend);
@@ -496,6 +532,11 @@ fn stream_pair() -> Result<(UnixStream, OwnedFd)> {
     Ok((ours, OwnedFd::from(theirs)))
 }
 
+/// Builds the vhost-user [`FsShare`] for a guest `VirtioFS` directory.
+fn qemu_fs_share(dir: &crate::vmm::SharedDirConfig) -> FsShare {
+    FsShare::new(&dir.tag, &dir.host_path).with_read_only(dir.read_only)
+}
+
 fn set_nonblocking(fd: RawFd) -> Result<()> {
     // SAFETY: F_GETFL/F_SETFL on a descriptor the caller owns.
     unsafe {
@@ -505,4 +546,35 @@ fn set_nonblocking(fd: RawFd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vmm::SharedDirConfig;
+
+    #[test]
+    fn shared_dir_read_only_propagates_to_qemu_fs_share() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let rw_share = qemu_fs_share(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "rw".into(),
+            read_only: false,
+            dax: false,
+        });
+        assert!(!rw_share.read_only);
+        assert_eq!(rw_share.tag, "rw");
+        assert_eq!(rw_share.source, dir.path());
+
+        let ro_share = qemu_fs_share(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "ro".into(),
+            read_only: true,
+            dax: false,
+        });
+        assert!(ro_share.read_only);
+        assert_eq!(ro_share.tag, "ro");
+        assert_eq!(ro_share.source, dir.path());
+    }
 }

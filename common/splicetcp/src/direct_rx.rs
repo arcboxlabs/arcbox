@@ -134,6 +134,9 @@ pub struct PromotedConn {
     /// sent payload (and the FIN position) into it; `poll_fast_path`
     /// drains and re-emits. See [`RetxRing`].
     pub retx: RetxRing,
+    /// Signaled by `TcpBridge` whenever a guest ACK advances `guest_acked`
+    /// or widens `guest_window`, or when the flow is torn down (`dead`).
+    pub window_wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Accepts promoted fast-path connections and delivers them to the RX
@@ -226,6 +229,7 @@ impl ConnSink for TokioFrameConnSink {
             guest_mac,
             dead,
             retx,
+            window_wake,
         } = conn;
         // A `false` return means "not accepted": the flow stays on the
         // bridge's slow path, so `dead` must NOT be set here.
@@ -244,6 +248,7 @@ impl ConnSink for TokioFrameConnSink {
             down_bytes,
             dead,
             retx,
+            window_wake,
             gw_mac,
             guest_mac,
             // Bound this sink's own MTU-derived segmentation by the peer's MSS so
@@ -280,6 +285,7 @@ struct AsyncPromotedConn {
     down_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
     retx: RetxRing,
+    window_wake: Arc<tokio::sync::Notify>,
     gw_mac: [u8; 6],
     guest_mac: [u8; 6],
     guest_mss: usize,
@@ -302,26 +308,36 @@ async fn read_promoted_conn(
         // The bridge sets `dead` when it tears the flow down (guest FIN/RST or
         // a host error): stop and drop our cloned fd instead of spinning on a
         // now-frozen send window.
-        if conn.dead.load(Ordering::Relaxed) {
+        if conn.dead.load(Ordering::Acquire) {
             return;
         }
         // Never read (hence send) beyond the guest's advertised receive
-        // window (capped at `HONORED_WINDOW_CAP`, 256 KiB) — see
-        // `tcp_bridge::send_budget`. When window-limited, the guest's next
-        // ACK reopens the budget; 1 ms polling bounds the wait, a
-        // ~256 MiB/s per-flow ceiling in that regime — ACK-driven wakeups
-        // take over long before it binds. Unread
-        // bytes stay in the host socket buffer (kernel backpressure).
-        let budget = crate::tcp_bridge::send_budget(
-            conn.our_seq.load(Ordering::Relaxed),
-            conn.guest_acked.load(Ordering::Relaxed),
-            conn.guest_window
-                .load(Ordering::Relaxed)
-                .min(crate::tcp_bridge::HONORED_WINDOW_CAP),
-        ) as usize;
+        // window (capped at `HONORED_WINDOW_CAP`, 2 MiB) — see
+        // `tcp_bridge::send_budget`. When window-limited, park on `window_wake`
+        // (registered before re-checking the atomics so no ACK/teardown wakeup
+        // can race past us) instead of polling on a 1 ms sleep timer.
+        let current_budget = || {
+            crate::tcp_bridge::send_budget(
+                conn.our_seq.load(Ordering::Acquire),
+                conn.guest_acked.load(Ordering::Acquire),
+                conn.guest_window
+                    .load(Ordering::Acquire)
+                    .min(crate::tcp_bridge::HONORED_WINDOW_CAP),
+            ) as usize
+        };
+        let mut budget = current_budget();
         if budget == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            continue;
+            let notified = conn.window_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if conn.dead.load(Ordering::Acquire) {
+                return;
+            }
+            budget = current_budget();
+            if budget == 0 {
+                notified.await;
+                continue;
+            }
         }
         let cap = budget.min(buf.len());
         match stream.read(&mut buf[..cap]).await {
@@ -465,6 +481,7 @@ mod tests {
             guest_mac: [0x02, 0, 0, 0, 0, 2],
             dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retx: Arc::clone(&retx),
+            window_wake: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(sink.send_conn(accepted_conn));
 
@@ -528,6 +545,7 @@ mod tests {
                 std::collections::VecDeque::new(),
                 None,
             ))),
+            window_wake: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(sink.send_conn(accepted_conn));
 
@@ -586,6 +604,7 @@ mod tests {
                 std::collections::VecDeque::new(),
                 None,
             ))),
+            window_wake: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(sink.send_conn(accepted_conn));
 
@@ -654,6 +673,7 @@ mod tests {
             guest_mac: [0x02, 0, 0, 0, 0, 2],
             dead: Arc::clone(&dead),
             retx: Arc::clone(&retx),
+            window_wake: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(sink.send_conn(conn));
 
@@ -713,6 +733,7 @@ mod tests {
                 std::collections::VecDeque::new(),
                 None,
             ))),
+            window_wake: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(sink.send_conn(conn));
 
@@ -742,5 +763,56 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(dead.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn zero_window_reader_stays_parked_until_ack_notify_fires() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.unwrap().0
+        });
+        let mut upstream = client.unwrap();
+        let (sink, mut rx) = TokioFrameConnSink::channel(4);
+        let guest_window = Arc::new(AtomicU32::new(0));
+        let window_wake = Arc::new(tokio::sync::Notify::new());
+        let conn = PromotedConn {
+            stream: accepted.into_std().unwrap().into(),
+            reader_cancel: CancellationToken::new(),
+            remote_ip: std::net::Ipv4Addr::new(203, 0, 113, 10),
+            guest_ip: std::net::Ipv4Addr::new(192, 168, 64, 2),
+            remote_port: 443,
+            guest_port: 50000,
+            peer_mss: 1460,
+            our_seq: Arc::new(AtomicU32::new(1000)),
+            last_ack: Arc::new(AtomicU32::new(2000)),
+            guest_acked: Arc::new(AtomicU32::new(1000)),
+            guest_window: Arc::clone(&guest_window),
+            down_bytes: None,
+            gw_mac: [0x02, 0, 0, 0, 0, 1],
+            guest_mac: [0x02, 0, 0, 0, 0, 2],
+            dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retx: Arc::new(std::sync::Mutex::new((
+                1000,
+                std::collections::VecDeque::new(),
+                None,
+            ))),
+            window_wake: Arc::clone(&window_wake),
+        };
+        assert!(sink.send_conn(conn));
+        upstream.write_all(b"after-window-opens").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "zero window must park without reading"
+        );
+
+        guest_window.store(65535, Ordering::Release);
+        window_wake.notify_one();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("window_wake must unpark reader immediately")
+            .expect("frame channel open");
+        assert_eq!(&frame[ETH_HEADER_LEN + 40..], b"after-window-opens");
     }
 }

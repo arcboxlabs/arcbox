@@ -8,6 +8,8 @@ mod egress;
 mod handshake_cancel;
 mod handshake_payload;
 mod host_first_close;
+#[cfg(feature = "tokio-frame-sink")]
+mod inline_half_close;
 mod ipv6_download;
 mod ipv6_fast_path;
 mod ipv6_handshake;
@@ -147,8 +149,8 @@ async fn handshake_passive_open_registers_and_emits_syn_ack() {
         4, 2, // SACK-Permitted
         1, 1, 1, // NOP padding to 12 bytes (4-aligned)
     ];
-    // Target 127.0.0.1 directly via the non-gateway path.
-    let syn = make_guest_syn_frame(40001, Ipv4Addr::LOCALHOST, server_port, 0xAAAA_AAAA, opts);
+    // Target host loopback via gateway translation (direct 127/8 is blocked by Permissive).
+    let syn = make_guest_syn_frame(40001, GW_IP, server_port, 0xAAAA_AAAA, opts);
 
     // handle_outbound_syn returns None on success, Some(RST) on reject.
     let rst = bridge.handle_outbound_syn(&syn, GW_MAC, GUEST_MAC);
@@ -191,13 +193,7 @@ async fn handshake_passive_open_completes_on_guest_ack() {
     bridge.set_fast_path_macs(GW_MAC, GUEST_MAC);
 
     let guest_isn = 0x1234_5678u32;
-    let syn = make_guest_syn_frame(
-        40002,
-        Ipv4Addr::LOCALHOST,
-        server_port,
-        guest_isn,
-        &[2, 4, 0x05, 0xB4],
-    );
+    let syn = make_guest_syn_frame(40002, GW_IP, server_port, guest_isn, &[2, 4, 0x05, 0xB4]);
     assert!(
         bridge
             .handle_outbound_syn(&syn, GW_MAC, GUEST_MAC)
@@ -220,7 +216,7 @@ async fn handshake_passive_open_completes_on_guest_ack() {
     // Guest completes the handshake.
     let guest_ack = make_guest_ack_frame(
         40002,
-        Ipv4Addr::LOCALHOST,
+        GW_IP,
         server_port,
         guest_isn.wrapping_add(1),
         our_isn.wrapping_add(1),
@@ -393,13 +389,7 @@ async fn handshake_rejects_mismatched_ack() {
     bridge.set_fast_path_macs(GW_MAC, GUEST_MAC);
 
     let guest_isn = 7777;
-    let syn = make_guest_syn_frame(
-        40003,
-        Ipv4Addr::LOCALHOST,
-        addr.port(),
-        guest_isn,
-        &[2, 4, 0x05, 0xB4],
-    );
+    let syn = make_guest_syn_frame(40003, GW_IP, addr.port(), guest_isn, &[2, 4, 0x05, 0xB4]);
     bridge.handle_outbound_syn(&syn, GW_MAC, GUEST_MAC);
     let (_accepted, _) = listener.accept().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -409,7 +399,7 @@ async fn handshake_rejects_mismatched_ack() {
     // leave the handshake entry intact.
     let bad_ack = make_guest_ack_frame(
         40003,
-        Ipv4Addr::LOCALHOST,
+        GW_IP,
         addr.port(),
         guest_isn.wrapping_add(1),
         0xBAD_BAD,

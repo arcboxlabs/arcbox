@@ -49,18 +49,15 @@ Before replacing the executable, the privileged installer runs the bundled helpe
 
 ### Socket mode `0666` / `SockPathMode` 438
 
-`/var/run/arcbox-helper.sock` is world-connectable so the non-root daemon and
-CLI can reach a root launchd service without setuid tricks.
+`/var/run/arcbox-helper.sock` is world-connectable under root/launchd so the non-root daemon and CLI can reach a root launchd service without setuid tricks. In manual non-root mode (local dev / E2E), the socket is bound with mode `0600` (and any newly created parent directory with mode `0700`).
 
-**Authorization is not the filesystem mode.** Release builds run peer code-
-signature verification on every accept (`peer_auth::verify`):
+**Authorization is not the filesystem mode.** Release builds run peer code-signature verification on every accept (`peer_auth::verify`):
 
-1. Prefer `LOCAL_PEERTOKEN` (audit token) — binds to the live connecting process.
-2. Fall back to `LOCAL_PEERPID`.
-3. `SecCodeCopyGuestWithAttributes` → `SecCodeCheckValidity` with
+1. Strictly require `LOCAL_PEERTOKEN` (kernel audit token) — binds to the live connecting process and eliminates `LOCAL_PEERPID` reuse races.
+2. `SecCodeCopyGuestWithAttributes` → `SecCodeCheckValidity` with
    strict dynamic-validation (without the static-only nested-code flag) and
    `identifier "…" and anchor apple generic and certificate leaf[subject.OU] = "TEAM"`.
-4. Allow-list: `com.arcboxlabs.desktop{,.dev}{,.daemon,.cli}`.
+3. Allow-list: `com.arcboxlabs.desktop{,.dev}{,.daemon,.cli}`.
 
 Debug builds skip signature checks so ad-hoc local binaries can talk to a
 manually started helper. **Never** ship a release helper with auth disabled.
@@ -74,10 +71,10 @@ Each accepted connection retains its kernel UID, matched signing identifier, and
 
 | Mutation | Create / replace | Delete |
 |----------|------------------|--------|
-| `cli_link` / `cli_unlink` | Target must be a **regular file** under `<ArcBox bundle>.app/Contents/MacOS/xbin/` (`/Applications` or `/Users`); existing `/usr/local/bin` entry replaced only if ArcBox-owned symlink | Only ArcBox-owned symlink |
-| `socket_link` / `socket_unlink` | Target must parse as `SocketTarget` (`~/.arcbox` / `~/.arcbox-dev`); replace only ArcBox-owned symlink | Only ArcBox-owned symlink; never real sockets |
+| `cli_link` / `cli_unlink` | Target must be a **regular file** (no intermediate or leaf symlinks) under `<ArcBox bundle>.app/Contents/MacOS/xbin/` (`/Applications` or `/Users`), verified in release builds with `SecStaticCodeCheckValidity` (Team ID `422ACSY6Y5`) and post-check inode pinning; existing `/usr/local/bin` entry replaced only if ArcBox-owned symlink | Only ArcBox-owned symlink |
+| `socket_link` / `socket_unlink` | Target must parse as `SocketTarget` (`~/.arcbox` / `~/.arcbox-dev`), reside inside `peer.uid()`'s home directory (`getpwuid_r`), and be owned by `peer.uid()`; replace only ArcBox-owned symlink | Only ArcBox-owned symlink; never real sockets |
 | `resolver_lease` | Requires an audit-token-verified daemon profile, immutable startup nonce, increasing revision, and exclusive exact roots; publishes the complete requested set | On partial-publication failure or EOF, removes only files matching this connection's exact instance and revision stamp |
-| `hosts_alias_*` | Fixed `127.0.0.1 ArcBox # managed by arcbox-helper` line only | Lines carrying the marker only |
+| `hosts_alias_*` | Fixed `127.0.0.1 ArcBox # managed by arcbox-helper` line only; serialized by a mutex and written via `arcbox-atomic-file` | Lines carrying the marker only |
 | `ca_install` / `ca_status` / `ca_remove` | Public DER certificate must pass the ArcBox root policy, including verified self-signature, critical DNS/IP constraints, and CA path length zero; stores the System Keychain copy and inspects TLS-server-only Admin trust | Exact certificate DER only; removal requires prior Admin trust revocation and preserves other roots |
 
 The helper never receives a CA private key or a certificate file path. `ca_install` stores the public certificate without changing trust. `ca_status` checks both the System Keychain certificate and the precise Admin trust policy; existing User trust cannot satisfy that check. `ca_remove` refuses deletion until Admin trust is revoked. Trust mutations run in the login user's GUI session through native Security.framework APIs. Desktop invokes the bundled `abctl tls trust` for an explicit HTTPS action or a browser request to an observed managed service. Cancellation returns CLI status 130 and leaves containers running. Certificate renewal invokes `abctl tls rotate`; the daemon publishes the replacement after the CLI completes native trust migration. Correct existing trust skips native mutation. Root helper installation authorization cannot replace CA trust authorization. See [ADR 0006](adr/0006-authorize-local-ca-in-user-session.md) and [ADR 0007](adr/0007-local-https-independent-of-startup.md).

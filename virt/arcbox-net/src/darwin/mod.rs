@@ -39,6 +39,7 @@ pub use splicetcp::{classifier, tcp_bridge};
 #[cfg(feature = "vmnet")]
 pub use arcbox_vmnet::VmnetRelay;
 pub use arcbox_vmnet::{Vmnet, VmnetConfig, VmnetInterfaceInfo, VmnetMode};
+pub use guest_nat::{EgressPolicy, GuestNat, GuestNatOptions};
 pub use nat::DarwinNatNetwork;
 pub use tun::DarwinTun;
 

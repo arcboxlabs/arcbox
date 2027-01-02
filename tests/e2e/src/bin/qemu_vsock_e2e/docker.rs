@@ -383,12 +383,12 @@ fn process_cpu(pid: u32) -> Result<f64> {
         .args(["-o", "cputime=", "-p", &pid.to_string()])
         .output()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut secs = 0.0;
+    let mut secs = 0.0_f64;
     for part in text.trim().split(':') {
-        secs = secs * 60.0
-            + part
-                .parse::<f64>()
-                .with_context(|| format!("ps cputime {text:?}"))?;
+        let value = part
+            .parse::<f64>()
+            .with_context(|| format!("ps cputime {text:?}"))?;
+        secs = secs.mul_add(60.0, value);
     }
     Ok(secs)
 }

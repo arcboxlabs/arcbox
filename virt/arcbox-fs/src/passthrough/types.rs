@@ -1,46 +1,7 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
-
-/// Inode data stored for each known file/directory.
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(super) struct InodeData {
-    /// Path relative to root.
-    pub(super) path: PathBuf,
-    /// Reference count (for FUSE forget).
-    pub(super) refcount: AtomicU64,
-    /// File type from stat mode.
-    pub(super) file_type: FileType,
-    /// Host kernel inode number (`st_ino`) at registration time.
-    ///
-    /// Used by `DaxFsExt::open_inode_for_dax` for TOCTOU detection: after
-    /// opening the file by path we compare the opened fd's `st_ino` against
-    /// this value. A mismatch means the directory entry was swapped (renamed)
-    /// between our path-to-inode resolution and the open call.
-    pub(super) kernel_ino: u64,
-}
-
-impl InodeData {
-    pub(super) fn new(path: PathBuf, file_type: FileType, kernel_ino: u64) -> Self {
-        Self {
-            path,
-            refcount: AtomicU64::new(1),
-            file_type,
-            kernel_ino,
-        }
-    }
-
-    pub(super) fn inc_ref(&self) {
-        self.refcount.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn dec_ref(&self) -> u64 {
-        self.refcount.fetch_sub(1, Ordering::Relaxed)
-    }
-}
 
 /// File type enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +38,6 @@ impl FileType {
         }
     }
 
-    #[allow(dead_code)]
-    fn is_dir(self) -> bool {
-        self == Self::Directory
-    }
-
     /// Converts to dirent type (DT_*).
     #[must_use]
     pub fn to_dirent_type(self) -> u32 {
@@ -102,21 +58,36 @@ impl FileType {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(super) struct HandleData {
-    /// The open file.
-    pub(super) file: File,
+    /// Shared open file allowing concurrent lock-free `pread`/`pwrite`.
+    pub(super) file: Arc<File>,
     /// Inode this handle refers to.
     pub(super) inode: u64,
-    /// Open flags.
+    /// Open flags supplied by the guest.
     pub(super) flags: u32,
+    /// Whether the host fd was opened with `O_APPEND` (without writeback cache).
+    pub(super) host_append: bool,
+    /// Whether the handle permits write operations (`O_WRONLY` or `O_RDWR`).
+    pub(super) writable: bool,
+}
+
+/// Cached directory entry captured via `fstatat(..., AT_SYMLINK_NOFOLLOW)` during `opendir`.
+#[derive(Debug, Clone)]
+pub struct CachedDirEntry {
+    pub name: OsString,
+    pub file_type: FileType,
+    pub stat_attr: crate::fuse::FuseAttr,
+    pub key: super::inode_table::InodeKey,
+    pub rel_path: Option<std::path::PathBuf>,
+    pub fixed_ino: Option<u64>,
 }
 
 /// Handle data for an open directory.
 #[derive(Debug)]
 pub(super) struct DirHandleData {
-    /// Inode this handle refers to.
-    pub(super) inode: u64,
-    /// Cached directory entries.
-    pub(super) entries: Vec<DirEntry>,
+    /// Pinned directory descriptor used for `fsyncdir`.
+    pub(super) dir_file: Arc<File>,
+    /// Cached directory entries with pre-fetched attributes.
+    pub(super) entries: Vec<CachedDirEntry>,
 }
 
 /// A directory entry.

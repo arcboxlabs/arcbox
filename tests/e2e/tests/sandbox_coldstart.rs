@@ -226,6 +226,7 @@ async fn one_template(
                 }),
                 network: Some(NetworkSpec {
                     mode: NetworkMode::Enabled.into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }))
@@ -343,7 +344,10 @@ async fn one_cycle(
                     vcpus: params.vcpus,
                     memory_mib,
                 }),
-                network: Some(NetworkSpec { mode: mode.into() }),
+                network: Some(NetworkSpec {
+                    mode: mode.into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }))
             .await

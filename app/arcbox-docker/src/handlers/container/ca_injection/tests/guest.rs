@@ -24,6 +24,7 @@ use crate::proxy::{
 pub(super) struct Data {
     pub bundle: Vec<u8>,
     pub writes: usize,
+    pub archive_requests: usize,
     pub symlink: Option<String>,
     pub reject_write: bool,
     /// Archive requests still to answer with 500, as dockerd does while
@@ -54,12 +55,19 @@ impl Drop for Guest {
 
 impl Guest {
     pub async fn new(metadata: serde_json::Value) -> Self {
+        let guest = Self::new_with_tls(metadata, true);
+        tokio::task::yield_now().await;
+        guest
+    }
+
+    pub fn new_with_tls(metadata: serde_json::Value, tls_enabled: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let data = Arc::new(Mutex::new(Data {
             bundle: b"original roots\n".to_vec(),
             writes: 0,
+            archive_requests: 0,
             symlink: None,
             reject_write: false,
             busy_archives: 0,
@@ -85,7 +93,7 @@ impl Guest {
             }
         });
         Self {
-            state: state(socket, directory.path()),
+            state: state_with_tls(socket, directory.path(), tls_enabled),
             data,
             _directory: directory,
             task,
@@ -94,11 +102,17 @@ impl Guest {
 }
 
 pub(super) fn state(socket: PathBuf, directory: &Path) -> AppState {
+    state_with_tls(socket, directory, true)
+}
+
+pub(super) fn state_with_tls(socket: PathBuf, directory: &Path, tls_enabled: bool) -> AppState {
+    let mut config = Config {
+        data_dir: directory.into(),
+        ..Config::default()
+    };
+    config.tls.enabled = tls_enabled;
     let runtime = Runtime::with_vm_lifecycle_config(
-        Config {
-            data_dir: directory.into(),
-            ..Config::default()
-        },
+        config,
         VmLifecycleConfig {
             skip_vm_check: true,
             ..VmLifecycleConfig::default()
@@ -106,10 +120,10 @@ pub(super) fn state(socket: PathBuf, directory: &Path) -> AppState {
     )
     .unwrap()
     .with_network_fixture(arcbox_core::runtime::NetworkFixture::default());
-    AppState {
-        runtime: Arc::new(runtime),
-        proxy: Arc::new(ProxyState::new(Arc::new(Connector(socket)))),
-    }
+    AppState::new(
+        Arc::new(runtime),
+        Arc::new(ProxyState::new(Arc::new(Connector(socket)))),
+    )
 }
 
 struct Connector(PathBuf);
@@ -149,6 +163,20 @@ fn respond(request: Request<bytes::Bytes>, data: &Mutex<Data>) -> (Response, Opt
     let mut response = Response::builder().status(200);
     let body = if path == "/_ping" {
         Body::from("OK")
+    } else if path == "/containers/create" {
+        assert_eq!(method, Method::POST);
+        data.operations.push(path);
+        response = response.status(201);
+        Body::from(json!({"Id": data.metadata["Id"], "Warnings": null}).to_string())
+    } else if method == Method::DELETE
+        && matches!(
+            path.as_str(),
+            "/containers/test" | "/containers/canonical-test"
+        )
+    {
+        data.operations.push(path);
+        response = response.status(204);
+        Body::empty()
     } else if path == "/containers/test/json" || path == "/containers/canonical-test/json" {
         if data.oversized_inspect {
             Body::from(vec![b' '; 4 * 1024 * 1024 + 1])
@@ -184,6 +212,7 @@ fn respond(request: Request<bytes::Bytes>, data: &Mutex<Data>) -> (Response, Opt
         Body::empty()
     } else {
         assert!(path == "/containers/test/archive" || path == "/containers/canonical-test/archive");
+        data.archive_requests += 1;
         let target = percent_decode_str(
             query
                 .strip_prefix("path=")

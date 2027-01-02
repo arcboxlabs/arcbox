@@ -766,3 +766,252 @@ fn poll_rx_oob_descriptor_poisons_chain() {
         "nothing may be scattered past the refused descriptor"
     );
 }
+
+#[test]
+fn tx_queue_drops_oversized_chain_without_allocating() {
+    use arcbox_virtio_core::queue::Descriptor;
+    let mut net = VirtioNet::with_loopback();
+    net.activate().unwrap();
+    let q = net.tx_queue.as_mut().unwrap();
+    q.set_descriptor(
+        0,
+        Descriptor {
+            addr: 0,
+            len: (VirtioNet::MAX_TX_CHAIN_BYTES + 1) as u32,
+            flags: 0,
+            next: 0,
+        },
+    )
+    .unwrap();
+    q.add_avail(0).unwrap();
+    let completed = net.process_tx_queue(&[0u8; 64]).unwrap();
+    assert_eq!(completed, vec![(0, 0)]);
+}
+
+#[test]
+fn drain_tx_queue_batches_zero_copy_csum_and_tso_segmented_frames() {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+
+    use arcbox_virtio_core::queue::flags;
+    use arcbox_virtio_core::{DeviceCtx, QueueConfig};
+
+    use crate::config::NetPort;
+
+    let (tx_sock, rx_sock) = UnixDatagram::pair().unwrap();
+    tx_sock.set_nonblocking(true).unwrap();
+    rx_sock.set_nonblocking(true).unwrap();
+    for fd in [tx_sock.as_raw_fd(), rx_sock.as_raw_fd()] {
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let sz: libc::c_int = 1 << 20;
+            // SAFETY: `fd` is live and `sz` is a valid `c_int`.
+            unsafe {
+                libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&raw const sz).cast(), 4);
+            }
+        }
+    }
+
+    let q_size: u16 = 128;
+    let (desc_addr, avail_addr, used_addr) = (0x100usize, 0x1000usize, 0x2000usize);
+    let mut mem = vec![0u8; 0x30000];
+    for i in 0..68u16 {
+        let pkt = 0x4000usize + usize::from(i) * 128;
+        mem[pkt + 12..pkt + 76].fill(i as u8);
+        let d = desc_addr + usize::from(i) * 16;
+        mem[d..d + 8].copy_from_slice(&(pkt as u64).to_le_bytes());
+        mem[d + 8..d + 12].copy_from_slice(&76u32.to_le_bytes());
+        let av = avail_addr + 4 + usize::from(i) * 2;
+        mem[av..av + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    let csum_pkt = 0x9000usize;
+    mem[csum_pkt] = VirtioNetHeader::FLAG_NEEDS_CSUM;
+    mem[csum_pkt + 12..csum_pkt + 44].fill(0xEE);
+    let d68 = desc_addr + 68 * 16;
+    mem[d68..d68 + 8].copy_from_slice(&(csum_pkt as u64).to_le_bytes());
+    mem[d68 + 8..d68 + 12].copy_from_slice(&44u32.to_le_bytes());
+    mem[avail_addr + 4 + 68 * 2..avail_addr + 4 + 68 * 2 + 2].copy_from_slice(&68u16.to_le_bytes());
+
+    let tso_hdr = 0x9200usize;
+    let tso_frame = 0x9400usize;
+    let payload_len = 3500usize; // 1460 + 1460 + 580 = 3 segments
+    mem[tso_hdr + 1] = VirtioNetHeader::GSO_TCPV4 | VirtioNetHeader::GSO_ECN;
+    mem[tso_hdr + 4..tso_hdr + 6].copy_from_slice(&1460u16.to_le_bytes());
+    mem[tso_frame + 12..tso_frame + 14].copy_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+    let ip = tso_frame + 14;
+    mem[ip] = 0x45;
+    mem[ip + 2..ip + 4].copy_from_slice(&((40 + payload_len) as u16).to_be_bytes());
+    mem[ip + 4..ip + 6].copy_from_slice(&0x1000u16.to_be_bytes()); // ID
+    mem[ip + 8] = 64; // TTL
+    mem[ip + 9] = 6; // TCP
+    mem[ip + 12..ip + 16].copy_from_slice(&[10, 0, 2, 2]);
+    mem[ip + 16..ip + 20].copy_from_slice(&[10, 0, 2, 1]);
+    let tcp = ip + 20;
+    mem[tcp + 4..tcp + 8].copy_from_slice(&1000u32.to_be_bytes()); // seq
+    mem[tcp + 12] = 5 << 4; // 20-byte TCP header
+    mem[tcp + 13] = 0x80 | 0x10 | 0x08 | 0x01; // CWR | ACK | PSH | FIN
+    mem[tcp + 20..tcp + 20 + payload_len].fill(0x55);
+
+    let d69 = desc_addr + 69 * 16;
+    let d70 = desc_addr + 70 * 16;
+    mem[d69..d69 + 8].copy_from_slice(&(tso_hdr as u64).to_le_bytes());
+    mem[d69 + 8..d69 + 12].copy_from_slice(&12u32.to_le_bytes());
+    mem[d69 + 12..d69 + 14].copy_from_slice(&flags::NEXT.to_le_bytes());
+    mem[d69 + 14..d69 + 16].copy_from_slice(&70u16.to_le_bytes());
+    mem[d70..d70 + 8].copy_from_slice(&(tso_frame as u64).to_le_bytes());
+    mem[d70 + 8..d70 + 12].copy_from_slice(&((54 + payload_len) as u32).to_le_bytes());
+    mem[avail_addr + 4 + 69 * 2..avail_addr + 4 + 69 * 2 + 2].copy_from_slice(&69u16.to_le_bytes());
+    mem[avail_addr + 2..avail_addr + 4].copy_from_slice(&70u16.to_le_bytes());
+
+    let mut net = VirtioNet::new(NetConfig::default());
+    net.enable_tso_features();
+    net.set_tx_gso_segment_mtu(Some(1500));
+    // SAFETY: `mem` outlives `net` for the duration of this test.
+    net.bind_ctx(DeviceCtx {
+        mem: Arc::new(unsafe {
+            arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0)
+        }),
+        raise_irq: Arc::new(|_| {}),
+    });
+    net.bind_port(NetPort {
+        host_fd: tx_sock.as_raw_fd(),
+    })
+    .unwrap();
+
+    let qcfg = QueueConfig {
+        desc_addr: desc_addr as u64,
+        avail_addr: avail_addr as u64,
+        used_addr: used_addr as u64,
+        size: q_size,
+        ready: true,
+        gpa_base: 0,
+    };
+    assert!(net.drain_tx_queue(&qcfg, |pkt| {
+        pkt[12] = 0x99;
+    }));
+    assert_eq!(
+        u16::from_le_bytes([mem[used_addr + 2], mem[used_addr + 3]]),
+        70
+    );
+
+    let mut rx_frames = Vec::new();
+    let mut buf = [0u8; 2048];
+    while let Ok(n) = rx_sock.recv(&mut buf) {
+        rx_frames.push(buf[..n].to_vec());
+    }
+    // 68 zero-copy + 1 csum + 3 GSO segments = 72 L2 frames, every one <= 1514 bytes!
+    assert_eq!(rx_frames.len(), 72);
+    assert_eq!(rx_frames[0], vec![0u8; 64]);
+    assert_eq!(rx_frames[67], vec![67u8; 64]);
+    assert_eq!(rx_frames[68][0], 0x99, "finalize mutated staged csum frame");
+    assert_eq!(mem[csum_pkt + 12], 0xEE, "guest RAM untouched on csum copy");
+    assert_eq!(rx_frames[69].len(), 1514);
+    assert_eq!(rx_frames[70].len(), 1514);
+    assert_eq!(rx_frames[71].len(), 54 + 580);
+    // CWR only on first segment, FIN|PSH only on last segment, seq advances by 1460.
+    assert_eq!(rx_frames[69][34 + 13], 0x80 | 0x10);
+    assert_eq!(rx_frames[70][34 + 13], 0x10);
+    assert_eq!(rx_frames[71][34 + 13], 0x10 | 0x08 | 0x01);
+    assert_eq!(
+        u32::from_be_bytes(rx_frames[70][38..42].try_into().unwrap()),
+        2460
+    );
+    assert_eq!(
+        u32::from_be_bytes(rx_frames[71][38..42].try_into().unwrap()),
+        3920
+    );
+}
+
+#[test]
+fn drain_tx_queue_finalizes_checksum_on_unsegmented_gso_fallback() {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+
+    use arcbox_virtio_core::{DeviceCtx, QueueConfig};
+
+    use crate::NetPort;
+
+    let (tx_sock, rx_sock) = UnixDatagram::pair().unwrap();
+    tx_sock.set_nonblocking(true).unwrap();
+    rx_sock.set_nonblocking(true).unwrap();
+    for fd in [tx_sock.as_raw_fd(), rx_sock.as_raw_fd()] {
+        let sz: libc::c_int = 256 * 1024;
+        // SAFETY: `fd` is open and `sz` is a valid `c_int` option value.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const sz).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const sz).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    let mut mem = vec![0u8; 0x8000];
+    let desc_addr = 0x100usize;
+    let avail_addr = 0x400usize;
+    let used_addr = 0x800usize;
+    let pkt_addr = 0x1000usize;
+    let frame_len = 1600usize; // > 14 + 1500 so `needs_gso_split` is true
+    let total_len = VirtioNetHeader::SIZE + frame_len;
+
+    mem[pkt_addr] = VirtioNetHeader::FLAG_NEEDS_CSUM;
+    mem[pkt_addr + 1] = VirtioNetHeader::GSO_TCPV4;
+    mem[pkt_addr + 4..pkt_addr + 6].copy_from_slice(&1460u16.to_le_bytes());
+    // VLAN EtherType (0x8100) makes `segment_super_frame` decline and take the fallback path.
+    mem[pkt_addr + VirtioNetHeader::SIZE + 12..pkt_addr + VirtioNetHeader::SIZE + 14]
+        .copy_from_slice(&0x8100u16.to_be_bytes());
+    mem[pkt_addr + VirtioNetHeader::SIZE + 14..pkt_addr + total_len].fill(0x42);
+
+    mem[desc_addr..desc_addr + 8].copy_from_slice(&(pkt_addr as u64).to_le_bytes());
+    mem[desc_addr + 8..desc_addr + 12].copy_from_slice(&(total_len as u32).to_le_bytes());
+    mem[avail_addr + 2..avail_addr + 4].copy_from_slice(&1u16.to_le_bytes());
+    mem[avail_addr + 4..avail_addr + 6].copy_from_slice(&0u16.to_le_bytes());
+
+    let mut net = VirtioNet::new(NetConfig::default());
+    net.enable_tso_features();
+    net.set_tx_gso_segment_mtu(Some(1500));
+    // SAFETY: `mem` outlives `net` for the duration of this test.
+    net.bind_ctx(DeviceCtx {
+        mem: Arc::new(unsafe {
+            arcbox_virtio_core::GuestMemWriter::new(mem.as_mut_ptr(), mem.len(), 0)
+        }),
+        raise_irq: Arc::new(|_| {}),
+    });
+    net.bind_port(NetPort {
+        host_fd: tx_sock.as_raw_fd(),
+    })
+    .unwrap();
+
+    let qcfg = QueueConfig {
+        desc_addr: desc_addr as u64,
+        avail_addr: avail_addr as u64,
+        used_addr: used_addr as u64,
+        size: 8,
+        ready: true,
+        gpa_base: 0,
+    };
+    let finalize_calls = std::cell::Cell::new(0usize);
+    assert!(net.drain_tx_queue(&qcfg, |pkt| {
+        finalize_calls.set(finalize_calls.get() + 1);
+        pkt[VirtioNetHeader::SIZE] = 0x77;
+    }));
+    assert_eq!(finalize_calls.get(), 1);
+
+    let mut buf = vec![0u8; 2048];
+    let n = rx_sock.recv(&mut buf).unwrap();
+    assert_eq!(n, frame_len);
+    assert_eq!(buf[0], 0x77, "fallback frame must carry finalized bytes");
+    assert_eq!(
+        mem[pkt_addr + VirtioNetHeader::SIZE],
+        0,
+        "guest RAM untouched"
+    );
+}

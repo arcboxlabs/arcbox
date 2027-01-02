@@ -28,6 +28,8 @@ mod machine_identity;
 // The containerd config the agent writes at runtime. Gated like
 // `live_exports` so its tests run on a host build too.
 #[cfg(any(target_os = "linux", test))]
+mod container_ca;
+#[cfg(any(target_os = "linux", test))]
 mod containerd_config;
 #[cfg(any(target_os = "linux", test))]
 mod live_exports;
@@ -45,14 +47,13 @@ mod supervisor;
 #[cfg(target_os = "linux")]
 mod memory_pressure;
 
+// Consumed by the Linux agent's ReclaimMemory handler; unit-tested via lib.rs.
+#[cfg(target_os = "linux")]
+mod memory_reclaim;
+
 // Same arrangement for the WatchStats handler's /proc parsers.
 #[cfg(target_os = "linux")]
 mod stats;
-
-// Same arrangement for the LoadBalancer Service listing the host forwards
-// ports from.
-#[cfg(target_os = "linux")]
-mod kubernetes_services;
 
 // Same arrangement for the ext4 metadata-volume migration state machine
 // (pure std::fs; the mount syscalls live in agent/linux/metadata_volume.rs).
@@ -102,6 +103,81 @@ mod publish_mirror;
 const AGENT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Number of rotated `agent.log.N` files to retain (matches the daemon).
 const AGENT_LOG_MAX_FILES: usize = 5;
+/// Default `EnvFilter` when `RUST_LOG` is unset.
+const DEFAULT_LOG_FILTER: &str = "arcbox_agent=info,arcbox_computer_runtime=info";
+
+/// Attempts to open the size-rotating `agent.log` under `<arcbox_root>/log/agent.log`.
+///
+/// Returns `Err` without panicking when `arcbox_root` is absent (`ENOENT`) or
+/// mounted read-only (`EROFS` / `EACCES`, e.g. `<data_dir>/share/agent` on
+/// `DistroMachine` and `StorageRecovery` guests, even if `log/` already exists).
+fn try_open_rotating_log(
+    arcbox_root: &std::path::Path,
+) -> std::io::Result<arcbox_logging::SizeRotatingWriter> {
+    if !arcbox_root.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} is not mounted", arcbox_root.display()),
+        ));
+    }
+    let log_dir = arcbox_root.join(arcbox_constants::paths::guest::LOG);
+    std::fs::create_dir_all(&log_dir)?;
+    arcbox_logging::SizeRotatingWriter::try_new(
+        log_dir.join(arcbox_constants::paths::host::AGENT_LOG),
+        AGENT_LOG_MAX_BYTES,
+        AGENT_LOG_MAX_FILES,
+    )
+}
+
+/// Initializes guest tracing: writes to `/arcbox/log/agent.log` when writable,
+/// and always mirrors to `/dev/hvc1` (or `stderr` when `/dev/hvc1` is absent).
+/// Falls back cleanly to console-only logging when `/arcbox` is read-only or unmounted.
+fn init_agent_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let console_writer: Box<dyn std::io::Write + Send> =
+        match std::fs::OpenOptions::new().write(true).open("/dev/hvc1") {
+            Ok(f) => Box::new(f),
+            Err(_) => Box::new(std::io::stderr()),
+        };
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
+    let arcbox_root = std::path::Path::new(arcbox_constants::paths::guest::MOUNT);
+
+    match try_open_rotating_log(arcbox_root) {
+        Ok(file_appender) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(std::sync::Mutex::new(console_writer)),
+                )
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_writer(non_blocking),
+                )
+                .init();
+            Some(guard)
+        }
+        Err(err) => {
+            if arcbox_root.exists() {
+                eprintln!(
+                    "arcbox-agent: /arcbox log unavailable ({err}); falling back to serial console"
+                );
+            }
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(std::sync::Mutex::new(console_writer)),
+                )
+                .init();
+            None
+        }
+    }
+}
 
 /// Startup mode selected from the process arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,80 +237,10 @@ async fn main() -> Result<()> {
     let is_pid1 = std::process::id() == 1;
 
     // Initialize logging early so init_system() has tracing output.
-    // Write to /arcbox/log/agent.log (VirtioFS, visible from host as
-    // ~/.arcbox/log/agent.log) and to the VM console (hvc1 if available,
-    // falling back to stderr which goes to hvc0).
-    let log_dir = format!("/arcbox/{}", arcbox_constants::paths::guest::LOG);
-    let console_writer: Box<dyn std::io::Write + Send> =
-        match std::fs::OpenOptions::new().write(true).open("/dev/hvc1") {
-            Ok(f) => Box::new(f),
-            Err(_) => Box::new(std::io::stderr()),
-        };
-    let _log_guard = if std::path::Path::new("/arcbox").exists() {
-        match std::fs::create_dir_all(&log_dir) {
-            Ok(()) => {
-                // Size-based rotation (10 MiB x 5) reusing the daemon's writer:
-                // keeps the active file named `agent.log` (so `abctl logs
-                // --component agent` still finds it) while bounding growth.
-                let log_path = std::path::Path::new(&log_dir).join("agent.log");
-                let file_appender = arcbox_logging::SizeRotatingWriter::new(
-                    log_path,
-                    AGENT_LOG_MAX_BYTES,
-                    AGENT_LOG_MAX_FILES,
-                );
-                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-                tracing_subscriber::registry()
-                    .with(
-                        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(
-                            |_| "arcbox_agent=info,arcbox_computer_runtime=info".into(),
-                        ),
-                    )
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .with_ansi(false)
-                            .with_writer(std::sync::Mutex::new(console_writer)),
-                    )
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .with_target(true)
-                            .with_writer(non_blocking),
-                    )
-                    .init();
-                Some(guard)
-            }
-            Err(e) => {
-                // VirtioFS log dir not writable — fall back to console only.
-                eprintln!("arcbox-agent: failed to create {log_dir}: {e}, falling back to console");
-                tracing_subscriber::registry()
-                    .with(
-                        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(
-                            |_| "arcbox_agent=info,arcbox_computer_runtime=info".into(),
-                        ),
-                    )
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .with_ansi(false)
-                            .with_writer(std::sync::Mutex::new(console_writer)),
-                    )
-                    .init();
-                None
-            }
-        }
-    } else {
-        // No VirtioFS mount — console only (development / testing).
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "arcbox_agent=info,arcbox_computer_runtime=info".into()),
-            )
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .with_writer(std::sync::Mutex::new(console_writer)),
-            )
-            .init();
-        None
-    };
+    // On SystemVm `/arcbox` is writable (`share/system`), while on DistroMachine
+    // and StorageRecovery `/arcbox` is read-only (`share/agent`) and falls back
+    // automatically to `/dev/hvc1` (or stderr) without panicking.
+    let _log_guard = init_agent_logging();
 
     if mode == Mode::StorageRecovery {
         init::init_recovery_system();
@@ -291,6 +297,12 @@ async fn main() -> Result<()> {
         return agent::run(guest, services).await;
     }
 
+    // Under BusyBox init, `arcbox-agent init` ran in a short-lived rcS child,
+    // so this long-running `serve` process inherited PID 1's kernel-default
+    // RLIMIT_NOFILE (1024:4096). Raise it before starting services or spawning
+    // containerd and dockerd so BuildKit RUN steps inherit 1048576.
+    init::raise_fd_limits();
+
     let cmdline = std::fs::read_to_string("/proc/cmdline")
         .context("reading the System VM kernel command line")?;
     let domain = arcbox_constants::dns::Domain::from_kernel_cmdline(&cmdline)
@@ -302,7 +314,10 @@ async fn main() -> Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
 
     // Start the guest DNS server (0.0.0.0:53).
-    let dns = std::sync::Arc::new(dns_server::GuestDnsServer::new(domain, cancel.clone())?);
+    let dns_server = dns_server::GuestDnsServer::new(domain, cancel.clone())?;
+    #[cfg(target_os = "linux")]
+    let dns_server = dns_server.with_sandbox_cidr(&config::load().runtime.network.cidr);
+    let dns = std::sync::Arc::new(dns_server);
     let dns_handle = {
         let dns = Arc::clone(&dns);
         tokio::spawn(async move {
@@ -442,5 +457,45 @@ mod tests {
         assert!(validate_guest_mode(Mode::StorageRecovery, Guest::SystemVm).is_err());
         assert!(validate_guest_mode(Mode::Serve, Guest::StorageRecovery).is_err());
         assert!(validate_guest_mode(Mode::Init, Guest::StorageRecovery).is_err());
+    }
+
+    #[test]
+    fn rotating_log_falls_back_cleanly_when_missing_or_read_only() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("unmounted-arcbox");
+        assert_eq!(
+            super::try_open_rotating_log(&missing).err().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let writable = dir.path().join("share-system");
+        std::fs::create_dir(&writable).unwrap();
+        let mut writer = super::try_open_rotating_log(&writable).unwrap();
+        writer.write_all(b"ready\n").unwrap();
+        writer.flush().unwrap();
+        assert!(writable.join("log/agent.log").is_file());
+
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_root = dir.path().join("share-agent-no-log");
+            std::fs::create_dir(&ro_root).unwrap();
+            std::fs::set_permissions(&ro_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let err = super::try_open_rotating_log(&ro_root).err().unwrap();
+            std::fs::set_permissions(&ro_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            let ro_existing_log = dir.path().join("share-agent-with-log");
+            let log_sub = ro_existing_log.join("log");
+            std::fs::create_dir_all(&log_sub).unwrap();
+            std::fs::set_permissions(&log_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let err = super::try_open_rotating_log(&ro_existing_log)
+                .err()
+                .unwrap();
+            std::fs::set_permissions(&log_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
     }
 }

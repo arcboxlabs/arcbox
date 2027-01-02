@@ -16,6 +16,7 @@ use std::sync::{
 };
 
 use arcbox_fakeip::proxy_detect::ProxyEnvironment;
+pub use arcbox_proxy::{EgressAction, EgressPolicy};
 use tokio::sync::oneshot;
 
 /// An IPv4 or IPv6 flow and the metadata needed to select egress.
@@ -119,14 +120,16 @@ pub trait FlowObserver: Send + Sync {
     fn on_flow_close(&self, key: FlowKey, up_bytes: u64, down_bytes: u64);
 }
 
-/// Default egress policy reproducing the TCP bridge's historical inline behavior.
+/// Default egress policy reproducing the TCP bridge's historical inline behavior,
+/// enforced under an [`EgressPolicy`] (defaults to [`EgressPolicy::Permissive`]).
 ///
 /// Resolves a system-proxy CONNECT/SOCKS5 target (or direct), translates the
-/// gateway IP to loopback, and dials with a connect timeout.
+/// gateway IP to loopback when permitted, and dials with a connect timeout.
 pub struct DefaultEgress {
     gateway_ip: Ipv4Addr,
     proxy_env: Option<ProxyEnvironment>,
     connect_timeout_secs: u64,
+    policy: EgressPolicy,
 }
 
 impl DefaultEgress {
@@ -135,11 +138,37 @@ impl DefaultEgress {
         proxy_env: Option<ProxyEnvironment>,
         connect_timeout_secs: u64,
     ) -> Self {
+        Self::with_policy(
+            gateway_ip,
+            proxy_env,
+            connect_timeout_secs,
+            EgressPolicy::Permissive,
+        )
+    }
+
+    pub fn with_policy(
+        gateway_ip: Ipv4Addr,
+        proxy_env: Option<ProxyEnvironment>,
+        connect_timeout_secs: u64,
+        policy: EgressPolicy,
+    ) -> Self {
         Self {
             gateway_ip,
             proxy_env,
             connect_timeout_secs,
+            policy,
         }
+    }
+
+    #[must_use]
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &EgressPolicy {
+        &self.policy
     }
 
     /// Determines whether to connect via a proxy tunnel for the given destination.
@@ -210,28 +239,61 @@ impl DefaultEgress {
 
 impl EgressResolver for DefaultEgress {
     fn resolve(&self, flow: FlowMeta) -> oneshot::Receiver<EgressOutcome> {
+        let reject_now = || {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(EgressOutcome::Reject);
+            rx
+        };
+
+        let EgressAction::Allow { target_ip } =
+            self.policy
+                .evaluate_ip(flow.dst_ip, Some(flow.dst_port), self.gateway_ip)
+        else {
+            return reject_now();
+        };
+
+        if flow.dst_ip != IpAddr::V4(self.gateway_ip)
+            && let Some(ref domain) = flow.domain
+            && self
+                .policy
+                .check_proxy_target(domain, flow.dst_port, self.gateway_ip)
+                .is_err()
+        {
+            return reject_now();
+        }
+
         let proxy_target =
             self.resolve_proxy_target(flow.dst_ip, flow.dst_port, flow.domain.as_deref());
-        // Direct connect target. Gateway IP → loopback for host.docker.internal.
-        let target_ip = if flow.dst_ip == IpAddr::V4(self.gateway_ip) {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        } else {
-            flow.dst_ip
-        };
+        if let Some((_, ref host, port, _)) = proxy_target
+            && self
+                .policy
+                .check_proxy_target(host, port, self.gateway_ip)
+                .is_err()
+        {
+            return reject_now();
+        }
+
         let connect_addr = SocketAddr::new(target_ip, flow.dst_port);
         let timeout_secs = self.connect_timeout_secs;
+        let policy = self.policy.clone();
+        let gateway_ip = self.gateway_ip;
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let connect = async {
                 match proxy_target {
                     // SOCKS5 (preferred): the proxy resolves the hostname.
                     Some((authority, host, port, "socks5")) => {
-                        arcbox_proxy::socks5::connect_via_socks5(&authority, &host, port).await
+                        arcbox_proxy::socks5::connect_via_socks5_with_policy(
+                            &authority, &host, port, &policy, gateway_ip,
+                        )
+                        .await
                     }
                     // HTTP CONNECT (https/http system proxy).
                     Some((authority, host, port, _)) => {
-                        arcbox_proxy::http_connect::connect_via_http_proxy(&authority, &host, port)
-                            .await
+                        arcbox_proxy::http_connect::connect_via_http_proxy_with_policy(
+                            &authority, &host, port, &policy, gateway_ip,
+                        )
+                        .await
                     }
                     // No proxy configured / bypassed → direct.
                     None => tokio::net::TcpStream::connect(connect_addr).await,
@@ -416,64 +478,146 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_ip_families_and_ipv4_gateway_exchange_bytes() {
+    async fn permissive_blocks_direct_loopback_and_rewrites_ipv4_gateway() {
         use std::net::Ipv6Addr;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let gateway = Ipv4Addr::new(10, 0, 0, 1);
-        for (listen_ip, target_ip) in [
-            (
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-            ),
-            (
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ),
-            (IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(gateway)),
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let mk = |dst_ip, dst_port, domain| FlowMeta {
+            src_ip: src,
+            src_port: 40000,
+            dst_ip,
+            dst_port,
+            domain,
+        };
+        let resolver = DefaultEgress::new(gateway, None, 2);
+        for blocked in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            "::ffff:127.0.0.1".parse().unwrap(),
         ] {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                let listener = tokio::net::TcpListener::bind(SocketAddr::new(listen_ip, 0))
-                    .await
-                    .unwrap();
-                let address = listener.local_addr().unwrap();
-                let trap = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-                trap.set_nonblocking(true).unwrap();
-                let proxy = (target_ip == IpAddr::V4(gateway)).then(|| {
-                    let mut proxy = env(false, false, true);
-                    proxy.socks_proxy.as_mut().unwrap().port = trap.local_addr().unwrap().port();
-                    proxy
-                });
-                let resolver = DefaultEgress::new(gateway, proxy, 2);
-                let flow = FlowMeta {
-                    src_ip: listen_ip,
-                    src_port: 40000,
-                    dst_ip: target_ip,
-                    dst_port: address.port(),
-                    domain: None,
-                };
-                let EgressOutcome::Connect(EgressConn::Tcp(mut client)) =
-                    resolver.resolve(flow).await.unwrap()
-                else {
-                    panic!("direct egress must connect");
-                };
-                let (mut server, _) = listener.accept().await.unwrap();
-                assert_eq!(client.peer_addr().unwrap(), address);
-                client.write_all(b"request").await.unwrap();
-                let mut request = [0; 7];
-                server.read_exact(&mut request).await.unwrap();
-                assert_eq!(&request, b"request");
-                server.write_all(b"reply").await.unwrap();
-                let mut reply = [0; 5];
-                client.read_exact(&mut reply).await.unwrap();
-                assert_eq!(&reply, b"reply");
-                assert_eq!(
-                    trap.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-            })
-            .await
-            .expect("egress must complete within five seconds");
+            assert!(
+                matches!(
+                    resolver.resolve(mk(blocked, 80, None)).await.unwrap(),
+                    EgressOutcome::Reject
+                ),
+                "Permissive must block direct {blocked}"
+            );
         }
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let trap = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            trap.set_nonblocking(true).unwrap();
+            let mut proxy = env(false, false, true);
+            proxy.socks_proxy.as_mut().unwrap().port = trap.local_addr().unwrap().port();
+            let resolver = DefaultEgress::new(gateway, Some(proxy), 2);
+            let flow = mk(
+                IpAddr::V4(gateway),
+                address.port(),
+                Some("host.docker.internal".into()),
+            );
+            let EgressOutcome::Connect(EgressConn::Tcp(mut client)) =
+                resolver.resolve(flow).await.unwrap()
+            else {
+                panic!("gateway egress must connect to host loopback");
+            };
+            let (mut server, _) = listener.accept().await.unwrap();
+            assert_eq!(client.peer_addr().unwrap(), address);
+            client.write_all(b"request").await.unwrap();
+            let mut request = [0; 7];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"request");
+            server.write_all(b"reply").await.unwrap();
+            let mut reply = [0; 5];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"reply");
+            assert_eq!(
+                trap.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        })
+        .await
+        .expect("egress must complete within five seconds");
+    }
+
+    #[tokio::test]
+    async fn sandbox_restricted_and_disabled_enforce_host_ports_and_ssrf() {
+        let gw = Ipv4Addr::new(10, 0, 2, 1);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mk = |dst: &str, p, dom: Option<&str>| FlowMeta {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+            src_port: 41000,
+            dst_ip: dst.parse().unwrap(),
+            dst_port: p,
+            domain: dom.map(str::to_owned),
+        };
+        let strict = DefaultEgress::with_policy(
+            gw,
+            Some(env(false, false, true)),
+            2,
+            EgressPolicy::sandbox_restricted(),
+        );
+        for (dst, dom) in [
+            ("10.0.2.1", None),
+            ("192.168.1.20", None),
+            ("100.64.1.2", None),
+            ("169.254.169.254", None),
+            ("::ffff:10.0.2.1", None),
+            ("64:ff9b::c0a8:0101", None),
+            ("198.18.0.10", Some("printer.local")),
+            ("198.18.0.11", Some("host.docker.internal")),
+            ("198.18.0.12", Some("api.arcbox.local")),
+        ] {
+            let out = strict.resolve(mk(dst, port, dom)).await.unwrap();
+            assert!(matches!(out, EgressOutcome::Reject), "{dst}");
+        }
+
+        let by_port = DefaultEgress::with_policy(
+            gw,
+            Some(env(false, false, true)),
+            2,
+            EgressPolicy::sandbox_restricted().with_allow_host_ports([port]),
+        );
+        for embedded_gw in ["::ffff:10.0.2.1", "64:ff9b::0a00:0201"] {
+            let out = by_port.resolve(mk(embedded_gw, port, None)).await.unwrap();
+            assert!(matches!(out, EgressOutcome::Reject), "{embedded_gw}");
+        }
+        for shorthand in ["127.1", "0177.0.0.1", "2130706433", "0x7f000001"] {
+            let out = by_port
+                .resolve(mk("198.18.0.20", port, Some(shorthand)))
+                .await
+                .unwrap();
+            assert!(matches!(out, EgressOutcome::Reject), "{shorthand}");
+        }
+        let bad = mk(
+            "10.0.2.1",
+            port.wrapping_add(1),
+            Some("host.docker.internal"),
+        );
+        assert!(matches!(
+            by_port.resolve(bad).await.unwrap(),
+            EgressOutcome::Reject
+        ));
+        let ok = mk("10.0.2.1", port, Some("host.docker.internal"));
+        assert!(matches!(
+            by_port.resolve(ok).await.unwrap(),
+            EgressOutcome::Connect(_)
+        ));
+        let _ = listener.accept().await.unwrap();
+
+        let off = DefaultEgress::with_policy(gw, None, 2, EgressPolicy::Disabled);
+        assert!(matches!(
+            off.resolve(mk("1.1.1.1", 443, None)).await.unwrap(),
+            EgressOutcome::Reject
+        ));
     }
 }

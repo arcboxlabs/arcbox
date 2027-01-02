@@ -1,27 +1,27 @@
-//! The listeners behind a machine export: the NFS server on loopback and
-//! the bridge-NIC relay that admits the host and nobody else.
+//! Direct bridge-NIC NFSv3 listener for a distro machine's root export.
 //!
-//! `nfs3_server` accepts whoever connects to its listener and performs no
-//! authentication, while every VM and container on the vmnet bridge can
-//! reach a machine's bridge address. The server therefore binds loopback
-//! only, and the relay in front of it — the one socket on the bridge NIC —
-//! compares each peer against the addresses the host named in the request
-//! before copying bytes. The hop costs one loopback round trip per RPC.
+//! `nfs3_server` performs no RPC-level authentication of its own. Binding
+//! `127.0.0.1` would let any unprivileged local account inside the distro VM
+//! mount the root export and overwrite `/etc/shadow`, while binding the bridge
+//! NIC without netfilter rules would expose it to sibling VMs on `vmnet`.
+//!
+//! The listener therefore binds `<bridge_ip>:0` directly and installs top-of-
+//! `INPUT` `iptables` rules (`firewall`) admitting only the host's bridge IPv4
+//! peer(s) on `<bridge_if>` and dropping every other local or remote packet to
+//! that port before accepting connections.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nfs3_server::tcp::{NFSTcp as _, NFSTcpListener};
-use tokio::io::copy_bidirectional_with_sizes;
-use tokio::net::{TcpListener, TcpStream};
 
 use super::ExportConfig;
+use super::firewall::{ExportFirewallGuard, MACHINE_IPTABLES, host_ipv4_peers};
 use super::vfs::MachineRoot;
 
-/// Relay buffer per direction: a full NFS read or write payload.
-const RELAY_BUFFER: usize = 1024 * 1024;
+static ACTIVE_FIREWALL: OnceLock<Arc<ExportFirewallGuard>> = OnceLock::new();
 
 /// Where the host mounts the export from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,55 +30,54 @@ pub struct Endpoint {
     pub port: u16,
 }
 
-/// Starts serving `root` to the peers in `config` and returns the endpoint
-/// on `bridge`. Both listeners live for the rest of the agent's life, like
-/// the machine they export.
-pub async fn serve(root: PathBuf, bridge: Ipv4Addr, config: ExportConfig) -> io::Result<Endpoint> {
+/// Starts serving `root` directly on `bridge:0` and restricts `INPUT` on
+/// `bridge_if` + `port` to the host's IPv4 addresses in `config`.
+pub async fn serve(
+    root: PathBuf,
+    bridge_if: &str,
+    bridge: Ipv4Addr,
+    config: ExportConfig,
+) -> io::Result<Endpoint> {
+    let host_peers = host_ipv4_peers(&config.client_addresses)?;
     let fs = MachineRoot::new(root, config.ids);
+    let nfs = NFSTcpListener::bind(&format!("{bridge}:0"), fs.clone()).await?;
+    let port = nfs.get_listen_port();
+
+    // Install INPUT rules before spawning accept/retire tasks; if firewall
+    // setup fails, `nfs` drops immediately without serving a single request.
+    let guard = Arc::new(ExportFirewallGuard::install(
+        MACHINE_IPTABLES,
+        bridge_if,
+        bridge,
+        port,
+        &host_peers,
+    )?);
+    let _ = ACTIVE_FIREWALL.set(Arc::clone(&guard));
+
     tokio::spawn(fs.retire_sidecars_forever());
-    let nfs = NFSTcpListener::bind("127.0.0.1:0", fs).await?;
-    let nfs_port = nfs.get_listen_port();
     tokio::spawn(async move {
+        let _firewall = guard;
         if let Err(e) = nfs.handle_forever().await {
             tracing::error!(error = %e, "machine export: NFS server stopped accepting");
         }
     });
 
-    let relay = TcpListener::bind(SocketAddr::from((bridge, 0))).await?;
-    let port = relay.local_addr()?.port();
-    tracing::info!(%bridge, port, nfs_port, peers = ?config.client_addresses, "machine export listening");
-    tokio::spawn(admit(relay, nfs_port, config.client_addresses.into()));
+    tracing::info!(
+        interface = bridge_if,
+        %bridge,
+        port,
+        peers = ?host_peers,
+        "machine export listening directly on bridge NIC with host-only INPUT firewall"
+    );
     Ok(Endpoint {
         address: bridge,
         port,
     })
 }
 
-async fn admit(relay: TcpListener, nfs_port: u16, allowed: Arc<[IpAddr]>) {
-    loop {
-        let (client, peer) = match relay.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                tracing::warn!(error = %e, "machine export: accept failed");
-                continue;
-            }
-        };
-        if !allowed.contains(&peer.ip()) {
-            tracing::warn!(%peer, "machine export: refused a peer that is not the host");
-            continue;
-        }
-        tokio::spawn(async move {
-            if let Err(e) = relay_connection(client, nfs_port).await {
-                tracing::debug!(%peer, error = %e, "machine export: connection ended");
-            }
-        });
+/// Remove the active export's `INPUT` firewall rules during graceful shutdown.
+pub fn cleanup_firewall() {
+    if let Some(guard) = ACTIVE_FIREWALL.get() {
+        guard.remove_now();
     }
-}
-
-async fn relay_connection(mut client: TcpStream, nfs_port: u16) -> io::Result<()> {
-    let _ = client.set_nodelay(true);
-    let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, nfs_port)).await?;
-    let _ = server.set_nodelay(true);
-    copy_bidirectional_with_sizes(&mut client, &mut server, RELAY_BUFFER, RELAY_BUFFER).await?;
-    Ok(())
 }

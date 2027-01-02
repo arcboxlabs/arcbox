@@ -50,6 +50,8 @@ pub struct NetRxWorkerContext {
     pub completion: IoCompletion,
     /// VM shutdown flag.
     pub running: Arc<AtomicBool>,
+    /// Whether >1500-byte TCPv4 frames carry partial checksums requiring GSO headers.
+    pub stamp_gso: bool,
 }
 
 /// Flushes a batch: republishes `avail_event` (EVENT_IDX only) and fires
@@ -172,7 +174,8 @@ pub fn net_rx_worker_loop(ctx: NetRxWorkerContext) {
                 }
 
                 let frame = &frame_buf[..n as usize];
-                if let Some(notify) = arcbox_net_inject::queue::inject_one_frame(&mut queue, frame)
+                if let Some(notify) =
+                    arcbox_net_inject::queue::inject_one_frame(&mut queue, frame, ctx.stamp_gso)
                 {
                     fire |= notify;
                     pending_frames += 1;

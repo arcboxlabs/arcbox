@@ -6,24 +6,71 @@
 //! resolve. The SOCKS5 equivalent lives in [`crate::socks5`].
 
 use std::io;
+use std::time::Duration;
 
+use arcbox_fakeip::dns_log::is_valid_rfc1123_hostname;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// Maximum wall-clock time allowed for the HTTP CONNECT proxy handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Establishes a TCP tunnel via an HTTP CONNECT proxy (RFC 7231 §4.3.6).
 ///
 /// The returned `TcpStream` is an end-to-end tunnel — all subsequent reads
 /// and writes go directly to the target host through the proxy.
 ///
-/// Pass a hostname or an unbracketed IP address in `host`. IPv6 targets use a
-/// bracketed authority in the request line and the `Host` header.
+/// Pass a valid RFC 1123 hostname (`<= 253` bytes) or an unbracketed IP address
+/// in `host`. IPv6 targets use a bracketed authority in the request line and
+/// the `Host` header. The entire connect + CONNECT exchange is bounded by
+/// [`HANDSHAKE_TIMEOUT`] (10 seconds).
 pub async fn connect_via_http_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+    connect_via_http_proxy_with_timeout(proxy, host, port, HANDSHAKE_TIMEOUT).await
+}
+
+/// Establishes an HTTP CONNECT tunnel after enforcing [`crate::EgressPolicy`] SSRF rules.
+pub async fn connect_via_http_proxy_with_policy(
+    proxy: &str,
+    host: &str,
+    port: u16,
+    policy: &crate::EgressPolicy,
+    gateway_ip: std::net::Ipv4Addr,
+) -> io::Result<TcpStream> {
+    policy.check_proxy_target(host, port, gateway_ip)?;
+    connect_via_http_proxy(proxy, host, port).await
+}
+
+async fn connect_via_http_proxy_with_timeout(
+    proxy: &str,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let authority = format_connect_authority(host, port)?;
+    tokio::time::timeout(timeout, http_connect_handshake(proxy, &authority))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP CONNECT proxy handshake timed out",
+            )
+        })?
+}
+
+fn format_connect_authority(host: &str, port: u16) -> io::Result<String> {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => Ok(std::net::SocketAddr::new(ip, port).to_string()),
+        Err(_) if is_valid_rfc1123_hostname(host) => Ok(format!("{host}:{port}")),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("HTTP CONNECT: invalid RFC 1123 target host {host:?}"),
+        )),
+    }
+}
+
+async fn http_connect_handshake(proxy: &str, authority: &str) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect(proxy).await?;
 
-    let authority = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
-        Err(_) => format!("{host}:{port}"),
-    };
     let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
 
@@ -163,5 +210,37 @@ mod tests {
         assert_eq!(&payload, b"hello");
         tunnel.write_all(b"world").await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_smuggling_and_times_out_stalled_proxy() {
+        assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        for bad in [
+            "evil.com:443 HTTP/1.1\r\nX-Smuggled: 1",
+            "bad host.example",
+            "-bad.example",
+            &"a".repeat(254),
+        ] {
+            let err = connect_via_http_proxy("127.0.0.1:1", bad, 443)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stalled = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = connect_via_http_proxy_with_timeout(
+            &addr.to_string(),
+            "example.com",
+            443,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

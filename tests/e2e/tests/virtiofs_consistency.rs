@@ -11,10 +11,14 @@
 //! round-trip integrity, permission preservation, and concurrent metadata
 //! operations from both sides.
 //!
-//! **How the share is reached.** The daemon shares its `--data-dir` with the
-//! guest under the `arcbox` tag, mounted at `/arcbox`. So host
-//! `<data_dir>/<name>` is guest `/arcbox/<name>`, and a container sees it via
-//! `-v /arcbox/<name>:/mnt` — the same path `bench_virtiofs` uses.
+//! **How the share is reached.** Under V-02 role-tiered sharing, the daemon
+//! mounts `<data_dir>/share/system/` at `/arcbox` for guest control-plane
+//! artifacts and `arcbox-docker` blocks ordinary container bind mounts into
+//! `/arcbox` or `<data_dir>`. Host `/Users`, `/private/tmp`, and
+//! `/private/var/folders` remain shared into the System VM via VirtioFS (with
+//! macOS `/tmp` and `/var` symlinks resolved to `/private/...`), so this
+//! scenario allocates an isolated host scratch `TempDir` outside `<data_dir>`
+//! and bind-mounts `<host_dir>:/mnt` — the same path `bench_virtiofs` uses.
 //!
 //! **Assertions run guest-side where possible.** Piping a payload back
 //! through `docker_output` would compare against stdout that also carries
@@ -26,14 +30,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use arcbox_constants::paths::share_system_dir;
 use arcbox_e2e::docker::{docker_output, ensure_image};
 use arcbox_e2e::scenario::run_vz_scenario;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Share subdirectory used by this scenario, under both `<data_dir>` on the
-/// host and `/arcbox` in the guest.
-const SHARE_SUBDIR: &str = "fsconsistency";
 /// Distinctive head/tail sentinels — a truncated or offset read cannot
 /// reproduce both.
 const HEAD: &str = "ARCBOX-HEAD-7f3a";
@@ -57,36 +59,79 @@ const CONCURRENT_EACH: usize = 10;
 #[test]
 #[ignore = "boots a VZ System VM through a real daemon; run on the e2e runner"]
 fn virtiofs_host_guest_consistency() -> Result<()> {
-    run_vz_scenario("virtiofs_consistency", |daemon, data_dir, metrics| {
+    let share_dir = tempfile::Builder::new()
+        .prefix("arcbox-virtiofs-consistency-")
+        .tempdir()
+        .context("creating isolated VirtioFS scratch directory")?;
+    let host_dir = share_dir.path().to_path_buf();
+
+    let result = run_vz_scenario("virtiofs_consistency", |daemon, data_dir, metrics| {
         metrics.time("daemon_ready", || daemon.wait_ready_blocking(READY_TIMEOUT))?;
         let image =
             std::env::var("ARCBOX_E2E_IMAGE").unwrap_or_else(|_| "alpine:latest".to_owned());
         metrics.time("image_pull", || ensure_image(data_dir, &image))?;
 
-        let host_dir = data_dir.join(SHARE_SUBDIR);
-        std::fs::create_dir_all(&host_dir)
-            .with_context(|| format!("creating {}", host_dir.display()))?;
+        forbidden_share_mounts_rejected(data_dir, &image)?;
 
-        metrics.time("host_to_guest", || host_write_guest_read(data_dir, &image))?;
-        metrics.time("guest_to_host", || guest_write_host_read(data_dir, &image))?;
-        metrics.time("permissions", || permissions_round_trip(data_dir, &image))?;
+        metrics.time("host_to_guest", || {
+            host_write_guest_read(data_dir, &host_dir, &image)
+        })?;
+        metrics.time("guest_to_host", || {
+            guest_write_host_read(data_dir, &host_dir, &image)
+        })?;
+        metrics.time("permissions", || {
+            permissions_round_trip(data_dir, &host_dir, &image)
+        })?;
         metrics.time("concurrent_metadata", || {
-            concurrent_metadata(data_dir, &image)
+            concurrent_metadata(data_dir, &host_dir, &image)
         })?;
         Ok(())
-    })
+    });
+
+    if result.is_err() || arcbox_e2e::env_flag("KEEP_TEST_DIR") {
+        let kept = share_dir.keep();
+        tracing::warn!(path = %kept.display(), "preserving VirtioFS scratch directory");
+    }
+    result
 }
 
-/// Guest mount argument for the scenario's share subdirectory.
-fn mount_arg() -> String {
-    format!("/arcbox/{SHARE_SUBDIR}:/mnt")
+/// Bind-mount argument mapping `host_dir` onto `/mnt` in the container.
+fn mount_arg(host_dir: &Path) -> String {
+    format!("{}:/mnt", host_dir.display())
+}
+
+/// Verifies that ordinary containers cannot bind-mount `/arcbox` or `<data_dir>/share/system`.
+fn forbidden_share_mounts_rejected(data_dir: &Path, image: &str) -> Result<()> {
+    let system_share = share_system_dir(data_dir);
+    for forbidden in ["/arcbox".to_owned(), system_share.display().to_string()] {
+        let mount = format!("{forbidden}:/mnt");
+        if docker_output(
+            data_dir,
+            &["run", "--rm", "-v", &mount, image, "true"],
+            DOCKER_TIMEOUT,
+        )
+        .is_ok()
+        {
+            bail!("container bind mount of protected path {forbidden} unexpectedly succeeded");
+        }
+    }
+    Ok(())
 }
 
 /// Runs `sh -c <script>` in a throwaway container with the share mounted.
-fn guest_sh(data_dir: &Path, image: &str, script: &str) -> Result<String> {
+fn guest_sh(data_dir: &Path, host_dir: &Path, image: &str, script: &str) -> Result<String> {
     docker_output(
         data_dir,
-        &["run", "--rm", "-v", &mount_arg(), image, "sh", "-c", script],
+        &[
+            "run",
+            "--rm",
+            "-v",
+            &mount_arg(host_dir),
+            image,
+            "sh",
+            "-c",
+            script,
+        ],
         DOCKER_TIMEOUT,
     )
 }
@@ -132,9 +177,9 @@ fn payload_is_whole_chunks_and_sentinel_bracketed() {
 }
 
 /// Host writes, guest reads back identical content.
-fn host_write_guest_read(data_dir: &Path, image: &str) -> Result<()> {
+fn host_write_guest_read(data_dir: &Path, host_dir: &Path, image: &str) -> Result<()> {
     let body = payload();
-    let path = data_dir.join(SHARE_SUBDIR).join("h2g.bin");
+    let path = host_dir.join("h2g.bin");
     std::fs::write(&path, &body).with_context(|| format!("writing {}", path.display()))?;
 
     // Length and both sentinels are checked in the guest; only the verdict
@@ -150,7 +195,7 @@ fn host_write_guest_read(data_dir: &Path, image: &str) -> Result<()> {
         head_len = HEAD.len(),
         tail_len = TAIL.len(),
     );
-    let out = guest_sh(data_dir, image, &script)
+    let out = guest_sh(data_dir, host_dir, image, &script)
         .context("guest could not read back the host-written file")?;
     if !out.contains("OK") {
         bail!("guest read mismatch for a host-written file: {out:?}");
@@ -159,7 +204,7 @@ fn host_write_guest_read(data_dir: &Path, image: &str) -> Result<()> {
 }
 
 /// Guest writes, host reads back identical content.
-fn guest_write_host_read(data_dir: &Path, image: &str) -> Result<()> {
+fn guest_write_host_read(data_dir: &Path, host_dir: &Path, image: &str) -> Result<()> {
     let body = payload();
     // Same constants as `payload()`, so the two constructions cannot drift.
     let script = format!(
@@ -170,12 +215,13 @@ fn guest_write_host_read(data_dir: &Path, image: &str) -> Result<()> {
          printf '%s' '{TAIL}' >> /mnt/g2h.bin; \
          echo OK"
     );
-    let out = guest_sh(data_dir, image, &script).context("guest could not write to the share")?;
+    let out = guest_sh(data_dir, host_dir, image, &script)
+        .context("guest could not write to the share")?;
     if !out.contains("OK") {
         bail!("guest write reported failure: {out:?}");
     }
 
-    let path = data_dir.join(SHARE_SUBDIR).join("g2h.bin");
+    let path = host_dir.join("g2h.bin");
     let read = std::fs::read_to_string(&path)
         .with_context(|| format!("host reading guest-written {}", path.display()))?;
     if read.len() != body.len() {
@@ -192,15 +238,15 @@ fn guest_write_host_read(data_dir: &Path, image: &str) -> Result<()> {
 }
 
 /// Mode bits survive the boundary in both directions.
-fn permissions_round_trip(data_dir: &Path, image: &str) -> Result<()> {
+fn permissions_round_trip(data_dir: &Path, host_dir: &Path, image: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     // Host → guest.
-    let host_set = data_dir.join(SHARE_SUBDIR).join("hostmode");
+    let host_set = host_dir.join("hostmode");
     std::fs::write(&host_set, b"m")?;
     std::fs::set_permissions(&host_set, std::fs::Permissions::from_mode(0o750))
         .with_context(|| format!("chmod {}", host_set.display()))?;
-    let seen = guest_sh(data_dir, image, "stat -c %a /mnt/hostmode")
+    let seen = guest_sh(data_dir, host_dir, image, "stat -c %a /mnt/hostmode")
         .context("guest could not stat a host-chmodded file")?;
     if !seen.trim().contains("750") {
         bail!("guest saw mode {seen:?} for a file the host set to 750");
@@ -209,11 +255,12 @@ fn permissions_round_trip(data_dir: &Path, image: &str) -> Result<()> {
     // Guest → host.
     guest_sh(
         data_dir,
+        host_dir,
         image,
         "set -e; echo m > /mnt/guestmode; chmod 705 /mnt/guestmode; echo OK",
     )
     .context("guest could not chmod on the share")?;
-    let host_view = std::fs::metadata(data_dir.join(SHARE_SUBDIR).join("guestmode"))
+    let host_view = std::fs::metadata(host_dir.join("guestmode"))
         .context("host stat of a guest-chmodded file")?;
     let mode = host_view.permissions().mode() & 0o777;
     if mode != 0o705 {
@@ -227,8 +274,8 @@ fn permissions_round_trip(data_dir: &Path, image: &str) -> Result<()> {
 /// Each side owns a disjoint name range, so this measures cross-boundary
 /// visibility and cache coherence rather than racing two writers on one
 /// target (whose outcome would be legitimately undefined).
-fn concurrent_metadata(data_dir: &Path, image: &str) -> Result<()> {
-    let dir = data_dir.join(SHARE_SUBDIR).join("concurrent");
+fn concurrent_metadata(data_dir: &Path, host_dir: &Path, image: &str) -> Result<()> {
+    let dir = host_dir.join("concurrent");
     std::fs::create_dir_all(&dir)?;
 
     // Guest creates its range while the host creates its own.
@@ -236,6 +283,7 @@ fn concurrent_metadata(data_dir: &Path, image: &str) -> Result<()> {
         let handle = scope.spawn(|| {
             guest_sh(
                 data_dir,
+                host_dir,
                 image,
                 &format!(
                     "set -e; i=0; while [ $i -lt {CONCURRENT_EACH} ]; do \
@@ -257,8 +305,13 @@ fn concurrent_metadata(data_dir: &Path, image: &str) -> Result<()> {
     }
 
     // Both ranges must be visible from both sides.
-    let listing = guest_sh(data_dir, image, "ls /mnt/concurrent | sort | tr '\\n' ' '")
-        .context("guest listing after concurrent mkdir")?;
+    let listing = guest_sh(
+        data_dir,
+        host_dir,
+        image,
+        "ls /mnt/concurrent | sort | tr '\\n' ' '",
+    )
+    .context("guest listing after concurrent mkdir")?;
     for i in 0..CONCURRENT_EACH {
         for name in [format!("g{i}"), format!("h{i}")] {
             if !listing.contains(&name) {
@@ -273,6 +326,7 @@ fn concurrent_metadata(data_dir: &Path, image: &str) -> Result<()> {
     // Each side removes its own range; the other must observe the removal.
     guest_sh(
         data_dir,
+        host_dir,
         image,
         &format!(
             "set -e; i=0; while [ $i -lt {CONCURRENT_EACH} ]; do \
@@ -288,7 +342,7 @@ fn concurrent_metadata(data_dir: &Path, image: &str) -> Result<()> {
         }
     }
 
-    let after = guest_sh(data_dir, image, "ls -A /mnt/concurrent | wc -l")
+    let after = guest_sh(data_dir, host_dir, image, "ls -A /mnt/concurrent | wc -l")
         .context("guest listing after concurrent rmdir")?;
     if !after.trim().starts_with('0') {
         bail!("guest still sees entries under concurrent/ after both sides cleaned up: {after:?}");

@@ -35,6 +35,7 @@ use super::kubernetes::{
     handle_delete_kubernetes, handle_kubernetes_kubeconfig, handle_kubernetes_load_balancers,
     handle_kubernetes_status, handle_start_kubernetes, handle_stop_kubernetes,
 };
+use super::memory_reclaim::handle_reclaim_memory;
 use super::runtime::{handle_ensure_runtime, handle_runtime_status};
 use super::sandbox::handle_sandbox_message;
 use super::system_info::handle_get_system_info;
@@ -96,6 +97,25 @@ where
             );
         }
 
+        if !super::vsock::is_host_cid(peer_cid) {
+            tracing::warn!(
+                trace_id = %trace_id,
+                peer_cid,
+                request = ?msg_type,
+                "rejected non-host control-plane RPC request"
+            );
+            write_response(
+                &mut stream,
+                &RpcResponse::Error(ErrorResponse::new(
+                    403,
+                    "agent control plane requires the host",
+                )),
+                &trace_id,
+            )
+            .await?;
+            continue;
+        }
+
         if guest == Guest::StorageRecovery && !allowed_in_recovery(msg_type) {
             write_response(
                 &mut stream,
@@ -111,24 +131,9 @@ where
 
         if matches!(
             msg_type,
-            crate::rpc::MessageType::ReconcileHttpsAccessRequest
-                | crate::rpc::MessageType::ReconcileGuestTrustRequest
-        ) && peer_cid != tokio_vsock::VMADDR_CID_HOST
-        {
-            write_response(
-                &mut stream,
-                &RpcResponse::Error(ErrorResponse::new(403, "HTTPS control requires the host")),
-                &trace_id,
-            )
-            .await?;
-            continue;
-        }
-
-        if matches!(
-            msg_type,
             crate::rpc::MessageType::OpenMachineWebRequest
                 | crate::rpc::MessageType::ReplaceMachineWebRequest
-        ) && (guest != Guest::DistroMachine || peer_cid != tokio_vsock::VMADDR_CID_HOST)
+        ) && guest != Guest::DistroMachine
         {
             write_response(
                 &mut stream,
@@ -361,17 +366,30 @@ async fn handle_request(
             RequestResult::Single(handle_kubernetes_load_balancers(req).await)
         }
         RpcRequest::Shutdown(req) => RequestResult::Single(handle_shutdown(req, guest)),
+        #[cfg(test)]
         RpcRequest::MmapReadFile(req) => RequestResult::Single(handle_mmap_read_file(req)),
         RpcRequest::DiskTrim(_) => RequestResult::Single(handle_disk_trim(guest).await),
+        RpcRequest::ReclaimMemory(req) => {
+            RequestResult::Single(handle_reclaim_memory(req, guest).await)
+        }
         RpcRequest::StorageCheck(_) => unreachable!("storage check owns the connection"),
         RpcRequest::ContainerFsPaths(req) => {
             RequestResult::Single(handle_container_fs_paths(req).await)
         }
         RpcRequest::ImageFsPaths(req) => RequestResult::Single(handle_image_fs_paths(req).await),
+        RpcRequest::InjectContainerCa(req) => RequestResult::Single(if guest == Guest::SystemVm {
+            crate::container_ca::inject(req).await
+        } else {
+            RpcResponse::Error(ErrorResponse::new(
+                403,
+                "container CA injection requires the System VM",
+            ))
+        }),
         RpcRequest::EnsureNfsExport(_) => RequestResult::Single(handle_ensure_nfs_export().await),
         RpcRequest::EnsureMachineExport(req) => RequestResult::Single(
             super::machine_export::handle_ensure_machine_export(req, guest).await,
         ),
+        #[cfg(test)]
         RpcRequest::KillAgent => RequestResult::Single(handle_kill_agent()),
         RpcRequest::WatchReadiness(_) => unreachable!("watch readiness is streaming"),
         RpcRequest::WatchMemoryPressure(_) => {
@@ -414,6 +432,7 @@ fn handle_shutdown(req: arcbox_connect::v1::ShutdownRequest, guest: Guest) -> Rp
 /// hv_e2e supervision harness to prove crash recovery without panicking the
 /// kernel. Acks first, then exits after a brief delay so the response frame
 /// flushes over vsock (mirrors [`handle_shutdown`]).
+#[cfg(test)]
 fn handle_kill_agent() -> RpcResponse {
     tracing::warn!("KillAgent requested by host (test-only); exiting for busybox-init respawn");
     std::thread::spawn(|| {
@@ -504,13 +523,27 @@ async fn handle_ensure_nfs_export() -> RpcResponse {
     }
 }
 
-/// Sets CLOCK_REALTIME from the given timestamp (seconds since UNIX epoch).
+/// Sets CLOCK_REALTIME from the given timestamp (seconds since UNIX epoch)
+/// when the guest wall clock differs by more than the 1-second resolution of
+/// `timestamp_secs`.
 ///
-/// Idempotent — safe to call more than once. Returns `true` if the clock
-/// was set successfully.
+/// Skipping no-op calls within `<= 1` second avoids stepping `CLOCK_REALTIME`
+/// backwards by sub-second amounts and triggering kernel-wide `clock_was_set`
+/// cross-CPU IPIs on every connection's `PingRequest` handshake, while still
+/// synchronizing immediately on boot (ABX-416) and after host sleep/wake.
 pub(super) fn sync_clock_from_host(timestamp_secs: i64) -> bool {
     if timestamp_secs <= 0 {
         return false;
+    }
+    let mut cur = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `cur` points to a valid initialized timespec on the stack.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut cur) } == 0
+        && crate::agent::clock_within_host_tolerance(cur.tv_sec, timestamp_secs)
+    {
+        return true;
     }
     let ts = libc::timespec {
         tv_sec: timestamp_secs,
@@ -540,6 +573,7 @@ pub(super) fn sync_clock_from_host(timestamp_secs: i64) -> bool {
 /// Page-alignment: `mmap` requires page-aligned offsets, so we round
 /// `offset` down to the nearest page and slice the returned bytes to
 /// compensate. This matches how real userspace code uses `mmap`.
+#[cfg(test)]
 fn handle_mmap_read_file(req: arcbox_connect::v1::MmapReadFileRequest) -> RpcResponse {
     use std::os::unix::io::AsRawFd;
 
@@ -695,6 +729,7 @@ mod recovery_tests {
             MessageType::MachineExecRequest,
             MessageType::DebugExecRequest,
             MessageType::DiskTrimRequest,
+            MessageType::ReclaimMemoryRequest,
             MessageType::SandboxCreateRequest,
             MessageType::EnsureNfsExportRequest,
         ] {
@@ -1086,5 +1121,55 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn sync_clock_from_host_rejects_nonpositive_and_skips_current_epoch_without_cap_sys_time() {
+        assert!(!sync_clock_from_host(0));
+        assert!(!sync_clock_from_host(-1));
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .cast_signed();
+        // Within the 1s resolution band, `sync_clock_from_host` must return
+        // `true` via `clock_gettime` without invoking privileged `clock_settime`.
+        assert!(sync_clock_from_host(now));
+    }
+
+    #[tokio::test]
+    async fn non_host_cid_is_rejected_across_all_privileged_control_rpcs() {
+        use crate::rpc::MessageType;
+
+        for cid in [0_u32, tokio_vsock::VMADDR_CID_LOCAL, 3, u32::MAX] {
+            for guest in [Guest::SystemVm, Guest::DistroMachine] {
+                let (mut client, server) = tokio::io::duplex(4096);
+                let task = tokio::spawn(async move {
+                    handle_connection(server, guest, &crate::agent::Services::default(), cid).await
+                });
+                for kind in [
+                    MessageType::PingRequest,
+                    MessageType::MachineExecRequest,
+                    MessageType::DebugExecRequest,
+                    MessageType::MachineTcpConnectRequest,
+                    MessageType::SandboxCreateRequest,
+                    MessageType::KubernetesStartRequest,
+                    MessageType::KubernetesKubeconfigRequest,
+                    MessageType::ShutdownRequest,
+                    MessageType::EnsureMachineExportRequest,
+                ] {
+                    write_message(&mut client, kind, "cid-gate", &[])
+                        .await
+                        .unwrap();
+                    let (resp_kind, trace, payload) = read_message(&mut client).await.unwrap();
+                    assert_eq!(resp_kind, MessageType::Error);
+                    assert_eq!(trace, "cid-gate");
+                    assert_eq!(ErrorResponse::decode(&payload).unwrap().code, 403);
+                }
+                drop(client);
+                task.await.unwrap().unwrap();
+            }
+        }
     }
 }

@@ -24,7 +24,10 @@ mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use host_network::NetworkFixture;
-pub use host_network::{ContainerChange, ContainerNetwork, HostMutationLease, HostNetworkSnapshot};
+pub use host_network::{
+    ContainerChange, ContainerNetwork, HostMutationLease, HostNetworkSnapshot, SnapshotCommit,
+    SnapshotCommitSummary,
+};
 #[cfg(target_os = "macos")]
 pub use machine_settings::MachineResources;
 pub use progress::InitProgress;
@@ -39,7 +42,8 @@ use crate::migration::MigrationManager;
 use arcbox_connect::v1::{
     ContainerFsPathsResponse, EnsureMachineExportRequest, EnsureMachineExportResponse,
     ImageFsPathsResponse, KubernetesDeleteResponse, KubernetesKubeconfigResponse,
-    KubernetesStartResponse, KubernetesStatusResponse, KubernetesStopResponse, ServiceStatus,
+    KubernetesStartResponse, KubernetesStatusResponse, KubernetesStopResponse,
+    ReclaimMemoryRequest, ReclaimMemoryResponse, ServiceStatus,
 };
 use arcbox_dns::{NamePattern, claims::Claim, container::ContainerMetadata, registry::Registry};
 use arcbox_engine::event::EventBus;
@@ -177,6 +181,19 @@ type InboundRulesMap =
 /// Per-machine inbound listener managers, keyed by machine name.
 #[cfg(target_os = "macos")]
 type InboundListenerMap = Arc<TokioRwLock<HashMap<String, InboundListenerSlot>>>;
+
+#[cfg(target_os = "macos")]
+enum InboundSyncMode<'a> {
+    /// Strict callers (sandbox expose, direct start, Kubernetes LB) fail when
+    /// bindings were requested and zero listeners are live afterwards.
+    Strict,
+    /// Snapshot reconciliation isolates per-binding bind failures into `backoff`
+    /// and skips bindings that are still cooling down.
+    Reconcile {
+        backoff: &'a mut host_network::BindBackoffTracker,
+        now: tokio::time::Instant,
+    },
+}
 
 struct KubernetesHostEndpoint {
     port: u16,
@@ -685,12 +702,11 @@ impl Runtime {
         }
         let binary = crate::qemu::binary(&self.config).await?;
         tracing::info!(binary = %binary.display(), "System VM boots on QEMU");
+        let run_dir = self.config.qemu_run_dir();
+        initialization::ensure_private_runtime_dir(&run_dir)?;
         self.machine_manager
             .vm_manager()
-            .set_qemu_host(arcbox_vmm::QemuHost {
-                binary,
-                run_dir: self.config.qemu_run_dir(),
-            })?;
+            .set_qemu_host(arcbox_vmm::QemuHost { binary, run_dir })?;
         Ok(())
     }
 
@@ -757,19 +773,21 @@ impl Runtime {
             "switching System VM backend; restarting the System VM"
         );
 
-        // Stop first — if the VM genuinely cannot be stopped, abort rather than
-        // record a new backend the still-running VM is not actually on.
-        // `shutdown` is a no-op when not running and force-stops as a fallback,
-        // so it only errors when the VM truly could not be torn down.
-        lifecycle.shutdown().await?;
-        // Record the new backend. The persisted machine (if it exists yet) is
-        // updated so the choice survives a restart; the lifecycle's own backend
-        // governs the recreate that `ensure_ready` triggers via drift detection.
-        if self.machine_manager.exists(&machine_name) {
-            self.machine_manager.set_backend(&machine_name, backend)?;
-        }
-        lifecycle.set_backend(backend);
-        lifecycle.ensure_ready().await?;
+        // Stop, record the new backend on both the persisted machine and the
+        // lifecycle manager, and reboot inside one serialized lifecycle actor
+        // turn so a concurrent `ensure_ready` caller cannot boot the old
+        // backend between shutdown and reconfiguration.
+        let machine_manager = Arc::clone(&self.machine_manager);
+        let lifecycle_for_reconfigure = Arc::clone(lifecycle);
+        lifecycle
+            .reconfigure_and_restart(move || {
+                if machine_manager.exists(&machine_name) {
+                    machine_manager.set_backend(&machine_name, backend)?;
+                }
+                lifecycle_for_reconfigure.set_backend(backend);
+                Ok(())
+            })
+            .await?;
 
         tracing::info!(backend = backend.as_str(), "System VM backend switched");
         Ok(())
@@ -802,6 +820,16 @@ impl Runtime {
     /// ([`Self::effective_system_vm_backend`]) and `InvalidState` when the
     /// restart needs a QEMU that is not configured.
     pub async fn resize_system_vm(&self, cpus: u32, memory_mb: u64) -> Result<SystemVmResources> {
+        self.resize_system_vm_in(&crate::config::writable_user_config_path(), cpus, memory_mb)
+            .await
+    }
+
+    pub(super) async fn resize_system_vm_in(
+        &self,
+        path: &std::path::Path,
+        cpus: u32,
+        memory_mb: u64,
+    ) -> Result<SystemVmResources> {
         let _operation = self
             .storage_recovery
             .operation
@@ -824,8 +852,7 @@ impl Runtime {
 
         // Persist first: a limit the daemon applied but forgot on restart
         // would be worse than one it refused to apply.
-        let path = crate::config::writable_user_config_path();
-        crate::config::persist::set_vm_resources(&path, cpus, memory_mb)?;
+        crate::config::persist::set_vm_resources(path, cpus, memory_mb)?;
 
         let lifecycle = &self.vm_lifecycle;
         tracing::info!(
@@ -836,12 +863,16 @@ impl Runtime {
             config = %path.display(),
             "resizing the System VM; restarting it"
         );
-        // Stop, then change the desired size, then boot: the boot's drift
-        // check sees a persisted machine that no longer matches and
-        // recreates it with the new size.
-        lifecycle.shutdown().await?;
-        lifecycle.set_resources(cpus, memory_mb);
-        lifecycle.ensure_ready().await?;
+        // Stop, change the desired size, and reboot inside one serialized
+        // lifecycle actor turn so concurrent `ensure_ready` callers cannot
+        // preemptively boot the old size.
+        let lifecycle_for_reconfigure = Arc::clone(lifecycle);
+        lifecycle
+            .reconfigure_and_restart(move || {
+                lifecycle_for_reconfigure.set_resources(cpus, memory_mb);
+                Ok(())
+            })
+            .await?;
         tracing::info!(cpus, memory_mb, "System VM resized");
         Ok(self.system_vm_resources())
     }
@@ -868,6 +899,13 @@ impl Runtime {
     #[must_use]
     pub fn subscribe_system_vm_state(&self) -> watch::Receiver<VmLifecycleState> {
         self.vm_lifecycle.subscribe_state()
+    }
+
+    /// Returns the number of host-side active operations currently holding the
+    /// System VM out of idle.
+    #[must_use]
+    pub fn system_vm_active_ops(&self) -> usize {
+        self.vm_lifecycle.active_ops()
     }
 
     /// Re-syncs the System VM's wall clock from the host.
@@ -923,6 +961,22 @@ impl Runtime {
         self.ensure_storage_writes_available(machine_name)?;
         Arc::clone(&self.machine_manager)
             .trim_disk(machine_name.to_owned())
+            .await
+            .map_err(CoreError::from)
+    }
+
+    /// Requests clean guest file page-cache reclamation on a running machine.
+    ///
+    /// # Errors
+    /// Returns an error if the machine is not running, its agent is
+    /// unreachable, or the agent returns an error frame.
+    pub async fn reclaim_machine_memory(
+        &self,
+        machine_name: &str,
+        request: ReclaimMemoryRequest,
+    ) -> Result<ReclaimMemoryResponse> {
+        Arc::clone(&self.machine_manager)
+            .reclaim_memory(machine_name.to_owned(), request)
             .await
             .map_err(CoreError::from)
     }
@@ -1479,11 +1533,9 @@ impl Runtime {
     }
 
     #[cfg(target_os = "macos")]
-    async fn start_port_forwarding_with_incarnation(
+    async fn adopt_machine_inbound_manager(
         &self,
         machine_name: &str,
-        container_id: &str,
-        bindings: &[(String, u16, u16, String)],
         expected: &VmIncarnation,
     ) -> Result<()> {
         self.adopt_inbound_listener_manager(machine_name, || {
@@ -1497,7 +1549,19 @@ impl Runtime {
                 .take_inbound_listener_manager(machine_name, expected)?
                 .map(|manager| (expected.clone(), manager)))
         })
-        .await?;
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn start_port_forwarding_with_incarnation(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+    ) -> Result<()> {
+        self.adopt_machine_inbound_manager(machine_name, expected)
+            .await?;
         let result = self
             .start_port_forwarding_inbound(machine_name, container_id, bindings, expected)
             .await;
@@ -1513,6 +1577,28 @@ impl Runtime {
     }
 
     #[cfg(target_os = "macos")]
+    async fn reconcile_port_forwarding_with_incarnation(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+        backoff: &mut host_network::BindBackoffTracker,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<host_network::BindKey>> {
+        self.adopt_machine_inbound_manager(machine_name, expected)
+            .await?;
+        self.sync_port_forwarding_inbound(
+            machine_name,
+            container_id,
+            bindings,
+            expected,
+            InboundSyncMode::Reconcile { backoff, now },
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
     async fn start_port_forwarding_inbound(
         &self,
         machine_name: &str,
@@ -1520,6 +1606,26 @@ impl Runtime {
         bindings: &[(String, u16, u16, String)],
         expected: &VmIncarnation,
     ) -> Result<()> {
+        self.sync_port_forwarding_inbound(
+            machine_name,
+            container_id,
+            bindings,
+            expected,
+            InboundSyncMode::Strict,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn sync_port_forwarding_inbound(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+        mut mode: InboundSyncMode<'_>,
+    ) -> Result<Vec<host_network::BindKey>> {
         let unspecified = self.config.docker.default_publish_address();
         let mut planned_rules = Vec::new();
         for (host_ip_str, host_port, container_port, protocol) in bindings {
@@ -1541,6 +1647,18 @@ impl Runtime {
                 planned_rules.push(rule);
             }
         }
+        let desired_keys: Vec<_> = planned_rules
+            .iter()
+            .map(
+                |(host_ip, host_port, container_port, protocol)| host_network::BindKey {
+                    container_id: container_id.to_owned(),
+                    host_ip: *host_ip,
+                    host_port: *host_port,
+                    container_port: *container_port,
+                    protocol: (*protocol).into(),
+                },
+            )
+            .collect();
         {
             let rules = self.inbound_rules.read().await;
             let listeners = self.inbound_listeners.read().await;
@@ -1556,16 +1674,110 @@ impl Runtime {
                             })
                     })
             }) {
-                return Ok(());
+                if let InboundSyncMode::Reconcile { backoff, .. } = &mut mode {
+                    backoff.clear_container(container_id);
+                }
+                return Ok(desired_keys);
             }
         }
-        self.stop_inbound_rules(container_id, Some((machine_name, expected)))
-            .await?;
-        self.with_host_network_incarnation(machine_name, expected, || ())?;
 
-        let mut added_count = 0usize;
+        // Remove only rules that are obsolete, changed destination port, or have
+        // an exited listener task (which would otherwise keep its key in
+        // `InboundListenerManager` and collide with `add_rule`), while preserving
+        // already-healthy unchanged listeners untouched.
+        let stale_rules: Vec<(Ipv4Addr, u16, u16, InboundProtocol)> = {
+            let rules = self.inbound_rules.read().await;
+            let listeners = self.inbound_listeners.read().await;
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            if let Some((machine, installed)) = rules.get(container_id) {
+                if machine != machine_name
+                    || !listeners
+                        .get(machine_name)
+                        .is_some_and(|slot| slot.incarnation == *expected)
+                {
+                    return Err(CoreError::Machine(
+                        "inbound listener incarnation changed".into(),
+                    ));
+                }
+                let slot = &listeners[machine_name];
+                installed
+                    .iter()
+                    .copied()
+                    .filter(|rule @ (ip, host_port, _, protocol)| {
+                        !planned_rules.contains(rule)
+                            || !slot.current.has_rule(*ip, *host_port, *protocol)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let mut freed_ports = Vec::new();
+        for stale @ (ip, host_port, _, protocol) in stale_rules {
+            let mut rules_guard = self.inbound_rules.write().await;
+            let mut listeners_guard = self.inbound_listeners.write().await;
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            let Some(slot) = listeners_guard.get_mut(machine_name) else {
+                return Err(CoreError::Machine(
+                    "inbound listener incarnation changed".into(),
+                ));
+            };
+            if slot.incarnation != *expected {
+                return Err(CoreError::Machine(
+                    "inbound listener incarnation changed".into(),
+                ));
+            }
+            slot.finish_retiring().await;
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            slot.current.remove_rule(ip, host_port, protocol).await;
+            if let Some((_, installed)) = rules_guard.get_mut(container_id) {
+                installed.retain(|rule| rule != &stale);
+                if installed.is_empty() {
+                    rules_guard.remove(container_id);
+                }
+            }
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            freed_ports.push((host_port, protocol.into()));
+        }
+        if let InboundSyncMode::Reconcile { backoff, now } = &mut mode {
+            backoff.reset_ports(&freed_ports, *now);
+        }
+
+        let mut active_count = 0usize;
         let mut bind_errors: Vec<String> = Vec::new();
-        for (host_ip, host_port, container_port, protocol) in planned_rules {
+        for (rule, key) in planned_rules.into_iter().zip(desired_keys.iter().cloned()) {
+            let (host_ip, host_port, container_port, protocol) = rule;
+            {
+                let rules_guard = self.inbound_rules.read().await;
+                let listeners_guard = self.inbound_listeners.read().await;
+                self.with_host_network_incarnation(machine_name, expected, || ())?;
+                let already_live =
+                    rules_guard
+                        .get(container_id)
+                        .is_some_and(|(machine, installed)| {
+                            machine == machine_name
+                                && installed.contains(&rule)
+                                && listeners_guard.get(machine_name).is_some_and(|slot| {
+                                    slot.incarnation == *expected
+                                        && slot.current.has_rule(host_ip, host_port, protocol)
+                                })
+                        });
+                if already_live {
+                    if let InboundSyncMode::Reconcile { backoff, .. } = &mut mode {
+                        backoff.record_success(&key);
+                    }
+                    active_count += 1;
+                    continue;
+                }
+            }
+
+            if let InboundSyncMode::Reconcile { backoff, now } = &mode
+                && backoff.deferred_until(&key, *now).is_some()
+            {
+                continue;
+            }
+
             // Hold the ownership map before the listener map. Once add_rule
             // returns there is no await before recording ownership, so
             // cancellation cannot leave a live listener undiscoverable.
@@ -1584,38 +1796,48 @@ impl Runtime {
             }
             slot.finish_retiring().await;
             self.with_host_network_incarnation(machine_name, expected, || ())?;
-            if let Err(e) = slot
+            match slot
                 .current
                 .add_rule(host_ip, host_port, container_port, protocol)
                 .await
             {
-                self.with_host_network_incarnation(machine_name, expected, || ())?;
-                tracing::warn!(
-                    "Failed to bind inbound port {}:{}:{:?}: {}",
-                    host_ip,
-                    host_port,
-                    protocol,
-                    e,
-                );
-                bind_errors.push(format!("{host_ip}:{host_port}/{protocol:?}: {e}"));
-                continue;
+                Ok(_) => {
+                    let authority = rules_guard
+                        .entry(container_id.to_owned())
+                        .or_insert_with(|| (machine_name.to_owned(), Vec::new()));
+                    debug_assert_eq!(authority.0, machine_name);
+                    authority.1.push(rule);
+                    self.with_host_network_incarnation(machine_name, expected, || ())?;
+                    if let InboundSyncMode::Reconcile { backoff, .. } = &mut mode {
+                        backoff.record_and_log_recovery(&key);
+                    }
+                    active_count += 1;
+                }
+                Err(e) => {
+                    self.with_host_network_incarnation(machine_name, expected, || ())?;
+                    match &mut mode {
+                        InboundSyncMode::Strict => {
+                            tracing::warn!(
+                                "Failed to bind inbound port {}:{}:{:?}: {}",
+                                host_ip,
+                                host_port,
+                                protocol,
+                                e,
+                            );
+                            bind_errors.push(format!("{host_ip}:{host_port}/{protocol:?}: {e}"));
+                        }
+                        InboundSyncMode::Reconcile { backoff, now } => {
+                            backoff.record_and_log_failure(key, &e, *now);
+                        }
+                    }
+                }
             }
-            let authority = rules_guard
-                .entry(container_id.to_owned())
-                .or_insert_with(|| (machine_name.to_owned(), Vec::new()));
-            debug_assert_eq!(authority.0, machine_name);
-            authority
-                .1
-                .push((host_ip, host_port, container_port, protocol));
-            self.with_host_network_incarnation(machine_name, expected, || ())?;
-            added_count += 1;
         }
 
-        // Surface a total bind failure instead of reporting success. A sandbox
-        // expose is a single binding, so a swallowed port conflict would claim
-        // "exposed on localhost" while nothing is actually listening. Docker
-        // multi-port publish stays best-effort as long as one port binds.
-        if added_count == 0 && !bindings.is_empty() {
+        // Surface a total bind failure for strict callers (sandbox expose,
+        // direct container start, Kubernetes LB) instead of reporting success.
+        // Snapshot reconciliation isolates bind errors per binding with backoff.
+        if matches!(mode, InboundSyncMode::Strict) && active_count == 0 && !bindings.is_empty() {
             self.stop_inbound_rules(container_id, Some((machine_name, expected)))
                 .await?;
             return Err(CoreError::Machine(format!(
@@ -1624,7 +1846,113 @@ impl Runtime {
             )));
         }
 
-        Ok(())
+        Ok(desired_keys)
+    }
+
+    /// Non-macOS fallback reconciliation: differentially syncs rules on `PortForwarder`,
+    /// isolating per-binding bind failures into `backoff`.
+    #[cfg(not(target_os = "macos"))]
+    async fn reconcile_port_forwarding_fallback(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+        backoff: &mut host_network::BindBackoffTracker,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<host_network::BindKey>> {
+        let guest_ip = self.guest_ip_for_machine(machine_name);
+        let unspecified = self.config.docker.default_publish_address();
+        let mut desired_rules = Vec::new();
+        let mut desired_keys = Vec::new();
+        for (host_ip_str, host_port, container_port, protocol) in bindings {
+            let Some(host_ip) = resolve_bind_ip(host_ip_str, unspecified) else {
+                tracing::warn!(
+                    "Skipping port forward rule: invalid HostIp '{}' for port {}:{}",
+                    host_ip_str,
+                    host_port,
+                    protocol,
+                );
+                continue;
+            };
+            let host_addr = SocketAddr::V4(SocketAddrV4::new(host_ip, *host_port));
+            let guest_addr = SocketAddr::V4(SocketAddrV4::new(guest_ip, *container_port));
+            let rule = match protocol.to_lowercase().as_str() {
+                "udp" => PortForwardRule::udp(host_addr, guest_addr),
+                _ => PortForwardRule::tcp(host_addr, guest_addr),
+            };
+            if !desired_rules.contains(&rule) {
+                desired_keys.push(host_network::BindKey {
+                    container_id: container_id.to_owned(),
+                    host_ip,
+                    host_port: *host_port,
+                    container_port: *container_port,
+                    protocol: rule.protocol.into(),
+                });
+                desired_rules.push(rule);
+            }
+        }
+
+        let mut forwarders = self.port_forwarders.write().await;
+        self.with_host_network_incarnation(machine_name, expected, || ())?;
+        let before_ports: Vec<(u16, host_network::BindProtocol)> =
+            if let Some(existing) = forwarders.get(container_id) {
+                existing
+                    .bound_ports()
+                    .await
+                    .into_iter()
+                    .map(|(port, proto)| (port, proto.into()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let forwarder = forwarders.entry(container_id.to_owned()).or_default();
+        let key_for = |rule: &PortForwardRule| -> host_network::BindKey {
+            let host_ip = match rule.host_addr {
+                SocketAddr::V4(v4) => *v4.ip(),
+                SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+            };
+            host_network::BindKey {
+                container_id: container_id.to_owned(),
+                host_ip,
+                host_port: rule.host_addr.port(),
+                container_port: rule.guest_addr.port(),
+                protocol: rule.protocol.into(),
+            }
+        };
+        let outcome = forwarder
+            .reconcile_rules(desired_rules, |rule| {
+                backoff.deferred_until(&key_for(rule), now).is_some()
+            })
+            .await;
+        if let Err(error) = self.with_host_network_incarnation(machine_name, expected, || ()) {
+            forwarder.stop().await;
+            forwarders.remove(container_id);
+            return Err(error);
+        }
+        let after_ports: Vec<(u16, host_network::BindProtocol)> = forwarder
+            .bound_ports()
+            .await
+            .into_iter()
+            .map(|(port, proto)| (port, proto.into()))
+            .collect();
+        if forwarder.active_count().await == 0 {
+            forwarders.remove(container_id);
+        }
+        drop(forwarders);
+
+        let freed: Vec<_> = before_ports
+            .into_iter()
+            .filter(|port| !after_ports.contains(port))
+            .collect();
+        backoff.reset_ports(&freed, now);
+        for rule in &outcome.active_rules {
+            backoff.record_and_log_recovery(&key_for(rule));
+        }
+        for (rule, error) in &outcome.failed_rules {
+            backoff.record_and_log_failure(key_for(rule), error, now);
+        }
+        Ok(desired_keys)
     }
 
     /// Non-macOS fallback: use PortForwarder with direct TCP/UDP connect.
@@ -2041,10 +2369,30 @@ impl Runtime {
 
     fn container_dns_claims(&self, container: &ContainerMetadata) -> Vec<Claim> {
         let claims = container.claims(&self.config.network.dns_domain, "container");
-        for warning in claims.warnings {
-            tracing::warn!(container_id = %container.id, %warning, "container DNS claim rejected");
-        }
+        Self::log_container_dns_warnings(container, &claims.warnings);
         claims.claims
+    }
+
+    pub(crate) fn log_container_dns_warnings(container: &ContainerMetadata, warnings: &[String]) {
+        for warning in warnings {
+            // Docker's auto-generated `adjective_surname` names and Kubernetes
+            // pod container names routinely contain underscores, which are not
+            // valid RFC 1123 host labels; demote those to debug while keeping
+            // custom `dev.arcbox.domains` and Compose service errors at warn.
+            if warning.starts_with("container name ") && container.name.contains('_') {
+                tracing::debug!(
+                    container_id = %container.id,
+                    %warning,
+                    "container DNS claim rejected"
+                );
+            } else {
+                tracing::warn!(
+                    container_id = %container.id,
+                    %warning,
+                    "container DNS claim rejected"
+                );
+            }
+        }
     }
 
     /// Registers exact resource names; bare labels also receive the configured domain suffix.

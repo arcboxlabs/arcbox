@@ -20,7 +20,6 @@ mod platform {
     use std::time::Duration;
 
     use arcbox_constants::cmdline::{AGENT_DHCP_ROUTE_PROTO, MACHINE_NAME_KEY};
-    use arcbox_constants::paths::JAILER_CHROOT_BASE;
     use nix::mount::{MsFlags, mount};
     use nix::sys::resource::{Resource, setrlimit};
     use wait_timeout::ChildExt;
@@ -45,13 +44,11 @@ mod platform {
         // Docker Desktop and OrbStack both set 1048576 in their guest VMs.
         raise_fd_limits();
 
-        // Mount host /private for macOS symlink targets (/tmp, /var/folders).
-        // Must come before tmpfs mounts so /private is available as a VirtioFS
-        // target. Guest /tmp and /var remain isolated tmpfs.
-        mount_virtiofs_optional(
-            arcbox_constants::virtiofs::TAG_PRIVATE,
-            arcbox_constants::virtiofs::MOUNT_PRIVATE,
-        );
+        // Decompose host /private into a read-only tmpfs skeleton containing
+        // only /private/tmp (RW), /private/var/folders (RW), and /private/etc
+        // (RO), falling back to legacy TAG_PRIVATE only if none of the split
+        // shares are exported. Must precede guest /tmp and /var tmpfs mounts.
+        mount_private_shares();
 
         // Writable layers on top of read-only EROFS.
         mount_tmpfs("/tmp");
@@ -59,16 +56,11 @@ mod platform {
         mount_tmpfs("/var");
         mount_tmpfs("/etc");
 
-        // The Firecracker jailer mknods a block device for the rootfs
-        // inside its chroot under JAILER_CHROOT_BASE. That requires a
-        // filesystem mounted without `nodev`. Mount only the jailer
-        // subtree as a separate dev-allowing tmpfs to keep the rest of
-        // /var with the default safer flags. The base is the one the
-        // sandbox config names, so the two cannot drift: a jail staged
-        // somewhere this never mounted would fail its `mknod`, and one
-        // mounted where no jail is staged would waste the mount.
-        mkdir_p(JAILER_CHROOT_BASE);
-        mount_tmpfs_dev(JAILER_CHROOT_BASE);
+        // Do NOT mount a separate tmpfs at `JAILER_CHROOT_BASE` (`/var/jail`):
+        // a separate filesystem forces `link_or_copy_for_jailer` to fail with
+        // `EXDEV` and copy every 512 MiB snapshot `mem` file into tmpfs RAM.
+        // Instead, `btrfs::ensure_data_mount` links `JAILER_CHROOT_BASE` to
+        // `SANDBOX_JAIL_DIR` on the dev-allowing `@sandboxes` Btrfs subvolume.
 
         // Populate /etc with files containerd/dockerd expect.
         write_etc_resolv_conf();
@@ -94,6 +86,11 @@ mod platform {
         mount_cgroup2();
         mount_devpts();
         mount_shm();
+
+        // Tune System VM kernel page-cache and dirty-writeback sysctls so
+        // dirty pages flush quickly and dentry/inode slabs do not pin RAM
+        // indefinitely. Best-effort and System VM only (not distro machines).
+        configure_vm_cache_sysctls();
 
         // Virtualization.framework does not expose complete CPU cache topology
         // in sysfs — `size`, `coherency_line_size`, and `number_of_sets` are
@@ -129,37 +126,87 @@ mod platform {
         tracing::info!("PID 1 system initialization complete");
     }
 
-    /// Raises process file descriptor limits so that containerd, dockerd, and
-    /// all containers inherit a sufficiently high ceiling.
+    /// Raises process file descriptor limits so that the agent, `containerd`,
+    /// `dockerd`, BuildKit workers, and containers inherit a high ceiling.
     ///
-    /// Without this, PID 1 inherits the kernel default (soft=1024, hard=4096)
-    /// and containers that need `ulimit -n` > 4096 fail with EINVAL.
-    fn raise_fd_limits() {
+    /// Under BusyBox `init`, `arcbox-agent init` runs as a short-lived child of
+    /// `/etc/init.d/rcS` and exits, while the long-running `arcbox-agent`
+    /// (`serve`) is spawned separately by PID 1 (which still holds the kernel
+    /// default `soft=1024, hard=4096`). Both [`init_system`] and the System VM
+    /// `serve` startup path must therefore call this before spawning children.
+    pub fn raise_fd_limits() {
+        const NR_OPEN_PATH: &str = "/proc/sys/fs/nr_open";
+        let target = crate::docker_config::NOFILE_LIMIT;
+
         // Ensure the kernel ceiling (fs.nr_open) is at least the target.
         // The default is already 1048576, but guard against custom kernels.
-        ensure_sysctl_at_least("/proc/sys/fs/nr_open", crate::docker_config::NOFILE_LIMIT);
+        ensure_sysctl_at_least(NR_OPEN_PATH, target);
+        let nr_open = read_sysctl_u64(NR_OPEN_PATH);
 
-        // Only raise — never lower a previously higher inherited limit.
-        let target = crate::docker_config::NOFILE_LIMIT;
-        match nix::sys::resource::getrlimit(Resource::RLIMIT_NOFILE) {
-            Ok((soft, hard)) if soft >= target && hard >= target => {}
-            _ => {
-                if let Err(e) = setrlimit(Resource::RLIMIT_NOFILE, target, target) {
-                    tracing::warn!(error = %e, "failed to raise RLIMIT_NOFILE");
-                }
+        let current = match nix::sys::resource::getrlimit(Resource::RLIMIT_NOFILE) {
+            Ok(limits) => limits,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to read RLIMIT_NOFILE");
+                return;
+            }
+        };
+
+        let Some((desired_soft, desired_hard)) = super::plan_nofile_limit(current, target, nr_open)
+        else {
+            return;
+        };
+
+        if let Err(e) = setrlimit(Resource::RLIMIT_NOFILE, desired_soft, desired_hard) {
+            // Unprivileged environments (such as non-root test runners lacking
+            // CAP_SYS_RESOURCE) cannot raise the hard ceiling; still lift soft
+            // as far as the inherited hard limit permits.
+            if let Some(fallback_soft) =
+                super::plan_unprivileged_soft_limit(current, target, nr_open)
+            {
+                let _ = setrlimit(Resource::RLIMIT_NOFILE, fallback_soft, current.1);
+            }
+            tracing::warn!(
+                current_soft = current.0,
+                current_hard = current.1,
+                desired_soft,
+                desired_hard,
+                error = %e,
+                "failed to raise RLIMIT_NOFILE"
+            );
+        }
+    }
+
+    pub(super) fn read_sysctl_u64(path: &str) -> Option<u64> {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    }
+
+    /// Writes `target` to a sysctl path only if the current value is lower.
+    fn ensure_sysctl_at_least(path: &str, target: u64) {
+        let current = read_sysctl_u64(path).unwrap_or(0);
+        if current < target {
+            if let Err(e) = fs::write(path, format!("{target}\n")) {
+                tracing::warn!(path, error = %e, "failed to raise sysctl");
             }
         }
     }
 
-    /// Writes `value` to a sysctl path only if the current value is lower.
-    fn ensure_sysctl_at_least(path: &str, target: u64) {
-        let current = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if current < target {
-            if let Err(e) = fs::write(path, format!("{target}\n")) {
-                tracing::warn!(path, error = %e, "failed to raise sysctl");
+    /// Applies gentle System VM memory/writeback sysctls (best-effort).
+    ///
+    /// Faster dirty writeback (`5s` expiry / `1s` wake) turns dirty cache into
+    /// clean reclaimable cache promptly after burst writes, and moderate
+    /// `vfs_cache_pressure=150` favors reclaiming dentry/inode slab caches so
+    /// contiguous `2 MiB` page blocks coalesce more readily.
+    fn configure_vm_cache_sysctls() {
+        for (path, value) in [
+            ("/proc/sys/vm/vfs_cache_pressure", "150\n"),
+            ("/proc/sys/vm/dirty_expire_centisecs", "500\n"),
+            ("/proc/sys/vm/dirty_writeback_centisecs", "100\n"),
+        ] {
+            if let Err(e) = fs::write(path, value) {
+                tracing::debug!(path, error = %e, "failed to apply System VM cache sysctl");
             }
         }
     }
@@ -178,26 +225,6 @@ mod platform {
             None::<&str>,
         ) {
             tracing::warn!(target, error = %e, "failed to mount tmpfs");
-        }
-    }
-
-    /// Like [`mount_tmpfs`] but without `nodev`, allowing device nodes to be
-    /// opened on this filesystem. Used for the Firecracker jailer subtree
-    /// where the jailer mknods a block device for the rootfs inside its
-    /// chroot.
-    fn mount_tmpfs_dev(target: &str) {
-        if crate::mount::is_mounted(target) {
-            return;
-        }
-        mkdir_p(target);
-        if let Err(e) = mount(
-            Some("tmpfs"),
-            target,
-            Some("tmpfs"),
-            MsFlags::MS_NOSUID,
-            None::<&str>,
-        ) {
-            tracing::warn!(target, error = %e, "failed to mount tmpfs (dev)");
         }
     }
 
@@ -264,6 +291,69 @@ mod platform {
             // debug, not warn — this share is optional.
             tracing::debug!(tag, mountpoint, error = %e, "virtiofs share not available");
         }
+    }
+
+    struct LinuxPrivateMountOps;
+
+    impl super::PrivateMountOps for LinuxPrivateMountOps {
+        fn is_mounted(&self, target: &str) -> bool {
+            crate::mount::is_mounted(target)
+        }
+
+        fn mkdir_p(&mut self, path: &str) -> Result<(), String> {
+            fs::create_dir_all(path).map_err(|e| e.to_string())
+        }
+
+        fn mount_tmpfs_rw(&mut self, target: &str) -> Result<(), String> {
+            mount(
+                Some("tmpfs"),
+                target,
+                Some("tmpfs"),
+                MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+                Some("mode=0755"),
+            )
+            .map_err(|e| e.to_string())
+        }
+
+        fn remount_tmpfs_ro(&mut self, target: &str) -> Result<(), String> {
+            mount(
+                Some("tmpfs"),
+                target,
+                None::<&str>,
+                MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY
+                    | MsFlags::MS_NODEV
+                    | MsFlags::MS_NOSUID
+                    | MsFlags::MS_NOEXEC,
+                Some("mode=0755"),
+            )
+            .map_err(|e| e.to_string())
+        }
+
+        fn umount(&mut self, target: &str) -> Result<(), String> {
+            nix::mount::umount(target).map_err(|e| e.to_string())
+        }
+
+        fn mount_virtiofs(
+            &mut self,
+            tag: &str,
+            target: &str,
+            read_only: bool,
+        ) -> Result<(), String> {
+            let flags = if read_only {
+                MsFlags::MS_RDONLY
+            } else {
+                MsFlags::empty()
+            };
+            mount(Some(tag), target, Some("virtiofs"), flags, None::<&str>)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// Mounts decomposed `/private` VirtioFS sub-shares over a read-only tmpfs
+    /// skeleton, with graceful fallback to legacy `TAG_PRIVATE`.
+    pub fn mount_private_shares() {
+        let _ = super::mount_private_shares_with(&mut LinuxPrivateMountOps);
     }
 
     /// Like `mount_virtiofs_optional` but passes `dax=always`.
@@ -764,61 +854,112 @@ exit 0
     /// PREPEND above these — safe because `MARK` is non-terminating, so a
     /// marked packet still falls through to the DROP.
     fn setup_sandbox_forwarding() {
+        use arcbox_tap_net::egress::{
+            SANDBOX_ALLOW_CHAIN, SANDBOX_EGRESS_CHAIN, SANDBOX_INPUT_CHAIN, baseline_egress_rules,
+            baseline_input_rules,
+        };
+
         let config = crate::config::load();
         let subnet = &config.runtime.network.cidr;
-        let guest_ip = format!("{}/32", arcbox_tap_net::invariant::GUEST_IP);
+        let docker_cidr = crate::agent::container_network()
+            .map_or_else(|_| "172.17.0.0/16".to_string(), |n| n.to_string());
 
-        run_iptables(
-            &["-I", "FORWARD", "-d", subnet, "-j", "ACCEPT"],
-            "FORWARD accept to sandbox subnet",
-        );
-        run_iptables(
-            &["-I", "FORWARD", "-s", subnet, "-j", "ACCEPT"],
-            "FORWARD accept from sandbox subnet",
-        );
-        run_iptables(
-            &["-I", "FORWARD", "-d", &guest_ip, "-j", "ACCEPT"],
-            "FORWARD accept to invariant sandbox address",
-        );
-        run_iptables(
-            &["-I", "FORWARD", "-s", &guest_ip, "-j", "ACCEPT"],
-            "FORWARD accept from invariant sandbox address",
-        );
+        for chain in [
+            SANDBOX_ALLOW_CHAIN,
+            SANDBOX_INPUT_CHAIN,
+            SANDBOX_EGRESS_CHAIN,
+        ] {
+            let _ = run_init_cmd(
+                "/sbin/iptables",
+                &["-w", "2", "-N", chain],
+                "create sandbox chain",
+                Duration::from_secs(5),
+            );
+            run_iptables(&["-w", "2", "-F", chain], "flush sandbox chain");
+        }
 
-        // Insert DROP first so the gateway ACCEPT lands above it.
+        for spec in baseline_input_rules() {
+            let mut args = vec!["-w", "2", "-A", SANDBOX_INPUT_CHAIN];
+            args.extend(spec.iter().map(String::as_str));
+            run_iptables(&args, "populate ARCBOX-SANDBOX-INPUT");
+        }
+        for spec in baseline_egress_rules(subnet, &docker_cidr) {
+            let mut args = vec!["-w", "2", "-A", SANDBOX_EGRESS_CHAIN];
+            args.extend(spec.iter().map(String::as_str));
+            run_iptables(&args, "populate ARCBOX-SANDBOX-EGRESS");
+        }
+
+        ensure_iptables_jump(&["INPUT", "-i", "vmtap+", "-j", SANDBOX_INPUT_CHAIN]);
+        ensure_iptables_jump(&[
+            "FORWARD", "!", "-i", "vmtap+", "-o", "vmtap+", "-j", "ACCEPT",
+        ]);
+        ensure_iptables_jump(&["FORWARD", "-i", "vmtap+", "-j", SANDBOX_EGRESS_CHAIN]);
+
+        // Keep mangle PREROUTING sandbox-to-sandbox pool isolation ahead of per-TAP MARK rules.
         let gateway = format!("{}/32", config.runtime.network.gateway);
-        run_iptables(
-            &[
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-i",
-                "vmtap+",
-                "-d",
-                subnet,
-                "-j",
-                "DROP",
-            ],
-            "isolate sandbox-to-sandbox pool traffic",
+        ensure_iptables_table_jump(
+            "mangle",
+            &["PREROUTING", "-i", "vmtap+", "-d", subnet, "-j", "DROP"],
         );
-        run_iptables(
-            &[
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-i",
-                "vmtap+",
-                "-d",
-                &gateway,
-                "-j",
-                "ACCEPT",
-            ],
-            "allow sandbox traffic to the pool gateway",
+        ensure_iptables_table_jump(
+            "mangle",
+            &["PREROUTING", "-i", "vmtap+", "-d", &gateway, "-j", "ACCEPT"],
         );
 
-        tracing::info!(subnet, "sandbox forwarding rules installed");
+        install_sandbox_ipv6_drops();
+        tracing::info!(subnet, docker_cidr, "sandbox isolation chains installed");
+    }
+
+    fn ensure_iptables_jump(chain_and_spec: &[&str]) {
+        ensure_iptables_table_jump("filter", chain_and_spec);
+    }
+
+    fn ensure_iptables_table_jump(table: &str, chain_and_spec: &[&str]) {
+        let mut check = vec!["-w", "2", "-t", table, "-C"];
+        check.extend_from_slice(chain_and_spec);
+        if run_init_cmd(
+            "/sbin/iptables",
+            &check,
+            "check sandbox jump",
+            Duration::from_secs(5),
+        ) {
+            return;
+        }
+        let mut insert = vec!["-w", "2", "-t", table, "-I"];
+        insert.extend_from_slice(chain_and_spec);
+        run_iptables(&insert, "insert sandbox jump");
+    }
+
+    fn install_sandbox_ipv6_drops() {
+        let Some(ip6tables) = ["/sbin/ip6tables", "/usr/sbin/ip6tables"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        for rule in [
+            &["INPUT", "-i", "vmtap+", "-j", "DROP"][..],
+            &["FORWARD", "-i", "vmtap+", "-j", "DROP"][..],
+            &["FORWARD", "-o", "vmtap+", "-j", "DROP"][..],
+        ] {
+            let mut check = vec!["-w", "2", "-C"];
+            check.extend_from_slice(rule);
+            if !run_init_cmd(
+                ip6tables,
+                &check,
+                "check ip6tables vmtap drop",
+                Duration::from_secs(5),
+            ) {
+                let mut insert = vec!["-w", "2", "-I"];
+                insert.extend_from_slice(rule);
+                run_init_cmd(
+                    ip6tables,
+                    &insert,
+                    "insert ip6tables vmtap drop",
+                    Duration::from_secs(5),
+                );
+            }
+        }
     }
 
     /// Run an iptables command, logging on failure.
@@ -1013,9 +1154,13 @@ exit 0
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::{detect_bridge_interface, detect_primary_interface};
+pub use platform::{detect_bridge_interface, detect_primary_interface, mount_private_shares};
 #[cfg(target_os = "linux")]
-pub use platform::{init_recovery_system, init_system, machine_init};
+pub use platform::{init_recovery_system, init_system, machine_init, raise_fd_limits};
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn mount_private_shares() {}
 
 #[cfg(not(target_os = "linux"))]
 pub fn init_recovery_system() {
@@ -1030,6 +1175,47 @@ pub fn init_system() {
 #[cfg(not(target_os = "linux"))]
 pub fn machine_init() {
     tracing::warn!("machine_init is only functional on Linux");
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn raise_fd_limits() {
+    tracing::warn!("raise_fd_limits is only functional on Linux");
+}
+
+/// Computes the `(soft, hard)` `RLIMIT_NOFILE` target to apply, or `None` when
+/// `current` already meets or exceeds the effective ceiling.
+///
+/// Never lowers either `soft` or `hard`. When the kernel's `fs.nr_open` ceiling
+/// is known, the requested limit is bounded by it so `setrlimit` does not fail
+/// with `EPERM` on custom kernels whose `fs.nr_open` could not be raised.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_nofile_limit(current: (u64, u64), target: u64, nr_open: Option<u64>) -> Option<(u64, u64)> {
+    let (current_soft, current_hard) = current;
+    let effective_target = nr_open.map_or(target, |ceiling| target.min(ceiling));
+    let desired_hard = match nr_open {
+        Some(ceiling) => current_hard.max(effective_target).min(ceiling),
+        None => current_hard.max(effective_target),
+    };
+    let desired_soft = current_soft.max(effective_target).min(desired_hard);
+
+    if desired_soft > current_soft || desired_hard > current_hard {
+        Some((desired_soft, desired_hard))
+    } else {
+        None
+    }
+}
+
+/// Fallback soft limit when raising `hard` fails without `CAP_SYS_RESOURCE`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_unprivileged_soft_limit(
+    current: (u64, u64),
+    target: u64,
+    nr_open: Option<u64>,
+) -> Option<u64> {
+    let (current_soft, current_hard) = current;
+    let effective_target = nr_open.map_or(target, |ceiling| target.min(ceiling));
+    let desired_soft = current_soft.max(effective_target.min(current_hard));
+    (desired_soft > current_soft).then_some(desired_soft)
 }
 
 /// The writable tmpfs layers the long-running agent cannot function without:
@@ -1059,6 +1245,103 @@ pub fn verify_critical_mounts() -> Result<(), String> {
     Ok(())
 }
 
+/// Result of [`mount_private_shares_with`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateMountOutcome {
+    AlreadyMounted,
+    Split {
+        tmp: bool,
+        var_folders: bool,
+        etc: bool,
+    },
+    LegacyFallback,
+    Unavailable,
+}
+
+/// System-call seam for mounting `/private` in `SystemVm`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+trait PrivateMountOps {
+    fn is_mounted(&self, target: &str) -> bool;
+    fn mkdir_p(&mut self, path: &str) -> Result<(), String>;
+    fn mount_tmpfs_rw(&mut self, target: &str) -> Result<(), String>;
+    fn remount_tmpfs_ro(&mut self, target: &str) -> Result<(), String>;
+    fn umount(&mut self, target: &str) -> Result<(), String>;
+    fn mount_virtiofs(&mut self, tag: &str, target: &str, read_only: bool) -> Result<(), String>;
+}
+
+/// Mounts a tmpfs at `/private`, creates `/private/tmp`, `/private/var/folders`,
+/// and `/private/etc`, remounts `/private` itself read-only, and attaches the
+/// three narrow VirtioFS shares (`private-tmp` RW, `private-var-folders` RW,
+/// `private-etc` RO). Falls back to legacy `private` only when none of the
+/// split shares are exported.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn mount_private_shares_with<M: PrivateMountOps>(ops: &mut M) -> PrivateMountOutcome {
+    use arcbox_constants::virtiofs::{
+        MOUNT_PRIVATE, MOUNT_PRIVATE_ETC, MOUNT_PRIVATE_TMP, MOUNT_PRIVATE_VAR_FOLDERS,
+        TAG_PRIVATE, TAG_PRIVATE_ETC, TAG_PRIVATE_TMP, TAG_PRIVATE_VAR_FOLDERS,
+    };
+
+    if ops.is_mounted(MOUNT_PRIVATE) {
+        return PrivateMountOutcome::AlreadyMounted;
+    }
+    let _ = ops.mkdir_p(MOUNT_PRIVATE);
+    if let Err(error) = ops.mount_tmpfs_rw(MOUNT_PRIVATE) {
+        tracing::warn!(%error, "failed to mount /private tmpfs");
+        return PrivateMountOutcome::Unavailable;
+    }
+    for dir in [
+        MOUNT_PRIVATE_TMP,
+        MOUNT_PRIVATE_VAR_FOLDERS,
+        MOUNT_PRIVATE_ETC,
+    ] {
+        if let Err(error) = ops.mkdir_p(dir) {
+            tracing::warn!(dir, %error, "failed to create /private mountpoint directory");
+        }
+    }
+    if let Err(error) = ops.remount_tmpfs_ro(MOUNT_PRIVATE) {
+        tracing::warn!(%error, "failed to remount /private tmpfs read-only");
+        let _ = ops.umount(MOUNT_PRIVATE);
+        return PrivateMountOutcome::Unavailable;
+    }
+
+    let tmp = ops
+        .mount_virtiofs(TAG_PRIVATE_TMP, MOUNT_PRIVATE_TMP, false)
+        .is_ok();
+    let var_folders = ops
+        .mount_virtiofs(TAG_PRIVATE_VAR_FOLDERS, MOUNT_PRIVATE_VAR_FOLDERS, false)
+        .is_ok();
+    let etc = ops
+        .mount_virtiofs(TAG_PRIVATE_ETC, MOUNT_PRIVATE_ETC, true)
+        .is_ok();
+
+    if tmp || var_folders || etc {
+        tracing::info!(
+            tmp,
+            var_folders,
+            etc,
+            "mounted decomposed /private VirtioFS shares over read-only tmpfs"
+        );
+        return PrivateMountOutcome::Split {
+            tmp,
+            var_folders,
+            etc,
+        };
+    }
+
+    let _ = ops.umount(MOUNT_PRIVATE);
+    if ops
+        .mount_virtiofs(TAG_PRIVATE, MOUNT_PRIVATE, false)
+        .is_ok()
+    {
+        tracing::info!("mounted legacy /private VirtioFS share");
+        PrivateMountOutcome::LegacyFallback
+    } else {
+        tracing::debug!("no /private VirtioFS shares exported by host");
+        PrivateMountOutcome::Unavailable
+    }
+}
+
 /// Pure core of [`verify_critical_mounts`]: returns an error naming the targets
 /// for which `is_mounted` is false. Split out so it is testable without `/proc`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1079,6 +1362,8 @@ fn report_missing_mounts(
 
 #[cfg(test)]
 mod tests {
+    use crate::docker_config::NOFILE_LIMIT;
+
     #[test]
     fn report_missing_mounts_flags_only_unmounted() {
         // All mounted → Ok.
@@ -1088,5 +1373,187 @@ mod tests {
         let err = super::report_missing_mounts(&["/etc", "/run"], |t| t == "/etc").unwrap_err();
         assert!(err.contains("/run"));
         assert!(!err.contains("/etc"));
+    }
+
+    #[test]
+    fn plan_nofile_limit_raises_kernel_default_to_target() {
+        assert_eq!(
+            super::plan_nofile_limit((1024, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            Some((NOFILE_LIMIT, NOFILE_LIMIT))
+        );
+        // Go runtime soft-bumped (4095:4096) still needs hard + soft raised.
+        assert_eq!(
+            super::plan_nofile_limit((4095, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            Some((NOFILE_LIMIT, NOFILE_LIMIT))
+        );
+    }
+
+    #[test]
+    fn plan_nofile_limit_never_lowers_higher_inherited_limits() {
+        assert_eq!(
+            super::plan_nofile_limit(
+                (NOFILE_LIMIT, NOFILE_LIMIT),
+                NOFILE_LIMIT,
+                Some(NOFILE_LIMIT)
+            ),
+            None
+        );
+        assert_eq!(
+            super::plan_nofile_limit((2_097_152, 2_097_152), NOFILE_LIMIT, Some(2_097_152)),
+            None
+        );
+        // Inherited higher hard ceiling with low soft limit: raise soft, keep hard.
+        assert_eq!(
+            super::plan_nofile_limit((1024, 2_097_152), NOFILE_LIMIT, Some(2_097_152)),
+            Some((NOFILE_LIMIT, 2_097_152))
+        );
+    }
+
+    #[test]
+    fn plan_nofile_limit_clamps_to_kernel_nr_open_ceiling() {
+        assert_eq!(
+            super::plan_nofile_limit((1024, 4096), NOFILE_LIMIT, Some(524_288)),
+            Some((524_288, 524_288))
+        );
+        assert_eq!(
+            super::plan_nofile_limit((1024, 4096), NOFILE_LIMIT, None),
+            Some((NOFILE_LIMIT, NOFILE_LIMIT))
+        );
+    }
+
+    #[test]
+    fn plan_unprivileged_soft_limit_lifts_soft_to_current_hard() {
+        assert_eq!(
+            super::plan_unprivileged_soft_limit((1024, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            Some(4096)
+        );
+        assert_eq!(
+            super::plan_unprivileged_soft_limit((4096, 4096), NOFILE_LIMIT, Some(NOFILE_LIMIT)),
+            None
+        );
+    }
+
+    #[derive(Default)]
+    struct FakePrivateOps {
+        already_mounted: bool,
+        exported_tags: std::collections::HashSet<&'static str>,
+        events: Vec<String>,
+    }
+
+    impl super::PrivateMountOps for FakePrivateOps {
+        fn is_mounted(&self, target: &str) -> bool {
+            self.already_mounted && target == "/private"
+        }
+
+        fn mkdir_p(&mut self, path: &str) -> Result<(), String> {
+            self.events.push(format!("mkdir:{path}"));
+            Ok(())
+        }
+
+        fn mount_tmpfs_rw(&mut self, target: &str) -> Result<(), String> {
+            self.events.push(format!("tmpfs-rw:{target}"));
+            Ok(())
+        }
+
+        fn remount_tmpfs_ro(&mut self, target: &str) -> Result<(), String> {
+            self.events.push(format!("tmpfs-ro:{target}"));
+            Ok(())
+        }
+
+        fn umount(&mut self, target: &str) -> Result<(), String> {
+            self.events.push(format!("umount:{target}"));
+            Ok(())
+        }
+
+        fn mount_virtiofs(
+            &mut self,
+            tag: &str,
+            target: &str,
+            read_only: bool,
+        ) -> Result<(), String> {
+            let mode = if read_only { "ro" } else { "rw" };
+            if self.exported_tags.contains(tag) {
+                self.events.push(format!("virtiofs:{tag}:{target}:{mode}"));
+                Ok(())
+            } else {
+                Err(format!("{tag} unavailable"))
+            }
+        }
+    }
+
+    #[test]
+    fn mount_private_shares_remounts_tmpfs_ro_after_mkdir_and_mounts_split_tags() {
+        let mut ops = FakePrivateOps {
+            exported_tags: ["private-tmp", "private-var-folders", "private-etc"]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::mount_private_shares_with(&mut ops),
+            super::PrivateMountOutcome::Split {
+                tmp: true,
+                var_folders: true,
+                etc: true,
+            }
+        );
+        assert_eq!(
+            ops.events,
+            vec![
+                "mkdir:/private",
+                "tmpfs-rw:/private",
+                "mkdir:/private/tmp",
+                "mkdir:/private/var/folders",
+                "mkdir:/private/etc",
+                "tmpfs-ro:/private",
+                "virtiofs:private-tmp:/private/tmp:rw",
+                "virtiofs:private-var-folders:/private/var/folders:rw",
+                "virtiofs:private-etc:/private/etc:ro",
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_private_shares_falls_back_to_legacy_only_when_split_tags_absent() {
+        let mut legacy = FakePrivateOps {
+            exported_tags: std::iter::once("private").collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::mount_private_shares_with(&mut legacy),
+            super::PrivateMountOutcome::LegacyFallback
+        );
+        assert!(legacy.events.contains(&"umount:/private".to_string()));
+        assert_eq!(
+            legacy.events.last().unwrap(),
+            "virtiofs:private:/private:rw"
+        );
+
+        let mut none = FakePrivateOps::default();
+        assert_eq!(
+            super::mount_private_shares_with(&mut none),
+            super::PrivateMountOutcome::Unavailable
+        );
+        assert_eq!(none.events.last().unwrap(), "umount:/private");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_fd_limits_is_idempotent_and_never_lowers_process_limits() {
+        use nix::sys::resource::{Resource, getrlimit};
+
+        let before = getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit before");
+        super::raise_fd_limits();
+        let after_first = getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit after first raise");
+        super::raise_fd_limits();
+        let after_second =
+            getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit after second raise");
+
+        assert!(after_first.0 >= before.0);
+        assert!(after_first.1 >= before.1);
+        let ceiling = super::platform::read_sysctl_u64("/proc/sys/fs/nr_open")
+            .map_or(NOFILE_LIMIT, |max| NOFILE_LIMIT.min(max));
+        assert!(after_first.0 >= before.0.max(before.1.min(ceiling)));
+        assert_eq!(after_second, after_first);
     }
 }

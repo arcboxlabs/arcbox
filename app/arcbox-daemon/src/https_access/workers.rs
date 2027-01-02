@@ -38,40 +38,73 @@ async fn machines(
     access: HttpsAccess,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let events = runtime.event_bus().subscribe();
-    let names = Arc::clone(&runtime);
-    supervise_machines(
-        events,
-        shutdown,
-        POLL_INTERVAL,
-        move || {
-            names
-                .machine_manager()
-                .list()
-                .into_iter()
-                .filter(|machine| {
-                    machine.state == MachineState::Running
-                        && machine.distro.is_some()
-                        && machine.name != names.default_machine_name()
-                })
-                .map(|machine| machine.name)
-                .collect()
-        },
-        move |name, changed, shutdown| {
-            let observation = observe(
-                RuntimeSource(Arc::clone(&runtime), name),
-                access.clone(),
-                changed,
-                |()| true,
-                shutdown,
-            );
-            async move {
-                observation.await;
-                Ok(())
+    let mut observers = access.subscribe_observers();
+    loop {
+        while *observers.borrow_and_update() == 0 {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(()),
+                changed = observers.changed() => if changed.is_err() { return Ok(()); },
             }
-        },
-    )
-    .await
+        }
+        let events = runtime.event_bus().subscribe();
+        let names = Arc::clone(&runtime);
+        let worker_runtime = Arc::clone(&runtime);
+        let worker_access = access.clone();
+        let session_shutdown = shutdown.child_token();
+        let watch_observers = session_shutdown.clone();
+        let mut watch_rx = observers.clone();
+        let gate = tokio::spawn(async move {
+            loop {
+                if *watch_rx.borrow_and_update() == 0 {
+                    watch_observers.cancel();
+                    break;
+                }
+                if watch_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let result = supervise_machines(
+            events,
+            session_shutdown.clone(),
+            POLL_INTERVAL,
+            move || {
+                names
+                    .machine_manager()
+                    .list()
+                    .into_iter()
+                    .filter(|machine| {
+                        machine.state == MachineState::Running
+                            && machine.distro.is_some()
+                            && machine.name != names.default_machine_name()
+                    })
+                    .map(|machine| machine.name)
+                    .collect()
+            },
+            move |name, changed, worker_shutdown| {
+                let observation = observe(
+                    RuntimeSource(Arc::clone(&worker_runtime), name),
+                    worker_access.clone(),
+                    changed,
+                    |()| true,
+                    worker_shutdown,
+                );
+                async move {
+                    observation.await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        session_shutdown.cancel();
+        gate.abort();
+        let _ = gate.await;
+        result?;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+    }
 }
 
 pub(super) async fn run(

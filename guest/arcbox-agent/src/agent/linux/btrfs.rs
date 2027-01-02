@@ -11,12 +11,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use arcbox_constants::paths::{
-    CNI_DATA_MOUNT_POINT, CONTAINERD_DATA_MOUNT_POINT, DOCKER_DATA_MOUNT_POINT,
+    CNI_DATA_MOUNT_POINT, CONTAINERD_DATA_MOUNT_POINT, DOCKER_DATA_MOUNT_POINT, JAILER_CHROOT_BASE,
     K3S_DATA_MOUNT_POINT, KUBELET_DATA_MOUNT_POINT,
 };
 
 use super::cmdline::docker_data_device;
-use crate::config::SANDBOX_DATA_DIR;
+use crate::config::{SANDBOX_DATA_DIR, SANDBOX_JAIL_DIR};
 
 /// Offset of the `total_bytes` field in the Btrfs superblock (superblock at
 /// 64 KiB + 0x70 within it).
@@ -113,6 +113,7 @@ fn ensure_btrfs_format(device: &str) -> Result<String, String> {
 /// - `/var/lib/kubelet` — bind mount of `@kubelet` subvolume
 /// - `/var/lib/cni` — bind mount of `@cni` subvolume
 /// - `/var/lib/arcbox/sandbox` — bind mount of `@sandboxes` subvolume
+/// - `/var/jail` — symlink to `/var/lib/arcbox/sandbox/jail` on `@sandboxes`
 ///
 /// Returns `Ok(notes)` on success or `Err(reason)` if the data volume
 /// could not be set up. Callers must abort service startup on error —
@@ -120,6 +121,148 @@ fn ensure_btrfs_format(device: &str) -> Result<String, String> {
 fn secure_sandbox_data_dir() -> Result<(), String> {
     std::fs::set_permissions(SANDBOX_DATA_DIR, std::fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("secure {SANDBOX_DATA_DIR}: {error}"))
+}
+
+/// Mount options for a persistent Btrfs data subvolume.
+///
+/// Deliberately omits `nodev`: `@sandboxes` backs Firecracker jailer chroots
+/// through the `JAILER_CHROOT_BASE` symlink, where both the jailer (`/dev/kvm`,
+/// `/dev/net/tun`, `/dev/urandom`) and `arcbox-fc-driver` (`/rootfs.ext4`
+/// dm-snapshot block node) create and open device nodes.
+fn subvolume_mount_options(subvol: &str) -> String {
+    format!("compress=zstd:1,discard=async,noatime,space_cache=v2,subvol={subvol}")
+}
+
+/// Removes leftover jailer chroot directories inside `jail_dir` from a previous
+/// VM boot. Must only be called when `@sandboxes` was freshly mounted in this
+/// boot, never on an agent respawn while live Firecracker VMMs may be running.
+fn sweep_jail_dir(jail_dir: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(jail_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "inspect stale jailer chroots in {}: {error}",
+                jail_dir.display()
+            ));
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("read stale jailer entry in {}: {error}", jail_dir.display())
+        })?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("stat stale jailer entry {}: {error}", path.display()))?;
+        if file_type.is_dir() {
+            std::fs::remove_dir_all(&path)
+                .map_err(|error| format!("remove stale jailer dir {}: {error}", path.display()))?;
+        } else {
+            std::fs::remove_file(&path).map_err(|error| {
+                format!("remove stale jailer entry {}: {error}", path.display())
+            })?;
+        }
+        removed += 1;
+    }
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            path = %jail_dir.display(),
+            "swept leftover jailer chroots from previous boot"
+        );
+    }
+    Ok(())
+}
+
+/// Ensures `jail_dir` exists on `@sandboxes` with `0o700` permissions and that
+/// `chroot_base` (`/var/jail`) symlinks to it.
+///
+/// Using a symlink rather than a separate mount (tmpfs or bind mount) keeps
+/// `SANDBOX_DATA_DIR` and `JAILER_CHROOT_BASE` on the exact same Linux
+/// `vfsmount` and Btrfs subvolume so `hard_link(2)` succeeds without `EXDEV`,
+/// while keeping the short `/var/jail` prefix required for the 107-byte
+/// `AF_UNIX` `sun_path` budget.
+fn prepare_jail_chroot_base_with(
+    chroot_base: &Path,
+    jail_dir: &Path,
+    sweep_stale: bool,
+    is_mounted: impl Fn(&Path) -> bool,
+    unmount: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if sweep_stale {
+        sweep_jail_dir(jail_dir)?;
+    }
+    std::fs::create_dir_all(jail_dir)
+        .map_err(|error| format!("create {}: {error}", jail_dir.display()))?;
+    std::fs::set_permissions(jail_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("secure {}: {error}", jail_dir.display()))?;
+
+    match std::fs::symlink_metadata(chroot_base) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = chroot_base.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("create parent of {}: {err}", chroot_base.display()))?;
+            }
+        }
+        Err(error) => {
+            return Err(format!("inspect {}: {error}", chroot_base.display()));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let current = std::fs::read_link(chroot_base)
+                .map_err(|error| format!("read symlink {}: {error}", chroot_base.display()))?;
+            if current == jail_dir {
+                return Ok(());
+            }
+            std::fs::remove_file(chroot_base)
+                .map_err(|error| format!("replace symlink {}: {error}", chroot_base.display()))?;
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            let mut entries = std::fs::read_dir(chroot_base)
+                .map_err(|error| format!("inspect {}: {error}", chroot_base.display()))?;
+            if entries.next().is_some() {
+                return Err(format!(
+                    "{} is a non-empty directory; guest restart required before switching jailer chroot base to {}",
+                    chroot_base.display(),
+                    jail_dir.display()
+                ));
+            }
+            if is_mounted(chroot_base) {
+                unmount(chroot_base)?;
+            }
+            std::fs::remove_dir(chroot_base).map_err(|error| {
+                format!("remove empty directory {}: {error}", chroot_base.display())
+            })?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} exists and is neither a symlink nor a directory",
+                chroot_base.display()
+            ));
+        }
+    }
+
+    std::os::unix::fs::symlink(jail_dir, chroot_base).map_err(|error| {
+        format!(
+            "link {} -> {}: {error}",
+            chroot_base.display(),
+            jail_dir.display()
+        )
+    })
+}
+
+fn ensure_jail_chroot_base(sweep_stale: bool) -> Result<(), String> {
+    prepare_jail_chroot_base_with(
+        Path::new(JAILER_CHROOT_BASE),
+        Path::new(SANDBOX_JAIL_DIR),
+        sweep_stale,
+        |path| path.to_str().is_some_and(crate::mount::is_mounted),
+        |path| {
+            nix::mount::umount(path)
+                .map_err(|error| format!("unmount legacy {}: {error}", path.display()))
+        },
+    )
 }
 
 pub(super) fn ensure_data_mount() -> Result<String, String> {
@@ -130,9 +273,11 @@ pub(super) fn ensure_data_mount() -> Result<String, String> {
     // Already fully set up?
     if data_mounts_ready(crate::mount::is_mounted) {
         secure_sandbox_data_dir()?;
+        ensure_jail_chroot_base(false)?;
         return Ok("data subvolumes already mounted".to_string());
     }
 
+    let sandbox_was_mounted = crate::mount::is_mounted(SANDBOX_DATA_DIR);
     let device = docker_data_device();
 
     // Wait for the VirtIO block device to appear. The kernel may need a
@@ -229,10 +374,7 @@ pub(super) fn ensure_data_mount() -> Result<String, String> {
         if let Err(e) = std::fs::create_dir_all(target) {
             return Err(format!("failed to create {}: {}", target, e));
         }
-        let opts = format!(
-            "compress=zstd:1,discard=async,noatime,space_cache=v2,subvol={}",
-            subvol
-        );
+        let opts = subvolume_mount_options(subvol);
         match std::process::Command::new("/bin/busybox")
             .args(["mount", "-t", "btrfs", "-o", &opts, &device, target])
             .status()
@@ -252,6 +394,7 @@ pub(super) fn ensure_data_mount() -> Result<String, String> {
         }
     }
     secure_sandbox_data_dir()?;
+    ensure_jail_chroot_base(!sandbox_was_mounted)?;
 
     if notes.is_empty() {
         Ok("data subvolumes already mounted".to_string())
@@ -366,7 +509,13 @@ fn btrfs_create_subvolume(path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_resize_args, data_mounts_ready};
+    use std::cell::Cell;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use super::{
+        build_resize_args, data_mounts_ready, prepare_jail_chroot_base_with,
+        subvolume_mount_options,
+    };
     use crate::config::SANDBOX_DATA_DIR;
 
     #[test]
@@ -391,5 +540,170 @@ mod tests {
     fn sandbox_mount_is_required_for_data_readiness() {
         assert!(!data_mounts_ready(|target| target != SANDBOX_DATA_DIR));
         assert!(data_mounts_ready(|_| true));
+    }
+
+    #[test]
+    fn sandboxes_mount_options_do_not_set_nodev() {
+        let opts = subvolume_mount_options("@sandboxes");
+        let tokens: Vec<&str> = opts.split(',').collect();
+        assert!(tokens.contains(&"subvol=@sandboxes"));
+        assert!(
+            !tokens.contains(&"nodev"),
+            "Firecracker jailer mknod requires @sandboxes mounted without nodev: {opts}"
+        );
+    }
+
+    #[test]
+    fn prepare_jail_chroot_base_links_same_fs_and_enables_zero_copy_hard_link() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("var/lib/arcbox/sandbox");
+        let jail_dir = data_dir.join("jail");
+        let chroot_base = root.path().join("var/jail");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        prepare_jail_chroot_base_with(&chroot_base, &jail_dir, true, |_| false, |_| Ok(()))
+            .unwrap();
+
+        assert_eq!(std::fs::read_link(&chroot_base).unwrap(), jail_dir);
+        let mode = std::fs::metadata(&jail_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Hard-linking a snapshot file from `data_dir/snapshots/...` into a
+        // jail path reached through the `chroot_base` symlink stays on the
+        // same mounted filesystem and shares the exact same inode.
+        let snap_mem = data_dir.join("snapshots/vm-0/snap-1/mem");
+        std::fs::create_dir_all(snap_mem.parent().unwrap()).unwrap();
+        std::fs::write(&snap_mem, b"guest-memory-pages").unwrap();
+
+        let staged_mem = chroot_base.join("firecracker/vm-1/root/snapshots/snap-1/mem");
+        std::fs::create_dir_all(staged_mem.parent().unwrap()).unwrap();
+        std::fs::hard_link(&snap_mem, &staged_mem).unwrap();
+
+        let src_meta = std::fs::metadata(&snap_mem).unwrap();
+        let dst_meta = std::fs::metadata(&staged_mem).unwrap();
+        assert_eq!(src_meta.ino(), dst_meta.ino());
+        assert_eq!(src_meta.nlink(), 2);
+
+        // Agent respawn (`sweep_stale = false`) is idempotent and preserves
+        // live chroot directories.
+        prepare_jail_chroot_base_with(&chroot_base, &jail_dir, false, |_| false, |_| Ok(()))
+            .unwrap();
+        assert!(staged_mem.exists());
+    }
+
+    #[test]
+    fn prepare_jail_chroot_base_sweeps_stale_chroots_only_on_fresh_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let jail_dir = root.path().join("sandbox/jail");
+        let chroot_base = root.path().join("var/jail");
+        let stale_vm = jail_dir.join("firecracker/stale-vm/root");
+        std::fs::create_dir_all(&stale_vm).unwrap();
+        std::fs::write(stale_vm.join("mem"), b"leftover").unwrap();
+
+        prepare_jail_chroot_base_with(&chroot_base, &jail_dir, false, |_| false, |_| Ok(()))
+            .unwrap();
+        assert!(
+            stale_vm.exists(),
+            "respawn over an already-mounted volume must not delete live chroots"
+        );
+
+        prepare_jail_chroot_base_with(&chroot_base, &jail_dir, true, |_| false, |_| Ok(()))
+            .unwrap();
+        assert!(
+            !stale_vm.exists(),
+            "fresh boot mount must sweep leftover chroots from the previous boot"
+        );
+        assert!(jail_dir.is_dir());
+        assert_eq!(std::fs::read_link(&chroot_base).unwrap(), jail_dir);
+    }
+
+    #[test]
+    fn prepare_jail_chroot_base_replaces_empty_legacy_mount_and_rejects_nonempty() {
+        let root = tempfile::tempdir().unwrap();
+        let jail_dir = root.path().join("sandbox/jail");
+        let chroot_base = root.path().join("var/jail");
+        std::fs::create_dir_all(&chroot_base).unwrap();
+
+        let unmounted = Cell::new(false);
+        prepare_jail_chroot_base_with(
+            &chroot_base,
+            &jail_dir,
+            true,
+            |p| p == chroot_base,
+            |p| {
+                assert_eq!(p, chroot_base);
+                unmounted.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(unmounted.get());
+        assert_eq!(std::fs::read_link(&chroot_base).unwrap(), jail_dir);
+
+        // Non-empty legacy directory must be refused without unmounting or deleting it.
+        let busy_base = root.path().join("var/busy-jail");
+        let active_vm = busy_base.join("firecracker/live-vm");
+        std::fs::create_dir_all(&active_vm).unwrap();
+        let unmounted_busy = Cell::new(false);
+        let err = prepare_jail_chroot_base_with(
+            &busy_base,
+            &jail_dir,
+            false,
+            |_| true,
+            |_| {
+                unmounted_busy.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("non-empty directory"), "{err}");
+        assert!(!unmounted_busy.get());
+        assert!(active_vm.exists());
+    }
+
+    #[test]
+    fn prepare_jail_chroot_base_replaces_stale_symlink_target() {
+        let root = tempfile::tempdir().unwrap();
+        let jail_dir = root.path().join("sandbox/jail");
+        let chroot_base = root.path().join("var/jail");
+        std::fs::create_dir_all(chroot_base.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), &chroot_base).unwrap();
+
+        prepare_jail_chroot_base_with(&chroot_base, &jail_dir, true, |_| false, |_| Ok(()))
+            .unwrap();
+        assert_eq!(std::fs::read_link(&chroot_base).unwrap(), jail_dir);
+    }
+
+    #[tokio::test]
+    async fn jail_dir_does_not_collide_with_sandbox_or_snapshot_listings() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let jail_dir = data_dir.path().join("jail");
+        let chroot_base = data_dir.path().join("chroot-link");
+        prepare_jail_chroot_base_with(&chroot_base, &jail_dir, true, |_| false, |_| Ok(()))
+            .unwrap();
+        let staged = jail_dir.join("firecracker/sbx-1/root");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("mem"), b"mem").unwrap();
+
+        let data_dir_str = data_dir.path().to_str().unwrap();
+        let snapshots = arcbox_snapshot::SnapshotCatalog::new(data_dir_str);
+        assert!(snapshots.list_all().unwrap().is_empty());
+
+        let templates = arcbox_snapshot::template_catalog::TemplateCatalog::new(data_dir_str);
+        assert!(templates.list().unwrap().is_empty());
+
+        let rootfs = arcbox_computer_runtime::RootfsBuilder::new(
+            arcbox_computer_runtime::RootfsPaths {
+                vm_agent: data_dir.path().join("vm-agent"),
+                cache_dir: data_dir.path().to_path_buf(),
+                busybox: data_dir.path().join("busybox"),
+            },
+            crate::sandbox::block_tools(),
+        );
+        rootfs.sweep_stale_tmp().await;
+        assert!(
+            staged.join("mem").exists(),
+            "rootfs cache tmp sweep must ignore the sibling jail directory"
+        );
     }
 }

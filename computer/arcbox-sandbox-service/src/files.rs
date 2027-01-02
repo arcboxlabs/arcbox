@@ -2,6 +2,9 @@
 
 use std::time::Duration;
 
+use arcbox_computer_runtime::ComputerError;
+use arcbox_computer_runtime::agent::{FileReader, FileWriter};
+use arcbox_computer_runtime::file_proto::{FILE_STREAM_CHUNK_SIZE, MAX_FILE_SIZE};
 use arcbox_connect::sandbox_v1;
 use buffa::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,10 +21,12 @@ const WATCH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 impl SandboxService {
     /// Stream a file out of a sandbox as `SandboxFileData` frames, each
-    /// within the host's window.
+    /// bounded by `FILE_STREAM_CHUNK_SIZE` (64 KiB) and within the host's
+    /// flow-control window (`V-09`).
     ///
     /// The final frame carries `done == true`. Errors (missing sandbox,
-    /// missing file, wrong state) are reported as a single `Error` frame.
+    /// missing file, wrong state, mid-stream failure) are reported as an
+    /// `Error` frame without buffering the whole file in host RAM.
     pub async fn handle_read_file<S>(
         &self,
         stream: &mut S,
@@ -40,8 +45,12 @@ impl SandboxService {
             }
         };
 
-        let data = match self.manager.read_computer_file(&req.id, &req.path).await {
-            Ok(d) => d,
+        let mut reader = match self
+            .manager
+            .open_computer_file_reader(&req.id, &req.path)
+            .await
+        {
+            Ok(r) => r,
             Err(e) => {
                 let e = SandboxError::from(e);
                 let err = ErrorResponse::new(e.status_code(), e.to_string());
@@ -50,36 +59,15 @@ impl SandboxService {
             }
         };
 
-        const CHUNK_SIZE: usize = 1024 * 1024;
-        let mut stream = Windowed::new(stream);
-        for chunk in data.chunks(CHUNK_SIZE) {
-            let msg = sandbox_v1::FileChunk {
-                data: chunk.to_vec(),
-                ..Default::default()
-            };
-            stream
-                .write(MessageType::SandboxFileData, trace_id, &msg.encode_to_vec())
-                .await?;
-        }
-        let done = sandbox_v1::FileChunk {
-            done: true,
-            ..Default::default()
-        };
-        stream
-            .write(
-                MessageType::SandboxFileData,
-                trace_id,
-                &done.encode_to_vec(),
-            )
-            .await?;
-        Ok(())
+        stream_read_chunks(stream, trace_id, &mut reader).await
     }
 
-    /// Receive a `SandboxFileChunk` stream and store it inside the sandbox.
+    /// Receive a `SandboxFileChunk` stream and stream it directly into the
+    /// sandbox in `FILE_STREAM_CHUNK_SIZE` (64 KiB) frames (`V-09`).
     ///
-    /// The open payload was already parsed by the dispatcher frame; chunk
-    /// frames follow on the same connection until `done == true`, then a
-    /// `SandboxFileWriteResponse` (or `Error`) frame answers.
+    /// `open.mode` is passed through verbatim (`0` when unspecified so
+    /// `vm-agent` preserves existing file `st_mode` on overwrite and defaults
+    /// newly created files to `0o644`).
     pub async fn handle_write_file<S>(
         &self,
         stream: &mut S,
@@ -98,64 +86,11 @@ impl SandboxService {
             }
         };
 
-        let max = arcbox_computer_runtime::file_proto::MAX_FILE_SIZE;
-        let mut data = Vec::new();
-        loop {
-            match read_message(stream).await {
-                Ok((MessageType::SandboxFileChunk, _, frame)) => {
-                    let chunk = match sandbox_v1::FileChunk::decode_from_slice(&frame) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let err = ErrorResponse::new(400, format!("decode error: {e}"));
-                            write_message(stream, MessageType::Error, trace_id, &err.encode())
-                                .await?;
-                            return Ok(());
-                        }
-                    };
-                    if data.len() + chunk.data.len() > max {
-                        let err = ErrorResponse::new(
-                            400,
-                            format!("file exceeds the {max}-byte write limit"),
-                        );
-                        write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
-                        return Ok(());
-                    }
-                    data.extend_from_slice(&chunk.data);
-                    if chunk.done {
-                        break;
-                    }
-                }
-                Ok((other, _, _)) => {
-                    let err = ErrorResponse::new(
-                        400,
-                        format!("unexpected frame during write: {other:?}"),
-                    );
-                    write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "write stream ended before done chunk");
-                    return Ok(());
-                }
-            }
-        }
-
-        let mode = if open.mode == 0 { 0o644 } else { open.mode };
-        match self
+        let writer = self
             .manager
-            .write_computer_file(&open.id, &open.path, mode, &data)
-            .await
-        {
-            Ok(()) => {
-                write_message(stream, MessageType::SandboxFileWriteResponse, trace_id, &[]).await?;
-            }
-            Err(e) => {
-                let e = SandboxError::from(e);
-                let err = ErrorResponse::new(e.status_code(), e.to_string());
-                write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
-            }
-        }
-        Ok(())
+            .open_computer_file_writer(&open.id, &open.path, open.mode)
+            .await;
+        stream_write_chunks(stream, trace_id, writer).await
     }
 
     /// Stat one path inside a sandbox (symlinks reported, not followed).
@@ -355,3 +290,165 @@ where
         )
         .await
 }
+
+async fn stream_read_chunks<S>(
+    stream: &mut S,
+    trace_id: &str,
+    reader: &mut FileReader,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut windowed = Windowed::new(stream);
+    loop {
+        match reader.next_chunk().await {
+            Ok(Some(chunk)) => {
+                for slice in chunk.chunks(FILE_STREAM_CHUNK_SIZE) {
+                    let msg = sandbox_v1::FileChunk {
+                        data: slice.to_vec(),
+                        ..Default::default()
+                    };
+                    windowed
+                        .write(MessageType::SandboxFileData, trace_id, &msg.encode_to_vec())
+                        .await?;
+                }
+            }
+            Ok(None) => {
+                let done = sandbox_v1::FileChunk {
+                    done: true,
+                    ..Default::default()
+                };
+                windowed
+                    .write(
+                        MessageType::SandboxFileData,
+                        trace_id,
+                        &done.encode_to_vec(),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Err(e) => {
+                let e = SandboxError::from(e);
+                let err = ErrorResponse::new(e.status_code(), e.to_string());
+                windowed
+                    .write(MessageType::Error, trace_id, &err.encode())
+                    .await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn stream_write_chunks<S>(
+    stream: &mut S,
+    trace_id: &str,
+    writer: Result<FileWriter, ComputerError>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut writer = match writer {
+        Ok(w) => w,
+        Err(e) => {
+            // Drain pipelined client chunks without retaining them in RAM so the
+            // client receives the typed status (e.g. 423 SandboxPaused) instead of EPIPE.
+            drain_client_write_chunks(stream).await;
+            let e = SandboxError::from(e);
+            let err = ErrorResponse::new(e.status_code(), e.to_string());
+            write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
+            return Ok(());
+        }
+    };
+
+    let mut total_bytes = 0usize;
+    loop {
+        match read_message(stream).await {
+            Ok((MessageType::SandboxFileChunk, _, frame)) => {
+                let chunk = match sandbox_v1::FileChunk::decode_from_slice(&frame) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        drop(writer);
+                        let err = ErrorResponse::new(400, format!("decode error: {e}"));
+                        write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
+                        return Ok(());
+                    }
+                };
+                let Some(next_total) = total_bytes
+                    .checked_add(chunk.data.len())
+                    .filter(|&n| n <= MAX_FILE_SIZE)
+                else {
+                    drop(writer);
+                    let err = ErrorResponse::new(
+                        400,
+                        format!("file exceeds the {MAX_FILE_SIZE}-byte write limit"),
+                    );
+                    write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
+                    return Ok(());
+                };
+                total_bytes = next_total;
+
+                if !chunk.data.is_empty() {
+                    for slice in chunk.data.chunks(FILE_STREAM_CHUNK_SIZE) {
+                        if let Err(e) = writer.write_chunk(slice).await {
+                            drop(writer);
+                            if !chunk.done {
+                                drain_client_write_chunks(stream).await;
+                            }
+                            let e = SandboxError::from(e);
+                            let err = ErrorResponse::new(e.status_code(), e.to_string());
+                            write_message(stream, MessageType::Error, trace_id, &err.encode())
+                                .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                if chunk.done {
+                    break;
+                }
+            }
+            Ok((other, _, _)) => {
+                drop(writer);
+                let err =
+                    ErrorResponse::new(400, format!("unexpected frame during write: {other:?}"));
+                write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
+                return Ok(());
+            }
+            Err(e) => {
+                drop(writer);
+                tracing::warn!(error = %e, "write stream ended before done chunk");
+                return Ok(());
+            }
+        }
+    }
+
+    match writer.finish().await {
+        Ok(()) => {
+            write_message(stream, MessageType::SandboxFileWriteResponse, trace_id, &[]).await?;
+        }
+        Err(e) => {
+            let e = SandboxError::from(e);
+            let err = ErrorResponse::new(e.status_code(), e.to_string());
+            write_message(stream, MessageType::Error, trace_id, &err.encode()).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn drain_client_write_chunks<S>(stream: &mut S)
+where
+    S: AsyncRead + Unpin,
+{
+    let mut drained = 0usize;
+    while let Ok((MessageType::SandboxFileChunk, _, frame)) = read_message(stream).await {
+        let Ok(chunk) = sandbox_v1::FileChunk::decode_from_slice(&frame) else {
+            break;
+        };
+        drained = drained.saturating_add(chunk.data.len());
+        if chunk.done || drained > MAX_FILE_SIZE {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

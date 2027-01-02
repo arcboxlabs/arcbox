@@ -39,10 +39,19 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 pub use crate::allocation::NetworkAllocation;
+pub use crate::egress::TapEgressPolicy;
 pub use crate::error::{Result, TapNetError};
 pub use packet_filter::{IptablesLegacy, Nftables, PacketFilter};
 
 pub mod allocation;
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "iptables execution runs on Linux; rule builders and policy types compile everywhere"
+    )
+)]
+pub mod egress;
 pub mod error;
 pub mod guest_network;
 
@@ -215,6 +224,12 @@ pub struct TapNetwork {
     /// Lazily loaded eBPF datapath state (CORE-83).
     #[cfg(target_os = "linux")]
     ebpf: Mutex<ebpf::Engine>,
+    /// Per-VM outbound egress policies configured by the sandbox service.
+    vm_policies: Mutex<HashMap<String, TapEgressPolicy>>,
+    /// Active `vm_id -> tap_name` mapping for live sandboxes.
+    vm_taps: Mutex<HashMap<String, String>>,
+    /// Currently installed per-TAP non-default egress policies.
+    tap_policies: Mutex<HashMap<String, TapEgressPolicy>>,
 }
 
 impl TapNetwork {
@@ -321,6 +336,9 @@ impl TapNetwork {
             packet_filter,
             #[cfg(target_os = "linux")]
             ebpf: Mutex::new(ebpf::Engine::Unloaded),
+            vm_policies: Mutex::new(HashMap::new()),
+            vm_taps: Mutex::new(HashMap::new()),
+            tap_policies: Mutex::new(HashMap::new()),
         })
     }
 
@@ -677,6 +695,12 @@ impl TapNetwork {
         reason = "Linux TAP cleanup is fallible; macOS test builds compile the no-op branch"
     )]
     pub fn release_checked(&self, alloc: &NetworkAllocation) -> Result<()> {
+        self.vm_taps
+            .lock()
+            .unwrap()
+            .retain(|_, tap| tap != &alloc.tap_name);
+        let egress_result = self.clear_tap_egress_policy(&alloc.tap_name);
+
         // Translation state does not die with the device; remove it first
         // (tolerant of absence, so legacy TAPs are a no-op). A failure here
         // must NOT abort the teardown: propagating before the TAP destroy
@@ -693,11 +717,109 @@ impl TapNetwork {
         self.allocated.lock().unwrap().remove(&ip_int);
 
         debug!(tap = %alloc.tap_name, ip = %alloc.ip_address, "releasing network");
+        egress_result?;
         #[cfg(target_os = "linux")]
         {
             translation_result?;
             tap_result?;
         }
+        Ok(())
+    }
+
+    /// Record `policy` for `vm_id` and immediately apply it if `vm_id` already
+    /// owns an active TAP interface.
+    pub fn set_vm_egress_policy(&self, vm_id: &str, policy: TapEgressPolicy) -> Result<()> {
+        let active_tap = {
+            let mut policies = self.vm_policies.lock().unwrap();
+            if policy.is_default_restricted() {
+                policies.remove(vm_id);
+            } else {
+                policies.insert(vm_id.to_owned(), policy.clone());
+            }
+            self.vm_taps.lock().unwrap().get(vm_id).cloned()
+        };
+        if let Some(tap_name) = active_tap {
+            self.set_tap_egress_policy(&tap_name, policy)?;
+        }
+        Ok(())
+    }
+
+    /// Return the configured [`TapEgressPolicy`] for `vm_id` (defaults to
+    /// [`TapEgressPolicy::sandbox_restricted`]).
+    pub fn vm_egress_policy(&self, vm_id: &str) -> TapEgressPolicy {
+        self.vm_policies
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Forget `vm_id`'s stored egress policy and remove any per-TAP rules.
+    pub fn clear_vm_egress_policy(&self, vm_id: &str) -> Result<()> {
+        self.vm_policies.lock().unwrap().remove(vm_id);
+        let tap_name = self.vm_taps.lock().unwrap().remove(vm_id);
+        if let Some(tap_name) = tap_name {
+            self.clear_tap_egress_policy(&tap_name)?;
+        }
+        Ok(())
+    }
+
+    /// Install or replace per-TAP egress rules for `tap_name`.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Linux installs iptables rules; non-Linux test builds track state in memory"
+    )]
+    pub fn set_tap_egress_policy(&self, tap_name: &str, policy: TapEgressPolicy) -> Result<()> {
+        let previous = self.tap_policies.lock().unwrap().get(tap_name).cloned();
+        if previous.as_ref() == Some(&policy) {
+            return Ok(());
+        }
+        self.clear_tap_egress_policy(tap_name)?;
+        if policy.is_default_restricted() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rules = egress::tap_policy_rules(tap_name, self.gateway, &policy);
+            egress::install_iptables_rules(
+                std::path::Path::new(IptablesLegacy::DEFAULT_PATH),
+                &rules,
+            )?;
+        }
+        self.tap_policies
+            .lock()
+            .unwrap()
+            .insert(tap_name.to_owned(), policy);
+        Ok(())
+    }
+
+    /// Remove any per-TAP egress override rules installed for `tap_name`.
+    ///
+    /// When `tap_policies` has no in-memory entry (for example after an
+    /// `arcbox-agent serve` respawn without a VM reboot), sweeps any surviving
+    /// `arcbox-egress:{tap_name}` rules from the kernel chains directly.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Linux removes iptables rules; non-Linux test builds track state in memory"
+    )]
+    pub fn clear_tap_egress_policy(&self, tap_name: &str) -> Result<()> {
+        let previous = self.tap_policies.lock().unwrap().remove(tap_name);
+        #[cfg(target_os = "linux")]
+        {
+            let iptables = std::path::Path::new(IptablesLegacy::DEFAULT_PATH);
+            match previous {
+                Some(prev) => {
+                    let rules = egress::tap_policy_rules(tap_name, self.gateway, &prev);
+                    egress::remove_iptables_rules(iptables, &rules)?;
+                }
+                None => {
+                    egress::sweep_tap_iptables_rules(iptables, tap_name)?;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = previous;
         Ok(())
     }
 

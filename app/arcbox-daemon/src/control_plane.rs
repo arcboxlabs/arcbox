@@ -75,15 +75,106 @@ pub async fn serve(listener: UnixListener, app: axum::Router, shutdown: Cancella
 ///
 /// Each server owns its socket (remove-before-bind) rather than relying on
 /// a central cleanup pass, so a crashed predecessor cannot block startup.
-pub fn bind(socket_path: &std::path::Path) -> Result<UnixListener> {
-    let _ = std::fs::remove_file(socket_path);
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent).context("Failed to create socket directory")?;
+/// The bound socket is always restricted to `0o600` (`V-04`). Its parent is
+/// restricted to `0o700` only when the daemon owns it: either this call
+/// created it, or it is the daemon's own `runtime_dir` (`<data_dir>/run`).
+/// A user-chosen existing parent (`--grpc-socket ~/proj/arcbox.sock`,
+/// `/tmp/arcbox.sock`) keeps its mode and may be reached through a symlink.
+pub fn bind(socket_path: &std::path::Path, runtime_dir: &std::path::Path) -> Result<UnixListener> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        prepare_socket_parent(parent, runtime_dir)?;
     }
-    UnixListener::bind(socket_path).context(format!(
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.is_dir() => {
+            anyhow::bail!(
+                "Refusing to remove directory at socket path: {}",
+                socket_path.display()
+            );
+        }
+        Ok(_) => {
+            std::fs::remove_file(socket_path).with_context(|| {
+                format!("Failed to remove stale socket: {}", socket_path.display())
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Failed to inspect socket: {}", socket_path.display()));
+        }
+    }
+    let listener = UnixListener::bind(socket_path).context(format!(
         "Failed to bind gRPC socket: {}",
         socket_path.display()
-    ))
+    ))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+        let meta = std::fs::symlink_metadata(socket_path).with_context(|| {
+            format!(
+                "Failed to inspect bound gRPC socket: {}",
+                socket_path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_socket(),
+            "Bound control-plane path is not a Unix socket: {}",
+            socket_path.display()
+        );
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "Failed to restrict gRPC socket permissions: {}",
+                    socket_path.display()
+                )
+            })?;
+    }
+    Ok(listener)
+}
+
+/// Creates a missing socket parent and restricts it to `0o700` only when the
+/// daemon owns it (created here, or the daemon's runtime directory).
+fn prepare_socket_parent(parent: &std::path::Path, runtime_dir: &std::path::Path) -> Result<()> {
+    let created = match std::fs::symlink_metadata(parent) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent).context("Failed to create socket directory")?;
+            true
+        }
+        Err(err) => return Err(err).context("Failed to inspect socket directory"),
+    };
+    if !created && !is_same_dir(parent, runtime_dir) {
+        // A user-chosen directory: its mode is the user's decision.
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(parent).context("Failed to inspect socket directory")?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "Socket parent directory must be a real directory, not a symlink: {}",
+        parent.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "Failed to restrict socket directory permissions: {}",
+                    parent.display()
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Compares two directories after canonicalizing both; unresolvable paths never match.
+fn is_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// Builds the router: every service, plus server reflection.
@@ -180,7 +271,7 @@ mod tests {
             Calls::default(),
         );
 
-        let listener = bind(&socket).expect("bind temp socket");
+        let listener = bind(&socket, dir.path()).expect("bind temp socket");
         let shutdown = CancellationToken::new();
         drop(tokio::spawn(serve(listener, app, shutdown.clone())));
         (dir, socket, shutdown)
@@ -439,7 +530,7 @@ mod tests {
             Calls::default(),
         );
         let socket = directory.path().join("api.sock");
-        let listener = bind(&socket).unwrap();
+        let listener = bind(&socket, directory.path()).unwrap();
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(serve(listener, app, shutdown.clone()));
         let set = "/arcbox.v1.MachineService/SetWebPorts";
@@ -684,5 +775,110 @@ mod tests {
         sender.await.expect("sender task");
 
         shutdown.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_enforces_0700_parent_and_0600_socket_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let socket = run_dir.join("arcbox.sock");
+        let listener = bind(&socket, &run_dir).expect("bind private socket");
+        assert_eq!(
+            std::fs::symlink_metadata(&run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Same-UID client connection contract continues to succeed.
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = UnixStream::connect(&socket)
+            .await
+            .expect("same-UID connect");
+        accept.await.unwrap();
+
+        // Missing nested parent directories are created as 0o700 with 0o600 socket.
+        let nested_dir = dir.path().join("nested/private");
+        let nested_sock = nested_dir.join("arcbox.sock");
+        let _nested_listener = bind(&nested_sock, &run_dir).expect("bind nested socket");
+        assert_eq!(
+            std::fs::symlink_metadata(&nested_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&nested_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // A runtime directory that is a symlink is rejected.
+        let real_parent = dir.path().join("real-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        let symlink_parent = dir.path().join("symlink-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        assert!(bind(&symlink_parent.join("arcbox.sock"), &symlink_parent).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_leaves_user_chosen_parent_modes_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir(&run_dir).unwrap();
+
+        // `--grpc-socket ~/proj/arcbox.sock`: the project dir stays 0755.
+        let project = dir.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = project.join("arcbox.sock");
+        let listener = bind(&socket, &run_dir).expect("bind in a user directory");
+        assert_eq!(mode(&project), 0o755);
+        assert_eq!(mode(&socket), 0o600);
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = UnixStream::connect(&socket)
+            .await
+            .expect("same-UID connect");
+        accept.await.unwrap();
+
+        // A user-chosen parent reached through a symlink (macOS `/tmp`) binds
+        // and its target keeps its mode.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&project, &linked).unwrap();
+        let linked_socket = linked.join("other.sock");
+        let _linked_listener = bind(&linked_socket, &run_dir).expect("bind through symlink");
+        assert_eq!(mode(&project), 0o755);
+        assert_eq!(mode(&linked_socket), 0o600);
     }
 }

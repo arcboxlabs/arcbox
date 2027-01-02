@@ -104,6 +104,7 @@ impl FsServer {
         let dispatcher_config = DispatcherConfig {
             entry_timeout: self.config.cache_profile.entry_timeout().as_secs(),
             attr_timeout: self.config.cache_profile.attr_timeout().as_secs(),
+            read_only: self.config.read_only,
         };
         let dispatcher = FuseDispatcher::new(Arc::clone(&fs), dispatcher_config);
 
@@ -182,7 +183,9 @@ impl FuseRequestHandler for FsServer {
 
     fn on_init(&self, session: &FuseSession) {
         if let Some(fs) = &self.fs {
-            fs.set_writeback_cache(session.flags() & crate::fuse::FUSE_WRITEBACK_CACHE != 0);
+            let writeback = !self.config.read_only
+                && (session.flags() & crate::fuse::FUSE_WRITEBACK_CACHE != 0);
+            fs.set_writeback_cache(writeback);
         }
         tracing::info!(
             "FsServer received FUSE_INIT: version {}.{}, max_readahead={}, max_write={}",
@@ -220,6 +223,7 @@ mod tests {
             cache_profile: CacheProfile::Dynamic,
             cache_timeout: 1,
             negative_cache_ttl: 1,
+            read_only: false,
         };
 
         let mut server = FsServer::new(config);
@@ -254,6 +258,7 @@ mod tests {
             cache_profile: CacheProfile::Dynamic,
             cache_timeout: 1,
             negative_cache_ttl: 1,
+            read_only: false,
         };
 
         let mut server = FsServer::new(config);
@@ -303,6 +308,7 @@ mod tests {
             cache_profile: CacheProfile::Dynamic,
             cache_timeout: 1,
             negative_cache_ttl: 1,
+            read_only: false,
         };
 
         let server = FsServer::new(config);

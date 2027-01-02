@@ -383,6 +383,15 @@ impl NegativeCache {
         }
     }
 
+    /// Invalidates `prefix`, its parent directory, and all cached descendant
+    /// paths under `prefix` (used on directory renames).
+    pub fn invalidate_prefix(&self, prefix: &Path) {
+        self.entries.retain(|key, _| !key.starts_with(prefix));
+        if let Some(parent) = prefix.parent() {
+            self.entries.remove(parent);
+        }
+    }
+
     /// Removes all expired entries from the cache.
     ///
     /// This is called automatically when the cache reaches capacity,

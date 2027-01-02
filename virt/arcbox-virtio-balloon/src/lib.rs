@@ -132,6 +132,9 @@ pub struct VirtioBalloon {
 impl VirtioBalloon {
     /// VirtIO 1.0 feature — required.
     pub const FEATURE_VERSION_1: u64 = 1 << virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
+    /// Maximum per-chain PFN payload size (`1 MiB`, 262,144 PFNs = 1 GiB per chain).
+    /// Bounds host allocation on inflate/deflate descriptor chains.
+    pub const MAX_PFN_CHAIN_BYTES: usize = 1024 * 1024;
 
     /// Creates a new balloon device in the reset state, releasing pages
     /// with [`MadviseReleaser`].
@@ -273,7 +276,7 @@ impl VirtioDevice for VirtioBalloon {
     fn process_queue(
         &mut self,
         queue_idx: u16,
-        memory: &mut [u8],
+        memory: &arcbox_virtio_core::GuestMemWriter,
         queue_config: &QueueConfig,
     ) -> arcbox_virtio_core::Result<Vec<(u16, u32)>> {
         if !queue_config.ready || queue_config.size == 0 {
@@ -288,17 +291,8 @@ impl VirtioDevice for VirtioBalloon {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `memory` is the guest RAM slice; the queue accesses it only
-        // through the GuestMemWriter built here, and `memory` is not touched
-        // directly while the queue is alive.
-        let mem = std::sync::Arc::new(unsafe {
-            arcbox_virtio_core::GuestMemWriter::new(
-                memory.as_mut_ptr(),
-                memory.len(),
-                queue_config.gpa_base as usize,
-            )
-        });
-        let mut queue = arcbox_virtio_core::SplitQueue::new(mem, queue_idx, queue_config, false);
+        let mut queue =
+            arcbox_virtio_core::SplitQueue::from_borrowed(memory, queue_idx, queue_config, false);
         // Every chain taken below is returned before this call ends, so the
         // avail cursor is the guest's used.idx. Deriving it keeps the device
         // free of queue state a checkpoint would have to carry.
@@ -311,6 +305,24 @@ impl VirtioDevice for VirtioBalloon {
 
         let mut completions = Vec::new();
         while let Some(chain) = queue.pop_avail() {
+            if queue_idx == QUEUE_INFLATE || queue_idx == QUEUE_DEFLATE {
+                let pfn_bytes_total = chain
+                    .descriptors
+                    .iter()
+                    .filter(|d| !d.is_write())
+                    .try_fold(0usize, |acc, d| acc.checked_add(d.len as usize));
+                if pfn_bytes_total.is_none_or(|n| n > Self::MAX_PFN_CHAIN_BYTES) {
+                    tracing::warn!(
+                        "virtio-balloon: PFN chain {} exceeds max byte budget ({} bytes), skipping",
+                        chain.head_idx,
+                        Self::MAX_PFN_CHAIN_BYTES,
+                    );
+                    queue.push_used(chain.head_idx, 0);
+                    completions.push((chain.head_idx, 0));
+                    continue;
+                }
+            }
+
             let mut chain_pages_handled = 0u32;
             for desc in &chain.descriptors {
                 match queue_idx {
@@ -508,6 +520,13 @@ mod tests {
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
 
+        fn writer(&self) -> arcbox_virtio_core::GuestMemWriter {
+            // SAFETY: ptr/len describe the live private mapping owned by TestRam.
+            unsafe {
+                arcbox_virtio_core::GuestMemWriter::new(self.ptr, self.len, self.gpa_base as usize)
+            }
+        }
+
         fn cfg(&self) -> QueueConfig {
             QueueConfig {
                 desc_addr: self.gpa_base + DESC_OFF,
@@ -601,7 +620,9 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, 2 * host, F_WRITE, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(completions, vec![(0, 0)]);
         assert_eq!(ram.used_idx(), 1, "chain must be returned to the guest");
         assert_eq!(
@@ -632,7 +653,8 @@ mod tests {
         let host = release::host_page_size();
         ram.write_desc(0, GPA_BASE + DATA_OFF, host as u32, F_WRITE, 0);
         ram.publish_avail(0, 0);
-        b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        b.process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(
             *recorder.0.lock().unwrap(),
             vec![(GPA_BASE + DATA_OFF, host)]
@@ -651,7 +673,7 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, host as u32, F_WRITE, 0);
         ram.publish_avail(0, 0);
         before
-            .process_queue(QUEUE_REPORTING, ram.slice(), &cfg)
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
             .unwrap();
 
         let recorder = std::sync::Arc::new(Recorder::default());
@@ -666,7 +688,7 @@ mod tests {
         );
         ram.publish_avail(1, 1);
         after
-            .process_queue(QUEUE_REPORTING, ram.slice(), &cfg)
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
             .unwrap();
         assert_eq!(
             *recorder.0.lock().unwrap(),
@@ -710,7 +732,7 @@ mod tests {
         ram.write_desc(0, GPA_BASE + list_off, bytes.len() as u32, 0, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_INFLATE, ram.slice(), &cfg).unwrap();
+        let completions = b.process_queue(QUEUE_INFLATE, &ram.writer(), &cfg).unwrap();
         assert_eq!(completions, vec![(0, 0)]);
         assert_eq!(b.inflated_total() as u64, per_host, "exactly one host page");
     }
@@ -744,7 +766,9 @@ mod tests {
             ram.publish_avail(pos, head);
         }
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(completions.len(), 4, "all chains complete");
         assert_eq!(ram.used_idx(), 4);
         assert_eq!(b.inflated_total(), 0, "no hostile range may be released");
@@ -759,7 +783,9 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, BALLOON_PAGE_SIZE as u32, 0, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert_eq!(completions, vec![(0, 0)]);
         assert_eq!(b.inflated_total(), 0);
     }
@@ -775,7 +801,9 @@ mod tests {
         ram.write_desc(0, GPA_BASE + DATA_OFF, BALLOON_PAGE_SIZE as u32, F_WRITE, 0);
         ram.publish_avail(0, 0);
 
-        let completions = b.process_queue(QUEUE_REPORTING, ram.slice(), &cfg).unwrap();
+        let completions = b
+            .process_queue(QUEUE_REPORTING, &ram.writer(), &cfg)
+            .unwrap();
         assert!(completions.is_empty(), "unnegotiated queue must be inert");
         assert_eq!(ram.used_idx(), 0);
     }
@@ -787,9 +815,40 @@ mod tests {
     }
 
     #[test]
+    fn inflate_rejects_oversized_pfn_chain_while_completing_descriptor() {
+        let mut ram = TestRam::new(GPA_BASE);
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let mut b = VirtioBalloon::with_releaser(Box::new(std::sync::Arc::clone(&recorder)));
+        b.ack_features(b.features());
+        let cfg = ram.cfg();
+
+        // Single read-only descriptor exceeding MAX_PFN_CHAIN_BYTES (1 MiB) and
+        // a second chain overflowing usize/u32 addition across two descriptors.
+        ram.write_desc(
+            0,
+            GPA_BASE + DATA_OFF,
+            (VirtioBalloon::MAX_PFN_CHAIN_BYTES + 4) as u32,
+            0,
+            0,
+        );
+        ram.write_desc(1, GPA_BASE + DATA_OFF, u32::MAX, 1, 2); // F_NEXT = 1
+        ram.write_desc(2, GPA_BASE + DATA_OFF, u32::MAX, 0, 0);
+        ram.publish_avail(0, 0);
+        ram.publish_avail(1, 1);
+
+        let completions = b.process_queue(QUEUE_INFLATE, &ram.writer(), &cfg).unwrap();
+        assert_eq!(completions, vec![(0, 0), (1, 0)]);
+        assert_eq!(ram.used_idx(), 2);
+        assert!(recorder.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn process_queue_returns_empty_when_queue_not_ready() {
         let mut b = VirtioBalloon::new();
         let mut ram = vec![0u8; 4096];
+        // SAFETY: `ram` outlives `writer`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(ram.as_mut_ptr(), ram.len(), 0) };
         let qc = QueueConfig {
             desc_addr: 0,
             avail_addr: 0,
@@ -798,7 +857,7 @@ mod tests {
             ready: false,
             gpa_base: 0,
         };
-        let c = b.process_queue(QUEUE_INFLATE, &mut ram, &qc).unwrap();
+        let c = b.process_queue(QUEUE_INFLATE, &writer, &qc).unwrap();
         assert_eq!(c, []);
     }
 
@@ -806,6 +865,9 @@ mod tests {
     fn process_queue_ignores_unknown_queue_index() {
         let mut b = VirtioBalloon::new();
         let mut ram = vec![0u8; 4096];
+        // SAFETY: `ram` outlives `writer`.
+        let writer =
+            unsafe { arcbox_virtio_core::GuestMemWriter::new(ram.as_mut_ptr(), ram.len(), 0) };
         let qc = QueueConfig {
             desc_addr: 0,
             avail_addr: 0,
@@ -814,7 +876,7 @@ mod tests {
             ready: true,
             gpa_base: 0,
         };
-        let c = b.process_queue(42, &mut ram, &qc).unwrap();
+        let c = b.process_queue(42, &writer, &qc).unwrap();
         assert_eq!(c, []);
     }
 }

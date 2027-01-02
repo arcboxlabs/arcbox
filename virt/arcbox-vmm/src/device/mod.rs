@@ -9,6 +9,7 @@
 //! `bridge_net`, `vsock`) for VMM-driven setup and bookkeeping.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arcbox_virtio::{DeviceStatus, QueueConfig, VirtioDevice};
@@ -21,6 +22,7 @@ mod checksum;
 mod completion;
 mod debug;
 mod dispatch;
+pub(crate) mod fs_worker;
 mod mmio_state;
 pub(crate) mod net_worker;
 mod poll;
@@ -111,13 +113,16 @@ pub struct DeviceManager {
     next_id: u32,
     /// MMIO address to device mapping.
     mmio_map: HashMap<u64, DeviceId>,
-    /// Base pointer to guest physical memory (set by custom HV path).
-    guest_ram_base: Option<*mut u8>,
+    /// Base pointer to guest physical memory (set by custom HV path, cleared before unmap).
+    guest_ram_base: AtomicPtr<u8>,
     /// Size of guest physical memory in bytes.
-    guest_ram_size: usize,
+    guest_ram_size: AtomicUsize,
     /// GPA where the guest RAM region starts (e.g. 0x40000000).
     /// Used to translate descriptor GPAs to memory slice offsets.
-    guest_ram_gpa: u64,
+    guest_ram_gpa: AtomicU64,
+    /// Shared GPA-keyed guest memory accessor (avoids constructing whole-RAM
+    /// `&mut [u8]` slices while vCPUs and workers access guest RAM).
+    guest_mem: RwLock<Option<Arc<arcbox_virtio::GuestMemWriter>>>,
     /// IRQ trigger callback for injecting interrupts into the guest.
     irq_callback: Option<DeviceIrqCallback>,
     /// DeviceId of the primary VirtioNet (NIC1) for targeted IRQ delivery
@@ -159,6 +164,8 @@ pub struct DeviceManager {
     /// configured. Carried here from device registration so the HV start path
     /// can hand it to the `console_rx_worker`. Same `Arc` is the console's `io`.
     debug_console_socket: Option<Arc<Mutex<arcbox_virtio::console::SocketConsole>>>,
+    /// Wakeup callback for the 0 Hz `console-io` kqueue worker.
+    console_doorbell: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Per-block-device async I/O worker handles. When present, QUEUE_NOTIFY
     /// for block devices is dispatched to the worker instead of processing
     /// synchronously on the vCPU thread.
@@ -170,8 +177,14 @@ pub struct DeviceManager {
     /// `blk_io_worker_loop` return `Err(RecvError)` and the worker thread
     /// exit promptly — see ABX-364.
     blk_workers: Mutex<HashMap<DeviceId, crate::blk_worker::BlkWorkerHandle>>,
-    /// Network RX worker lifecycle (resource collection + spawn + join).
+    /// Per-VirtioFS-share async worker handles so FUSE I/O runs off vCPU threads.
+    fs_workers: Mutex<HashMap<DeviceId, fs_worker::FsWorkerHandle>>,
+    /// Async balloon worker doorbells so Stage-2 page unmap/remap runs off vCPU threads.
+    balloon_workers: Mutex<HashMap<DeviceId, Arc<fs_worker::QueueDoorbell>>>,
+    /// Primary NIC (NIC1) network RX worker lifecycle (resource collection + spawn + join).
     net_rx_worker: net_worker::NetRxWorkerSlot,
+    /// Bridge NIC (NIC2) network RX worker lifecycle (`RxInjectThread`).
+    bridge_rx_worker: net_worker::NetRxWorkerSlot,
 }
 
 // SAFETY: `DeviceManager` contains several types that are not `Send`/`Sync`
@@ -207,9 +220,10 @@ impl DeviceManager {
             devices: HashMap::new(),
             next_id: 0,
             mmio_map: HashMap::new(),
-            guest_ram_base: None,
-            guest_ram_size: 0,
-            guest_ram_gpa: 0,
+            guest_ram_base: AtomicPtr::new(std::ptr::null_mut()),
+            guest_ram_size: AtomicUsize::new(0),
+            guest_ram_gpa: AtomicU64::new(0),
+            guest_mem: RwLock::new(None),
             irq_callback: None,
             primary_net_device_id: None,
             primary_net: None,
@@ -221,8 +235,12 @@ impl DeviceManager {
             vsock: None,
             console: None,
             debug_console_socket: None,
+            console_doorbell: Mutex::new(None),
             blk_workers: Mutex::new(HashMap::new()),
-            net_rx_worker: net_worker::NetRxWorkerSlot::new(),
+            fs_workers: Mutex::new(HashMap::new()),
+            balloon_workers: Mutex::new(HashMap::new()),
+            net_rx_worker: net_worker::NetRxWorkerSlot::new(true),
+            bridge_rx_worker: net_worker::NetRxWorkerSlot::new(false),
         }
     }
 
@@ -243,9 +261,59 @@ impl DeviceManager {
     /// * `gpa_base` is the guest physical address where `base` is mapped;
     ///   descriptor GPAs are translated by subtracting `gpa_base`.
     pub unsafe fn set_guest_memory(&mut self, base: *mut u8, size: usize, gpa_base: u64) {
-        self.guest_ram_base = Some(base);
-        self.guest_ram_size = size;
-        self.guest_ram_gpa = gpa_base;
+        self.guest_ram_base.store(base, Ordering::Release);
+        self.guest_ram_size.store(size, Ordering::Release);
+        self.guest_ram_gpa.store(gpa_base, Ordering::Release);
+        let writer = if !base.is_null() && size > 0 {
+            // SAFETY: upheld by caller contract on `set_guest_memory`.
+            Some(Arc::new(unsafe {
+                arcbox_virtio::GuestMemWriter::new(base, size, gpa_base as usize)
+            }))
+        } else {
+            None
+        };
+        *self
+            .guest_mem
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
+    }
+
+    /// Atomically clears all guest memory pointers and device contexts.
+    ///
+    /// Must be called after vCPU and I/O worker threads have joined and
+    /// BEFORE unmapping guest RAM so post-stop observers (such as
+    /// `virtio_debug()`) never dereference dangling memory.
+    pub fn clear_guest_memory(&self) {
+        *self
+            .guest_mem
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.guest_ram_base
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
+        self.guest_ram_size.store(0, Ordering::SeqCst);
+        if let Some(ref net) = self.primary_net
+            && let Ok(mut dev) = net.lock()
+        {
+            dev.unbind_ctx();
+        }
+        if let Some(ref net) = self.bridge_net
+            && let Ok(mut dev) = net.lock()
+        {
+            dev.unbind_ctx();
+        }
+        if let Some(ref vsock) = self.vsock
+            && let Ok(mut dev) = vsock.lock()
+        {
+            dev.unbind_ctx();
+        }
+    }
+
+    /// Returns a cloned handle to the GPA-keyed guest memory accessor, if active.
+    pub(crate) fn guest_memory(&self) -> Option<Arc<arcbox_virtio::GuestMemWriter>> {
+        self.guest_mem
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Sets the callback used to inject interrupts into the guest.
@@ -364,6 +432,34 @@ impl DeviceManager {
         self.debug_console_socket.as_ref()
     }
 
+    /// Installs the doorbell callback used to wake the 0 Hz `console-io` worker.
+    pub fn set_console_doorbell(&self, doorbell: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .console_doorbell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(doorbell);
+    }
+
+    /// Wakes the 0 Hz `console-io` worker (on guest RX buffer refill or shutdown).
+    pub fn wake_console_rx(&self) {
+        let cb = self
+            .console_doorbell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// Wakes the 0 Hz `vsock-io` worker (on guest RX buffer refill or shutdown).
+    pub fn wake_vsock_rx(&self) {
+        self.vsock_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wake();
+    }
+
     /// Registers a typed handle to the bridge VirtioNet (NIC2) and binds
     /// its `DeviceCtx` (guest memory + IRQ trigger). Must be called after
     /// `set_guest_memory` + `set_irq_callback` so both ingredients exist,
@@ -395,42 +491,24 @@ impl DeviceManager {
     /// device's GSI and MMIO state. Returns `None` if prerequisites are
     /// missing — caller decides whether to tolerate the absence.
     fn build_device_ctx(&self, device_id: DeviceId) -> Option<arcbox_virtio::DeviceCtx> {
-        let ram_base = self.guest_ram_base?;
-        if self.guest_ram_size == 0 {
-            return None;
-        }
+        let mem = self.guest_memory()?;
         let device = self.devices.get(&device_id)?;
         let irq = device.info.irq?;
         let mmio_arc = device.mmio_state.as_ref()?.clone();
         let irq_callback = self.irq_callback.as_ref()?.clone();
 
-        // SAFETY: `ram_base` is the host mapping returned by the platform
-        // hypervisor and is valid for `guest_ram_size` bytes for the
-        // lifetime of the DeviceManager (same contract as the other
-        // GuestMemWriter constructions in this crate).
-        let mem = unsafe {
-            arcbox_virtio::GuestMemWriter::new(
-                ram_base,
-                self.guest_ram_size,
-                self.guest_ram_gpa as usize,
-            )
-        };
-
         let completion = IoCompletion::new(mmio_arc, irq, irq_callback);
         let raise_irq: Arc<dyn Fn(u32) + Send + Sync> =
             Arc::new(move |reason: u32| completion.raise(reason));
 
-        Some(arcbox_virtio::DeviceCtx {
-            mem: Arc::new(mem),
-            raise_irq,
-        })
+        Some(arcbox_virtio::DeviceCtx { mem, raise_irq })
     }
 
-    /// Sets the bridge NIC host fd (NIC2 — vmnet bridge). The fd is stored
-    /// on the bridge `VirtioNet` itself via `NetPort`; DeviceManager no
-    /// longer owns it.
-    pub fn set_bridge_host_fd(&mut self, fd: std::os::unix::io::RawFd, _device_id: DeviceId) {
+    /// Sets the bridge NIC host fd (NIC2 — vmnet bridge).
+    pub fn set_bridge_host_fd(&mut self, fd: std::os::unix::io::RawFd, device_id: DeviceId) {
         use arcbox_virtio::net::NetPort;
+        self.bridge_net_device_id = Some(device_id);
+        self.bridge_rx_worker.set_host_fd(fd);
         let Some(bridge) = self.bridge_net.as_ref() else {
             tracing::error!("set_bridge_host_fd called before set_bridge_net");
             return;
@@ -450,17 +528,18 @@ impl DeviceManager {
 
     /// Returns the guest RAM base pointer (for worker thread context).
     pub fn guest_ram_base_ptr(&self) -> Option<*mut u8> {
-        self.guest_ram_base
+        let ptr = self.guest_ram_base.load(Ordering::Acquire);
+        (!ptr.is_null()).then_some(ptr)
     }
 
     /// Returns the guest RAM size.
     pub fn guest_ram_size(&self) -> usize {
-        self.guest_ram_size
+        self.guest_ram_size.load(Ordering::Acquire)
     }
 
     /// Returns the guest RAM GPA base.
     pub fn guest_ram_gpa(&self) -> u64 {
-        self.guest_ram_gpa
+        self.guest_ram_gpa.load(Ordering::Acquire)
     }
 
     /// Returns a reference to a registered device by ID.
@@ -489,6 +568,50 @@ impl DeviceManager {
             .clear();
     }
 
+    /// Registers an async VirtioFS worker handle for `device_id`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_fs_worker(&self, device_id: DeviceId, handle: fs_worker::FsWorkerHandle) {
+        self.fs_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(device_id, handle);
+    }
+
+    /// Signals and drops all async VirtioFS worker handles so their threads exit.
+    pub fn clear_fs_workers(&self) {
+        let mut map = self
+            .fs_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in map.drain() {
+            handle.shutdown();
+        }
+    }
+
+    /// Registers an async VirtioBalloon worker doorbell for `device_id`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_balloon_worker(
+        &self,
+        device_id: DeviceId,
+        doorbell: Arc<fs_worker::QueueDoorbell>,
+    ) {
+        self.balloon_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(device_id, doorbell);
+    }
+
+    /// Signals and drops all async VirtioBalloon worker doorbells so their threads exit.
+    pub fn clear_balloon_workers(&self) {
+        let mut map = self
+            .balloon_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, doorbell) in map.drain() {
+            doorbell.shutdown();
+        }
+    }
+
     /// Stores the hooks that the net-io worker thread needs for interrupt
     /// injection and vCPU cancellation. Called once from `start_darwin_hv`
     /// before the `DeviceManager` Arc is shared.
@@ -496,19 +619,30 @@ impl DeviceManager {
         &mut self,
         irq_callback: Arc<dyn Fn(crate::irq::Irq, bool) -> crate::error::Result<()> + Send + Sync>,
     ) {
-        self.net_rx_worker.set_hooks(irq_callback);
+        self.net_rx_worker.set_hooks(Arc::clone(&irq_callback));
+        self.bridge_rx_worker.set_hooks(irq_callback);
     }
 
     /// Stores the VM-wide `running` flag so the DRIVER_OK handler can
-    /// pass it to the net-io worker context.
+    /// pass it to the net-io worker contexts.
     pub fn set_running(&mut self, running: Arc<std::sync::atomic::AtomicBool>) {
-        self.net_rx_worker.set_running(running);
+        self.net_rx_worker.set_running(Arc::clone(&running));
+        self.bridge_rx_worker.set_running(running);
     }
 
     /// Stores the RX inject channel so the DRIVER_OK handler can take it
     /// and spawn the `RxInjectThread`.
     pub fn set_rx_inject_channel(&mut self, rx: crossbeam_channel::Receiver<Vec<u8>>) {
         self.net_rx_worker.set_rx_inject_channel(rx);
+    }
+
+    /// Stores the event-driven idle waker/waiter pair for `RxInjectThread`.
+    pub fn set_rx_inject_wake(
+        &mut self,
+        waker: arcbox_net_inject::wake::InjectWaker,
+        waiter: arcbox_net_inject::wake::InjectWaiter,
+    ) {
+        self.net_rx_worker.set_rx_inject_wake(waker, waiter);
     }
 
     /// Stores the inline connection channel so the DRIVER_OK handler can
@@ -523,6 +657,25 @@ impl DeviceManager {
     /// Takes the net-io worker thread handle for join on shutdown.
     pub fn take_net_rx_worker_handle(&self) -> Option<std::thread::JoinHandle<()>> {
         self.net_rx_worker.take_handle()
+    }
+
+    /// Stores the bridge NIC (NIC2) RX inject channel for `RxInjectThread`.
+    pub fn set_bridge_rx_inject_channel(&mut self, rx: crossbeam_channel::Receiver<Vec<u8>>) {
+        self.bridge_rx_worker.set_rx_inject_channel(rx);
+    }
+
+    /// Stores the event-driven idle waker/waiter pair for the bridge `RxInjectThread`.
+    pub fn set_bridge_rx_inject_wake(
+        &mut self,
+        waker: arcbox_net_inject::wake::InjectWaker,
+        waiter: arcbox_net_inject::wake::InjectWaiter,
+    ) {
+        self.bridge_rx_worker.set_rx_inject_wake(waker, waiter);
+    }
+
+    /// Takes the bridge NIC RX worker thread handle for join on shutdown.
+    pub fn take_bridge_rx_worker_handle(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.bridge_rx_worker.take_handle()
     }
 
     /// Spawns the net-io worker thread if `device_id` is the primary VirtioNet
@@ -545,7 +698,7 @@ impl DeviceManager {
             tracing::warn!("net-io: device has no IRQ");
             return;
         };
-        let Some(guest_base) = self.guest_ram_base else {
+        let Some(guest_base) = self.guest_ram_base_ptr() else {
             tracing::warn!("net-io: guest_ram_base not set");
             return;
         };
@@ -554,8 +707,42 @@ impl DeviceManager {
             mmio_arc,
             irq,
             guest_base,
-            self.guest_ram_size,
-            self.guest_ram_gpa,
+            self.guest_ram_size(),
+            self.guest_ram_gpa(),
+            "rx-inject",
+        );
+    }
+
+    /// Spawns the bridge NIC (NIC2) `RxInjectThread` once the guest drives
+    /// `bridge_net` to `DRIVER_OK`.
+    pub(super) fn maybe_spawn_bridge_rx_worker(
+        &self,
+        device_id: DeviceId,
+        mmio_arc: &Arc<RwLock<VirtioMmioState>>,
+    ) {
+        if self.bridge_net_device_id != Some(device_id) {
+            return;
+        }
+        let device = match self.devices.get(&device_id) {
+            Some(d) if d.info.device_type == DeviceType::VirtioNet => d,
+            _ => return,
+        };
+        let Some(irq) = device.info.irq else {
+            tracing::warn!("bridge-rx: device has no IRQ");
+            return;
+        };
+        let Some(guest_base) = self.guest_ram_base_ptr() else {
+            tracing::warn!("bridge-rx: guest_ram_base not set");
+            return;
+        };
+
+        self.bridge_rx_worker.try_spawn(
+            mmio_arc,
+            irq,
+            guest_base,
+            self.guest_ram_size(),
+            self.guest_ram_gpa(),
+            "rx-inject-bridge",
         );
     }
 

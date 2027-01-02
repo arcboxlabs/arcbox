@@ -19,6 +19,10 @@ pub type hv_vcpu_t = u64;
 pub type hv_vcpu_exit_t = *const HvVcpuExitInfo;
 pub type hv_ipa_t = u64;
 pub type hv_memory_flags_t = u64;
+pub type hv_allocate_flags_t = u64;
+
+/// Default flags for [`hv_vm_allocate`] (`<Hypervisor/hv_vm_allocate.h>`).
+pub const HV_ALLOCATE_DEFAULT: hv_allocate_flags_t = 0;
 
 // ---------------------------------------------------------------------------
 // Memory permission flags
@@ -133,6 +137,12 @@ unsafe extern "C" {
     pub fn hv_vm_destroy() -> hv_return_t;
 
     // Guest physical memory management
+    pub fn hv_vm_allocate(
+        uvap: *mut *mut c_void,
+        size: usize,
+        flags: hv_allocate_flags_t,
+    ) -> hv_return_t;
+    pub fn hv_vm_deallocate(uva: *mut c_void, size: usize) -> hv_return_t;
     pub fn hv_vm_map(
         addr: *mut u8,
         ipa: hv_ipa_t,
@@ -197,6 +207,53 @@ unsafe extern "C" {
     pub fn hv_vcpu_set_trap_debug_exceptions(vcpu: hv_vcpu_t, enable: bool) -> hv_return_t;
     pub fn hv_vcpu_set_trap_debug_reg_accesses(vcpu: hv_vcpu_t, enable: bool) -> hv_return_t;
 
+}
+
+// ---------------------------------------------------------------------------
+// Stage-2 (IPA) granule, macOS 26+
+// ---------------------------------------------------------------------------
+
+/// `hv_ipa_granule_t`: a 4 KiB stage-2 translation granule.
+pub const HV_IPA_GRANULE_4KB: u32 = 0;
+/// `hv_ipa_granule_t`: a 16 KiB stage-2 translation granule.
+pub const HV_IPA_GRANULE_16KB: u32 = 1;
+
+/// `hv_vm_config_set_ipa_granule(config, granule)`.
+pub type hv_vm_config_set_ipa_granule_fn =
+    unsafe extern "C" fn(config: *mut c_void, granule: u32) -> hv_return_t;
+/// `hv_vm_config_get_ipa_granule(config, &granule)`.
+pub type hv_vm_config_get_ipa_granule_fn =
+    unsafe extern "C" fn(config: *mut c_void, granule: *mut u32) -> hv_return_t;
+
+/// Looks up `hv_vm_config_set_ipa_granule` and `hv_vm_config_get_ipa_granule`.
+///
+/// Both exist only on macOS 26 and later, so linking them directly would stop
+/// the binary from loading on older systems. Returns `None` there, where the
+/// framework always uses its default granule.
+pub fn ipa_granule_fns() -> Option<(
+    hv_vm_config_set_ipa_granule_fn,
+    hv_vm_config_get_ipa_granule_fn,
+)> {
+    // SAFETY: `dlsym` with `RTLD_DEFAULT` and NUL-terminated names only reads
+    // the loaded images' symbol tables. Hypervisor.framework is linked above,
+    // so its exports are visible.
+    let (set, get) = unsafe {
+        (
+            libc::dlsym(libc::RTLD_DEFAULT, c"hv_vm_config_set_ipa_granule".as_ptr()),
+            libc::dlsym(libc::RTLD_DEFAULT, c"hv_vm_config_get_ipa_granule".as_ptr()),
+        )
+    };
+    if set.is_null() || get.is_null() {
+        return None;
+    }
+    // SAFETY: both symbols are the framework functions declared in
+    // `<Hypervisor/hv_vm_config.h>` with exactly these signatures.
+    unsafe {
+        Some((
+            std::mem::transmute::<*mut c_void, hv_vm_config_set_ipa_granule_fn>(set),
+            std::mem::transmute::<*mut c_void, hv_vm_config_get_ipa_granule_fn>(get),
+        ))
+    }
 }
 
 /// `hv_vcpu_set_simd_fp_reg(vcpu, reg, value)`, with the 128-bit `value`

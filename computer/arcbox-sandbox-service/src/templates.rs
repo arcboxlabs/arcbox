@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
+use arcbox_computer_runtime::ComputerNetworkSpec;
 use arcbox_computer_runtime::template_catalog::{
     TemplateDefaultsSpec, TemplateEntry, WarmArtifact, compute_digest,
 };
@@ -83,6 +84,32 @@ pub fn merge_template_defaults(
     }
 }
 
+/// Fold a catalog template's defaults (including optional `NetworkSpec`) into `request`.
+pub fn merge_template_defaults_with_network(
+    request: &mut sandbox_v1::CreateSandboxRequest,
+    defaults: &TemplateDefaultsSpec,
+    network: Option<&ComputerNetworkSpec>,
+) {
+    merge_template_defaults(request, defaults);
+    if request.network.as_option().is_none()
+        && let Some(net) = network
+    {
+        request.network = Some(convert::network_spec_to_proto(net)).into();
+    }
+}
+
+fn digest_source_with_network(
+    source_identity: &str,
+    network: Option<&ComputerNetworkSpec>,
+) -> String {
+    match network {
+        None => source_identity.to_owned(),
+        Some(net) => format!(
+            "{source_identity}\0network={}",
+            serde_json::to_string(net).expect("serializing ComputerNetworkSpec cannot fail")
+        ),
+    }
+}
 /// Content-addressed tag for a Dockerfile build:
 /// `arcbox-template-build:<sha256[..16]>` of the Dockerfile bytes.
 fn dockerfile_tag(dockerfile: &[u8]) -> String {
@@ -117,7 +144,8 @@ impl SandboxService {
             .map_err(|e| SandboxError::Decode(e.to_string()))?;
         arcbox_computer_runtime::template_catalog::validate_template_name(&req.name)
             .map_err(SandboxError::from)?;
-        let defaults = convert::template_defaults_from_proto(&req.defaults)?;
+        let (defaults, network_default) =
+            convert::template_defaults_with_network_from_proto(&req.defaults)?;
         let source = req.source.clone().ok_or_else(|| {
             SandboxError::InvalidArgument(
                 "build source is required: docker_ref, dockerfile, or snapshot_id".into(),
@@ -132,6 +160,7 @@ impl SandboxService {
                     &image,
                     ImageOrigin::Reference,
                     defaults,
+                    network_default,
                     labels,
                     req.prewarm,
                 )
@@ -142,6 +171,7 @@ impl SandboxService {
                     &req.name,
                     &dockerfile,
                     defaults,
+                    network_default,
                     labels,
                     req.prewarm,
                 )
@@ -150,8 +180,14 @@ impl SandboxService {
             // `prewarm` is ignored for snapshot sources — warm by
             // construction, per the proto.
             Source::SnapshotId(snapshot_id) => {
-                self.build_template_from_snapshot(&req.name, &snapshot_id, defaults, labels)
-                    .await
+                self.build_template_from_snapshot(
+                    &req.name,
+                    &snapshot_id,
+                    defaults,
+                    network_default,
+                    labels,
+                )
+                .await
             }
         }
     }
@@ -164,6 +200,7 @@ impl SandboxService {
         name: &str,
         snapshot_id: &str,
         defaults: TemplateDefaultsSpec,
+        network_default: Option<ComputerNetworkSpec>,
         labels: HashMap<String, String>,
     ) -> Result<sandbox_v1::Template, SandboxError> {
         if snapshot_id.trim().is_empty() {
@@ -180,7 +217,8 @@ impl SandboxService {
         // re-promoting the same source must reproduce the digest so Publish
         // stays idempotent and canonical refs pin content. Displaced copies
         // are released by snapshot id, which needs no digest involvement.
-        let digest = compute_digest(snapshot_id, Some("promoted"), &defaults, &labels);
+        let digest_source = digest_source_with_network(snapshot_id, network_default.as_ref());
+        let digest = compute_digest(&digest_source, Some("promoted"), &defaults, &labels);
         // Any failure between the committed copy and its registration must
         // take the copy with it, or it sits orphaned outside every listing.
         let rootfs_bytes = match tokio::fs::metadata(&promoted.rootfs_path).await {
@@ -209,7 +247,7 @@ impl SandboxService {
             created_at: chrono::Utc::now(),
             size_bytes: promoted.artifact_bytes + rootfs_bytes,
         };
-        self.register_draft(name, entry).await
+        self.register_draft(name, entry, network_default).await
     }
 
     /// Register a built entry, discarding its warm snapshot when
@@ -219,6 +257,7 @@ impl SandboxService {
         &self,
         name: &str,
         entry: TemplateEntry,
+        network_default: Option<ComputerNetworkSpec>,
     ) -> Result<sandbox_v1::Template, SandboxError> {
         // The registration step joins the same per-name operation lock
         // Publish/Delete hold, so the final catalog mutation serializes with
@@ -227,8 +266,16 @@ impl SandboxService {
         // in-flight guard already keeps concurrent Builds out).
         let _operation = self.operations.lock(&operation_key(name)).await;
         let warm_id = entry.warm.as_ref().map(|w| w.snapshot_id.clone());
-        match self.manager.register_template_draft(name, entry).await {
-            Ok(entry) => Ok(convert::template_to_proto(name, &entry)),
+        match self
+            .manager
+            .register_template_draft_with_network(name, entry, network_default.clone())
+            .await
+        {
+            Ok(entry) => Ok(convert::template_to_proto(
+                name,
+                &entry,
+                network_default.as_ref(),
+            )),
             // `Unavailable` is the atomic-write durability-uncertain shape:
             // the record may already be renamed into place and referencing
             // the snapshot, so deleting it here would install a template
@@ -262,6 +309,7 @@ impl SandboxService {
         name: &str,
         dockerfile: &str,
         defaults: TemplateDefaultsSpec,
+        network_default: Option<ComputerNetworkSpec>,
         labels: HashMap<String, String>,
         prewarm: bool,
     ) -> Result<sandbox_v1::Template, SandboxError> {
@@ -280,6 +328,7 @@ impl SandboxService {
             &tag,
             ImageOrigin::LocalBuild,
             defaults,
+            network_default,
             labels,
             prewarm,
         )
@@ -288,12 +337,17 @@ impl SandboxService {
 
     /// Convert `image` to a cached ext4 through the composer, optionally
     /// boot-and-checkpoint it (prewarm), and register the draft.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "docker template build consumes source, defaults, network policy, labels, and prewarm"
+    )]
     async fn build_template_from_docker(
         &self,
         name: &str,
         image: &str,
         origin: ImageOrigin,
         defaults: TemplateDefaultsSpec,
+        network_default: Option<ComputerNetworkSpec>,
         labels: HashMap<String, String>,
         prewarm: bool,
     ) -> Result<sandbox_v1::Template, SandboxError> {
@@ -344,7 +398,8 @@ impl SandboxService {
         let warm_tag = warm
             .as_ref()
             .map(|w| format!("prewarmed:{}x{}", w.vcpus, w.memory_mib));
-        let digest = compute_digest(&source_identity, warm_tag.as_deref(), &defaults, &labels);
+        let digest_source = digest_source_with_network(&source_identity, network_default.as_ref());
+        let digest = compute_digest(&digest_source, warm_tag.as_deref(), &defaults, &labels);
         let entry = TemplateEntry {
             version: String::new(),
             digest,
@@ -355,7 +410,7 @@ impl SandboxService {
             created_at: chrono::Utc::now(),
             size_bytes: rootfs_bytes + artifact_bytes,
         };
-        self.register_draft(name, entry).await
+        self.register_draft(name, entry, network_default).await
     }
 
     /// Mark `name` as having a build in flight; the guard clears it on drop.
@@ -379,7 +434,15 @@ impl SandboxService {
             .manager
             .get_template(&req.reference)
             .map_err(SandboxError::from)?;
-        Ok(convert::template_to_proto(&resolved.name, &resolved.entry))
+        let network = self
+            .manager
+            .template_network_default(&resolved.name, &resolved.entry.version)
+            .map_err(SandboxError::from)?;
+        Ok(convert::template_to_proto(
+            &resolved.name,
+            &resolved.entry,
+            network.as_ref(),
+        ))
     }
 
     /// List templates (reference-ordered, paginated, label-filtered).
@@ -398,15 +461,24 @@ impl SandboxService {
                     .all(|(key, value)| entry.labels.get(key) == Some(value))
             });
         }
-        let rows: Vec<(String, sandbox_v1::Template)> = rows
-            .into_iter()
-            .map(|(name, entry)| {
-                let reference = format!("{name}:{}", entry.version);
-                (reference, convert::template_to_proto(&name, &entry))
-            })
-            .collect();
-        let (page, next_page_token) =
-            convert::paginate(rows, |row| row.0.as_str(), req.page_size, &req.page_token);
+        let mut out_rows = Vec::with_capacity(rows.len());
+        for (name, entry) in rows {
+            let network = self
+                .manager
+                .template_network_default(&name, &entry.version)
+                .map_err(SandboxError::from)?;
+            let reference = format!("{name}:{}", entry.version);
+            out_rows.push((
+                reference,
+                convert::template_to_proto(&name, &entry, network.as_ref()),
+            ));
+        }
+        let (page, next_page_token) = convert::paginate(
+            out_rows,
+            |row| row.0.as_str(),
+            req.page_size,
+            &req.page_token,
+        );
         Ok(sandbox_v1::ListTemplatesResponse {
             templates: page.into_iter().map(|row| row.1).collect(),
             next_page_token,
@@ -427,7 +499,15 @@ impl SandboxService {
             .publish_template(&req.name, &req.version)
             .await
             .map_err(SandboxError::from)?;
-        Ok(convert::template_to_proto(&req.name, &entry))
+        let network = self
+            .manager
+            .template_network_default(&req.name, &entry.version)
+            .map_err(SandboxError::from)?;
+        Ok(convert::template_to_proto(
+            &req.name,
+            &entry,
+            network.as_ref(),
+        ))
     }
 
     /// Delete a template version or a whole template with its artifacts.
@@ -566,5 +646,46 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_template_overrides(&request).is_ok());
+    }
+
+    #[test]
+    fn unset_network_inherits_set_network_replaces_and_digest_tracks_network() {
+        let tpl_net = ComputerNetworkSpec {
+            mode: "tap".into(),
+            allow_host_ports: std::collections::BTreeSet::from([11434]),
+            allow_host: false,
+            allow_local_network: true,
+        };
+        let mut inherited = sandbox_v1::CreateSandboxRequest::default();
+        merge_template_defaults_with_network(&mut inherited, &defaults(), Some(&tpl_net));
+        assert_eq!(inherited.network.allow_host_ports, vec![11434]);
+        assert!(inherited.network.allow_local_network);
+
+        // Explicit `network` replaces the template default wholesale.
+        let mut overridden = sandbox_v1::CreateSandboxRequest {
+            network: Some(sandbox_v1::NetworkSpec {
+                mode: sandbox_v1::NetworkMode::Enabled.into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        merge_template_defaults_with_network(&mut overridden, &defaults(), Some(&tpl_net));
+        assert_eq!(overridden.network.allow_host_ports, Vec::<u32>::new());
+        assert!(!overridden.network.allow_local_network);
+
+        let base_digest = compute_digest(
+            &digest_source_with_network("rootfs-abc", None),
+            None,
+            &defaults(),
+            &HashMap::new(),
+        );
+        let net_digest = compute_digest(
+            &digest_source_with_network("rootfs-abc", Some(&tpl_net)),
+            None,
+            &defaults(),
+            &HashMap::new(),
+        );
+        assert_ne!(base_digest, net_digest);
     }
 }

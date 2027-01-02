@@ -4,19 +4,80 @@ use crate::error::{AssetError, Result};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-/// HTTP request timeout in seconds.
+/// HTTP whole-request timeout in seconds for bounded downloads.
 const HTTP_TIMEOUT_SECS: u64 = 300;
+
+/// TCP/TLS connect timeout in seconds.
+const CONNECT_TIMEOUT_SECS: u64 = 30;
+
+/// Per-read stall timeout in seconds.
+const READ_TIMEOUT_SECS: u64 = 60;
+
+/// Idle connection pool retention in seconds.
+const POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// Buffer size used for incremental file SHA-256 hashing (128 KiB).
+const HASH_CHUNK_SIZE: usize = 128 * 1024;
 
 /// User-Agent header sent with all requests.
 const USER_AGENT: &str = "arcbox-asset/0.1";
 
-/// Compute the SHA-256 hex digest of a file.
+/// Returns a shared [`reqwest::Client`] configured with bounded connect, read,
+/// and whole-request timeouts so TLS initialization and keep-alive connections
+/// are reused across asset downloads.
+pub fn shared_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .read_timeout(Duration::from_secs(READ_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| AssetError::Download(format!("failed to create HTTP client: {e}")))?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().expect("HTTP client initialized"))
+}
+
+/// Returns a shared [`reqwest::Client`] without a whole-request timeout cap for
+/// large resumable transfers (stalled links still trip `READ_TIMEOUT_SECS`).
+fn resumable_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .read_timeout(Duration::from_secs(READ_TIMEOUT_SECS))
+        .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| AssetError::Download(format!("failed to create HTTP client: {e}")))?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().expect("resumable HTTP client initialized"))
+}
+
+/// Compute the SHA-256 hex digest of a file incrementally in 128 KiB chunks.
 pub async fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = tokio::fs::read(path).await?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Returns a sibling temp path unique per process and per call.
@@ -51,11 +112,7 @@ pub async fn download_and_verify(
     name: &str,
     on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| AssetError::Download(format!("failed to create HTTP client: {e}")))?;
+    let client = shared_http_client()?;
 
     let response = client
         .get(url)
@@ -135,12 +192,7 @@ pub async fn download_resumable(
 
     // No whole-request timeout: a slow link may take longer than any fixed
     // bound. A stalled one trips the read timeout and resumes on the retry.
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| AssetError::Download(format!("failed to create HTTP client: {e}")))?;
+    let client = resumable_http_client()?;
 
     let held = match tokio::fs::metadata(partial).await {
         Ok(metadata) => metadata.len(),
@@ -261,11 +313,7 @@ fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
 /// Useful for fetching manifests or metadata files whose checksums are
 /// validated after parsing.
 pub async fn download_raw(url: &str, dest: &Path) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| AssetError::Download(format!("failed to create HTTP client: {e}")))?;
+    let client = shared_http_client()?;
 
     let response = client
         .get(url)
@@ -515,9 +563,82 @@ mod tests {
 
         let on_disk = tokio::fs::read(&dest).await.expect("read dest");
         assert_eq!(on_disk, BODY, "installed file must match the payload");
-        assert!(
-            leftover_temp_files(dir.path()).is_empty(),
+        assert_eq!(
+            leftover_temp_files(dir.path()),
+            Vec::<PathBuf>::new(),
             "successful downloads must not leak temp files"
         );
+    }
+
+    #[tokio::test]
+    async fn sha256_file_streams_multi_chunk_payload_accurately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("large.bin");
+        // 512 KiB + 37 bytes spans more than four 128 KiB streaming buffers.
+        let payload: Vec<u8> = (0..(512 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        tokio::fs::write(&file_path, &payload)
+            .await
+            .expect("write payload");
+
+        let expected = format!("{:x}", Sha256::digest(&payload));
+        let actual = sha256_file(&file_path).await.expect("sha256_file");
+        assert_eq!(actual, expected);
+
+        let missing = sha256_file(&dir.path().join("missing.bin")).await;
+        assert!(matches!(missing, Err(AssetError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn shared_http_client_reuses_keep_alive_connection_across_downloads() {
+        const BODY_A: &[u8] = b"first-keep-alive-payload";
+        const BODY_B: &[u8] = b"second-keep-alive-payload";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind keep-alive listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        // Accept exactly ONE TCP connection and serve two sequential HTTP/1.1
+        // requests over it. A per-call Client would open a second socket and fail.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept single connection");
+            drop(listener);
+            for body in [BODY_A, BODY_B] {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.expect("read request");
+                    assert!(n > 0, "client closed keep-alive socket prematurely");
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(header.as_bytes())
+                    .await
+                    .expect("write header");
+                sock.write_all(body).await.expect("write body");
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url_a = format!("http://{addr}/first");
+        let url_b = format!("http://{addr}/second");
+        let sha_a = format!("{:x}", Sha256::digest(BODY_A));
+        let sha_b = format!("{:x}", Sha256::digest(BODY_B));
+        let dest_a = dir.path().join("first.bin");
+        let dest_b = dir.path().join("second.bin");
+
+        download_and_verify(&url_a, &dest_a, &sha_a, "first", |_, _| {})
+            .await
+            .expect("first download");
+        download_and_verify(&url_b, &dest_b, &sha_b, "second", |_, _| {})
+            .await
+            .expect("second download over reused socket");
+        server.await.expect("server completed cleanly");
+
+        assert_eq!(tokio::fs::read(&dest_a).await.unwrap(), BODY_A);
+        assert_eq!(tokio::fs::read(&dest_b).await.unwrap(), BODY_B);
     }
 }

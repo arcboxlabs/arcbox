@@ -248,6 +248,10 @@ async fn handle_event(sync: &mut ContainerSync<'_>, json_str: &str) -> anyhow::R
         }
         "die" | "destroy" => {
             anyhow::ensure!(!id_full.is_empty(), "container {action} event omitted ID");
+            if action == "destroy" {
+                #[cfg(target_os = "linux")]
+                crate::container_ca::remove_marker(id_full);
+            }
             forget_container(sync, id_full).await?;
         }
         _ => {}
@@ -318,11 +322,28 @@ fn sync_dns(
     metadata: &ContainerMetadata,
 ) -> anyhow::Result<()> {
     let claims = metadata.claims(domain, "container");
-    for warning in claims.warnings {
-        tracing::warn!(container_id = %metadata.id, %warning, "rejected container DNS name");
-    }
     let address = metadata.primary_ipv4().map(std::net::IpAddr::V4);
+    let changed = registry
+        .get(&metadata.id)
+        .is_none_or(|entry| entry.claims != claims.claims || entry.address != address);
     registry.replace(metadata.id.clone(), claims.claims, address)?;
+    if changed {
+        for warning in &claims.warnings {
+            if warning.starts_with("container name ") && metadata.name.contains('_') {
+                tracing::debug!(
+                    container_id = %metadata.id,
+                    %warning,
+                    "rejected container DNS name"
+                );
+            } else {
+                tracing::warn!(
+                    container_id = %metadata.id,
+                    %warning,
+                    "rejected container DNS name"
+                );
+            }
+        }
+    }
     Ok(())
 }
 

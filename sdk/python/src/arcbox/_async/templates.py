@@ -9,7 +9,7 @@ from google.protobuf import empty_pb2
 
 from arcbox._boundary import wrap_errors
 from arcbox._gen import template_pb2
-from arcbox._types import TemplateInfo, template_info_from_proto
+from arcbox._types import NetworkSpec, TemplateInfo, network_spec_to_proto, template_info_from_proto
 
 from ._client import AsyncConnectClient
 
@@ -66,6 +66,10 @@ class AsyncTemplate:
         ready_probe_port: int | None = None,
         ready_probe_command: Sequence[str] | None = None,
         ready_probe_timeout: float | None = None,
+        network: bool | NetworkSpec | None = None,
+        allow_host_ports: Sequence[int] | None = None,
+        allow_host: bool | None = None,
+        allow_local_network: bool | None = None,
         labels: Mapping[str, str] | None = None,
         prewarm: bool = False,
         connection: Connection | None = None,
@@ -110,6 +114,15 @@ class AsyncTemplate:
             defaults.ready_probe.command.cmd.extend(ready_probe_command)
         if ready_probe_timeout is not None:
             defaults.ready_probe.timeout_seconds = int(ready_probe_timeout)
+        with wrap_errors("templates.build"):
+            wire_network = network_spec_to_proto(
+                network=network,
+                allow_host_ports=allow_host_ports,
+                allow_host=allow_host,
+                allow_local_network=allow_local_network,
+            )
+        if wire_network is not None:
+            defaults.network.CopyFrom(wire_network)
         client = AsyncConnectClient(connection)
         try:
             with wrap_errors("templates.build"):

@@ -1,17 +1,17 @@
 import type { Client } from "@connectrpc/connect";
 import { createClient } from "@connectrpc/connect";
 
+import type { ConnectionOptions } from "./connection";
 import { toArcBoxError } from "./errors";
 import type {
   Template as TemplateProto,
   TemplateDefaults as TemplateDefaultsProto,
 } from "./gen/arcbox/sandbox/v1/template_pb";
 import { TemplateService } from "./gen/arcbox/sandbox/v1/template_pb";
-import type { ConnectionOptions } from "./connection";
 import type { ClientContext } from "./transport";
 import { createClientContext, unaryOptions } from "./transport";
-import type { TemplateInfo } from "./types";
-import { templateInfoFromProto } from "./types";
+import type { NetworkSpec, TemplateInfo } from "./types";
+import { networkSpecToProto, templateInfoFromProto } from "./types";
 
 type TemplateClient = Client<typeof TemplateService>;
 
@@ -43,6 +43,20 @@ export interface TemplateDefaults {
   exposedPorts?: number[];
   /** Gate READY on a TCP listener or a command exiting 0. */
   readyProbe?: ReadyProbe;
+  /**
+   * Default outbound network configuration (`false` disables networking, or
+   * supply a {@link NetworkSpec} object).
+   */
+  network?: boolean | NetworkSpec;
+  /**
+   * Default host loopback TCP/UDP ports (`1..=65535`) explicitly reachable via
+   * the sandbox virtual gateway when `allowHost` is `false`.
+   */
+  allowHostPorts?: number[];
+  /** Allow unrestricted egress to the host loopback via the virtual gateway. */
+  allowHost?: boolean;
+  /** Allow egress to private, link-local, and local-network address ranges. */
+  allowLocalNetwork?: boolean;
 }
 
 /** Readiness probe run inside a sandbox after boot. */
@@ -89,8 +103,10 @@ function defaultsToProto(defaults?: TemplateDefaults): {
   env: Record<string, string>;
   exposedPorts: number[];
   readyProbe?: TemplateDefaultsProto["readyProbe"];
+  network?: ReturnType<typeof networkSpecToProto>;
 } {
   const probe = defaults?.readyProbe;
+  const wireNetwork = networkSpecToProto(defaults, "templates.build");
   return {
     ...((defaults?.vcpus !== undefined ||
       defaults?.memoryMib !== undefined) && {
@@ -114,6 +130,7 @@ function defaultsToProto(defaults?: TemplateDefaults): {
               },
       } as TemplateDefaultsProto["readyProbe"],
     }),
+    ...(wireNetwork !== undefined && { network: wireNetwork }),
   };
 }
 
