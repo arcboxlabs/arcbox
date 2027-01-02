@@ -132,6 +132,7 @@ from memory. Every new file is added to the index below.
 
 ### Logs
 
+- [2027-01-02 — Host-network reconciler fault isolation, HV VirtioFS DAX SPTM safety, and HV memory reclaim & `1.00×` accounting](logs/2027-01-02-reconciler-dax-safety-and-hv-reclaim.md)
 - [2027-01-01 — P0 security hardening (V-01..V-15) and performance optimizations (P-01..P-07)](logs/2027-01-01-p0-hardening-and-p01-p07.md)
 - [2027-01-01 — Host `st_dev` remount drift heals under lock, and HV retires synchronous HVC block I/O after APFS CoW unshare stalls](logs/2027-01-01-apfs-stdev-drift-and-hv-hvc-blk-stall.md)
 - [2026-12-29 — HV `rx-inject` skips idle `InlineConn` `readv` scans on channel wakeups, `IcmpProxy` drops non-Echo frames before `EINVAL`, and guest/daemon steady-state log floods are silenced](logs/2026-12-29-hv-rx-inject-selective-readv-icmp-and-log-noise.md)

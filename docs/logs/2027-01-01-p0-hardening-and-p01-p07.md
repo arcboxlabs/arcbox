@@ -98,6 +98,8 @@ A full-workspace security and performance audit of `master` at `674ec04c` (`v0.1
 
 ## Known Issues (Tracked for Immediate Follow-Up Release)
 
+> Update (2027-01-02): Items 1–3 below are resolved and verified on real Apple Silicon hardware in [2027-01-02-reconciler-dax-safety-and-hv-reclaim.md](2027-01-02-reconciler-dax-safety-and-hv-reclaim.md).
+
 1. **Host-network reconciler single-container `EADDRINUSE` head-of-line blocking (all macOS backends: VZ, HV, QEMU)**:
    - In `HostNetworkSnapshot::commit` (`app/arcbox-core/src/runtime/host_network/snapshot.rs`), a single container whose published host port fails to bind (`EADDRINUSE`) returns an error that short-circuits the entire snapshot commit.
    - This blocks inbound port publishing for every subsequent healthy container, skips post-loop DNS/alias reconciliation, leaves already-exited containers in `dns_registry`/`container_aliases` (repeating teardown every `2 s`), and pins `host_reconciler` (`app/arcbox-docker/src/host_reconciler.rs`) at its `2 s` `WARN` retry loop without per-binding backoff.
