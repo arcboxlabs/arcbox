@@ -47,6 +47,10 @@ mod supervisor;
 #[cfg(target_os = "linux")]
 mod memory_pressure;
 
+// Consumed by the Linux agent's ReclaimMemory handler; unit-tested via lib.rs.
+#[cfg(target_os = "linux")]
+mod memory_reclaim;
+
 // Same arrangement for the WatchStats handler's /proc parsers.
 #[cfg(target_os = "linux")]
 mod stats;

@@ -11,6 +11,7 @@ mod kubernetes;
 mod machine_exec;
 mod machine_export;
 mod memory_pressure;
+mod memory_reclaim;
 mod metadata_volume;
 mod probe;
 mod proxy;

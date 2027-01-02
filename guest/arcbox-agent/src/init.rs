@@ -87,6 +87,11 @@ mod platform {
         mount_devpts();
         mount_shm();
 
+        // Tune System VM kernel page-cache and dirty-writeback sysctls so
+        // dirty pages flush quickly and dentry/inode slabs do not pin RAM
+        // indefinitely. Best-effort and System VM only (not distro machines).
+        configure_vm_cache_sysctls();
+
         // Virtualization.framework does not expose complete CPU cache topology
         // in sysfs — `size`, `coherency_line_size`, and `number_of_sets` are
         // missing. The Firecracker jailer reads these files before chrooting
@@ -184,6 +189,24 @@ mod platform {
         if current < target {
             if let Err(e) = fs::write(path, format!("{target}\n")) {
                 tracing::warn!(path, error = %e, "failed to raise sysctl");
+            }
+        }
+    }
+
+    /// Applies gentle System VM memory/writeback sysctls (best-effort).
+    ///
+    /// Faster dirty writeback (`5s` expiry / `1s` wake) turns dirty cache into
+    /// clean reclaimable cache promptly after burst writes, and moderate
+    /// `vfs_cache_pressure=150` favors reclaiming dentry/inode slab caches so
+    /// contiguous `2 MiB` page blocks coalesce more readily.
+    fn configure_vm_cache_sysctls() {
+        for (path, value) in [
+            ("/proc/sys/vm/vfs_cache_pressure", "150\n"),
+            ("/proc/sys/vm/dirty_expire_centisecs", "500\n"),
+            ("/proc/sys/vm/dirty_writeback_centisecs", "100\n"),
+        ] {
+            if let Err(e) = fs::write(path, value) {
+                tracing::debug!(path, error = %e, "failed to apply System VM cache sysctl");
             }
         }
     }

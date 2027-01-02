@@ -20,12 +20,13 @@ use arcbox_connect::v1::{
     KubernetesStatusRequest, KubernetesStatusResponse, KubernetesStopRequest,
     KubernetesStopResponse, ListGuestWebServicesRequest, ListGuestWebServicesResponse,
     MemoryPressureEvent, OpenInstanceAuthorityRequest, OpenInstanceAuthorityResponse,
-    PortBindingsChanged, PortBindingsRemoved, ReadinessEvent, ReconcileGuestTrustRequest,
-    ReconcileGuestTrustResponse, ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse,
-    ReplaceInstanceAuthorityRequest, RuntimeEnsureRequest, RuntimeEnsureResponse,
-    RuntimeStatusRequest, RuntimeStatusResponse, ShutdownRequest, ShutdownResponse,
-    StorageCheckRequest, StorageCheckResponse, SystemInfo, WatchMemoryPressureRequest,
-    WatchReadinessRequest, WatchStatsRequest, WatchStorageHealthRequest,
+    PortBindingsChanged, PortBindingsRemoved, ReadinessEvent, ReclaimMemoryRequest,
+    ReclaimMemoryResponse, ReconcileGuestTrustRequest, ReconcileGuestTrustResponse,
+    ReconcileHttpsAccessRequest, ReconcileHttpsAccessResponse, ReplaceInstanceAuthorityRequest,
+    RuntimeEnsureRequest, RuntimeEnsureResponse, RuntimeStatusRequest, RuntimeStatusResponse,
+    ShutdownRequest, ShutdownResponse, StorageCheckRequest, StorageCheckResponse, SystemInfo,
+    WatchMemoryPressureRequest, WatchReadinessRequest, WatchStatsRequest,
+    WatchStorageHealthRequest,
 };
 use arcbox_connect::v1::{
     MachineWebAck, OpenMachineWebRequest, OpenMachineWebResponse, ReplaceMachineWebRequest,
@@ -67,6 +68,7 @@ pub enum RpcRequest {
     #[cfg(test)]
     MmapReadFile(MmapReadFileRequest),
     DiskTrim(DiskTrimRequest),
+    ReclaimMemory(ReclaimMemoryRequest),
     ContainerFsPaths(ContainerFsPathsRequest),
     ImageFsPaths(ImageFsPathsRequest),
     InjectContainerCa(InjectContainerCaRequest),
@@ -104,6 +106,7 @@ pub enum RpcResponse {
     KubernetesLoadBalancers(KubernetesLoadBalancersResponse),
     Shutdown(ShutdownResponse),
     DiskTrim(DiskTrimResponse),
+    ReclaimMemory(ReclaimMemoryResponse),
     StorageCheck(StorageCheckResponse),
     Empty,
     PortBindingsChanged(PortBindingsChanged),
@@ -146,6 +149,7 @@ impl RpcResponse {
             Self::KubernetesLoadBalancers(_) => MessageType::KubernetesLoadBalancersResponse,
             Self::Shutdown(_) => MessageType::ShutdownResponse,
             Self::DiskTrim(_) => MessageType::DiskTrimResponse,
+            Self::ReclaimMemory(_) => MessageType::ReclaimMemoryResponse,
             Self::StorageCheck(_) => MessageType::StorageCheckResponse,
             Self::Empty => MessageType::Empty,
             Self::PortBindingsChanged(_) => MessageType::PortBindingsChanged,
@@ -187,6 +191,7 @@ impl RpcResponse {
             Self::KubernetesLoadBalancers(msg) => msg.encode_to_vec(),
             Self::Shutdown(msg) => msg.encode_to_vec(),
             Self::DiskTrim(msg) => msg.encode_to_vec(),
+            Self::ReclaimMemory(msg) => msg.encode_to_vec(),
             Self::StorageCheck(msg) => msg.encode_to_vec(),
             Self::Empty => Empty::default().encode_to_vec(),
             Self::PortBindingsChanged(msg) => msg.encode_to_vec(),
@@ -304,6 +309,10 @@ pub fn parse_request(msg_type: MessageType, payload: &[u8]) -> Result<RpcRequest
         MessageType::DiskTrimRequest => {
             let req = DiskTrimRequest::decode_from_slice(payload)?;
             Ok(RpcRequest::DiskTrim(req))
+        }
+        MessageType::ReclaimMemoryRequest => {
+            let req = ReclaimMemoryRequest::decode_from_slice(payload)?;
+            Ok(RpcRequest::ReclaimMemory(req))
         }
         MessageType::ContainerFsPathsRequest => {
             let req = ContainerFsPathsRequest::decode_from_slice(payload)?;
@@ -546,5 +555,36 @@ mod tests {
         assert!(decoded.injected);
         assert_eq!(decoded.applied_fingerprint, "sha256:1234");
         assert_eq!(decoded.warnings, vec!["w1"]);
+    }
+
+    #[test]
+    fn parse_and_encode_reclaim_memory_roundtrip() {
+        let req = ReclaimMemoryRequest {
+            mode: arcbox_connect::v1::reclaim_memory_request::Mode::Idle.into(),
+            max_reclaim_bytes: 512 * 1024 * 1024,
+            min_cache_reserve_bytes: 128 * 1024 * 1024,
+            allow_compact: true,
+            ..Default::default()
+        };
+        let parsed = parse_request(MessageType::ReclaimMemoryRequest, &req.encode_to_vec())
+            .expect("parse ReclaimMemoryRequest");
+        match parsed {
+            RpcRequest::ReclaimMemory(r) => {
+                assert_eq!(r.max_reclaim_bytes, 512 * 1024 * 1024);
+                assert!(r.allow_compact);
+            }
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+
+        let resp = RpcResponse::ReclaimMemory(ReclaimMemoryResponse {
+            status: arcbox_connect::v1::reclaim_memory_response::Status::Reclaimed.into(),
+            reclaimed_bytes: 256 * 1024 * 1024,
+            compacted: true,
+            ..Default::default()
+        });
+        assert_eq!(resp.message_type(), MessageType::ReclaimMemoryResponse);
+        let decoded = ReclaimMemoryResponse::decode_from_slice(&resp.encode_payload()).unwrap();
+        assert_eq!(decoded.reclaimed_bytes, 256 * 1024 * 1024);
+        assert!(decoded.compacted);
     }
 }

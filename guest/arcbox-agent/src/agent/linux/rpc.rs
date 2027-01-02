@@ -35,6 +35,7 @@ use super::kubernetes::{
     handle_delete_kubernetes, handle_kubernetes_kubeconfig, handle_kubernetes_load_balancers,
     handle_kubernetes_status, handle_start_kubernetes, handle_stop_kubernetes,
 };
+use super::memory_reclaim::handle_reclaim_memory;
 use super::runtime::{handle_ensure_runtime, handle_runtime_status};
 use super::sandbox::handle_sandbox_message;
 use super::system_info::handle_get_system_info;
@@ -368,6 +369,9 @@ async fn handle_request(
         #[cfg(test)]
         RpcRequest::MmapReadFile(req) => RequestResult::Single(handle_mmap_read_file(req)),
         RpcRequest::DiskTrim(_) => RequestResult::Single(handle_disk_trim(guest).await),
+        RpcRequest::ReclaimMemory(req) => {
+            RequestResult::Single(handle_reclaim_memory(req, guest).await)
+        }
         RpcRequest::StorageCheck(_) => unreachable!("storage check owns the connection"),
         RpcRequest::ContainerFsPaths(req) => {
             RequestResult::Single(handle_container_fs_paths(req).await)
@@ -725,6 +729,7 @@ mod recovery_tests {
             MessageType::MachineExecRequest,
             MessageType::DebugExecRequest,
             MessageType::DiskTrimRequest,
+            MessageType::ReclaimMemoryRequest,
             MessageType::SandboxCreateRequest,
             MessageType::EnsureNfsExportRequest,
         ] {
