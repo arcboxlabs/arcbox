@@ -678,3 +678,266 @@ async fn underscore_container_names_demote_to_debug_and_unchanged_snapshots_do_n
         "unchanged periodic snapshot commit must not duplicate DNS warnings: {second_output}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn port_conflict_isolates_healthy_containers_dns_and_single_exited_teardown() {
+    use arcbox_net::darwin::inbound_relay::{InboundCommand, InboundListenerManager};
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
+    let (runtime, _dir) = runtime().await;
+    let runtime = runtime.with_network_fixture(NetworkFixture::default());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    runtime
+        .adopt_test_manager(
+            runtime.default_machine_name(),
+            InboundListenerManager::new(tx),
+        )
+        .await;
+
+    // Publish a short-lived container on the current VM incarnation (mirroring
+    // `start_container`), then omit it from the guest snapshot to simulate `--rm` exit.
+    let ephemeral_meta = ContainerMetadata::from_inspect(&serde_json::json!({
+        "Id": "ephemeral", "Name": "/ephemeral",
+        "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.9"}}}
+    }))
+    .unwrap();
+    let lease = runtime
+        .begin_container_mutation(runtime.container_network_incarnation().unwrap())
+        .await
+        .unwrap();
+    lease
+        .commit(ContainerChange::Publish(&ephemeral_meta, &[]))
+        .await
+        .unwrap();
+    drop(lease);
+    assert!(
+        runtime
+            .registered_container_ids()
+            .await
+            .contains("ephemeral")
+    );
+
+    let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let bad_port = occupied.local_addr().unwrap().port();
+    let free_probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let good_port = free_probe.local_addr().unwrap().port();
+    drop(free_probe);
+
+    let blocked = ContainerNetwork {
+        metadata: ContainerMetadata::from_inspect(&serde_json::json!({
+            "Id": "0000blocked", "Name": "/blocked",
+            "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.2"}}}
+        }))
+        .unwrap(),
+        bindings: vec![("127.0.0.1".into(), bad_port, 5432, "tcp".into())],
+    };
+    let healthy = ContainerNetwork {
+        metadata: ContainerMetadata::from_inspect(&serde_json::json!({
+            "Id": "ffffhealthy", "Name": "/healthy",
+            "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.3"}}}
+        }))
+        .unwrap(),
+        bindings: vec![("127.0.0.1".into(), good_port, 80, "tcp".into())],
+    };
+    let containers = [blocked, healthy];
+
+    // Commit 1: blocked container enters 2s backoff, healthy container binds
+    // immediately, DNS/aliases publish for both, and exited container is fully removed.
+    let s1 = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&containers)
+        .await
+        .unwrap()
+        .summary()
+        .expect("committed");
+    assert_eq!(s1.failed_bindings, 1);
+    assert_eq!(s1.next_retry_in, Some(Duration::from_secs(2)));
+    assert!(
+        !runtime
+            .registered_container_ids()
+            .await
+            .contains("ephemeral")
+    );
+    assert_eq!(
+        runtime.resolve_registered_container("ephemeral").await,
+        None
+    );
+    assert_eq!(
+        runtime.web_service_dns_address("ephemeral.arcbox.local"),
+        None
+    );
+    assert_eq!(
+        runtime.web_service_dns_address("healthy.arcbox.local"),
+        Some("172.17.0.3".parse().unwrap())
+    );
+    assert_eq!(
+        runtime.web_service_dns_address("blocked.arcbox.local"),
+        Some("172.17.0.2".parse().unwrap())
+    );
+    let _good_conn = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, good_port))
+        .await
+        .expect("healthy container after blocked container must bind");
+    assert!(matches!(
+        rx.recv().await,
+        Some(InboundCommand::TcpAccepted {
+            container_port: 80,
+            ..
+        })
+    ));
+
+    // Mid-backoff commit (+1s): skipped without bumping attempts, 1s remaining.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let s_mid = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&containers)
+        .await
+        .unwrap()
+        .summary()
+        .expect("committed");
+    assert_eq!(s_mid.failed_bindings, 1);
+    assert_eq!(s_mid.next_retry_in, Some(Duration::from_secs(1)));
+
+    // Commit at +2s: retry executes, still blocked -> exponential backoff doubles to 4s.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let s2 = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&containers)
+        .await
+        .unwrap()
+        .summary()
+        .expect("committed");
+    assert_eq!(s2.failed_bindings, 1);
+    assert_eq!(s2.next_retry_in, Some(Duration::from_secs(4)));
+
+    // Release external blocker and advance past 4s backoff -> blocked port recovers.
+    drop(occupied);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let s3 = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&containers)
+        .await
+        .unwrap()
+        .summary()
+        .expect("committed");
+    assert_eq!(s3.failed_bindings, 0);
+    assert_eq!(s3.next_retry_in, None);
+    let _recovered_conn = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, bad_port))
+        .await
+        .expect("conflicting port must recover once released");
+    assert!(matches!(
+        rx.recv().await,
+        Some(InboundCommand::TcpAccepted {
+            container_port: 5432,
+            ..
+        })
+    ));
+
+    runtime.stop_port_forwarding_all().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn freed_port_from_exited_container_resets_waiting_container_backoff() {
+    use arcbox_net::darwin::inbound_relay::InboundListenerManager;
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
+    let (runtime, _dir) = runtime().await;
+    let runtime = runtime.with_network_fixture(NetworkFixture::default());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    runtime
+        .adopt_test_manager(
+            runtime.default_machine_name(),
+            InboundListenerManager::new(tx),
+        )
+        .await;
+
+    let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let shared_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let holder = ContainerNetwork {
+        metadata: ContainerMetadata::from_inspect(&serde_json::json!({
+            "Id": "0000holder", "Name": "/holder"
+        }))
+        .unwrap(),
+        bindings: vec![("127.0.0.1".into(), shared_port, 80, "tcp".into())],
+    };
+    let waiter = ContainerNetwork {
+        metadata: ContainerMetadata::from_inspect(&serde_json::json!({
+            "Id": "ffffwaiter", "Name": "/waiter"
+        }))
+        .unwrap(),
+        bindings: vec![("127.0.0.1".into(), shared_port, 81, "tcp".into())],
+    };
+
+    // Push waiter into 4s backoff while holder owns the port.
+    let s1 = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&[holder.clone(), waiter.clone()])
+        .await
+        .unwrap()
+        .summary()
+        .unwrap();
+    assert_eq!(s1.failed_bindings, 1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let s2 = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&[holder, waiter.clone()])
+        .await
+        .unwrap()
+        .summary()
+        .unwrap();
+    assert_eq!(s2.next_retry_in, Some(Duration::from_secs(4)));
+
+    // Holder exits before waiter's 4s backoff expires: tearing down holder resets
+    // the port's backoff so waiter claims the port in the very same commit.
+    let s3 = runtime
+        .capture_container_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .commit(&[waiter])
+        .await
+        .unwrap()
+        .summary()
+        .unwrap();
+    assert_eq!(s3.failed_bindings, 0);
+    assert_eq!(s3.next_retry_in, None);
+    let _conn = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, shared_port))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(
+            arcbox_net::darwin::inbound_relay::InboundCommand::TcpAccepted {
+                container_port: 81,
+                ..
+            }
+        )
+    ));
+
+    runtime.stop_port_forwarding_all().await;
+}
