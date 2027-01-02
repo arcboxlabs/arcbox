@@ -32,6 +32,9 @@ use tracing::{debug, info};
 
 use crate::context::DaemonContext;
 
+#[cfg(test)]
+mod tests;
+
 const IDLE_SETTLE_DELAY: Duration = Duration::from_secs(10);
 const IDLE_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const RUNNING_INITIAL_INTERVAL: Duration = Duration::from_secs(120);
