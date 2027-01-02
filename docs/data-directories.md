@@ -410,9 +410,10 @@ Tags defined in `common/arcbox-constants/src/virtiofs.rs`.
 | `/var/lib/arcbox/sandbox/snapshots` | Sandbox checkpoint catalog and data | agent |
 | `/var/lib/arcbox/sandbox/cow` | Sandbox dm-snapshot CoW files | agent |
 | `/var/lib/arcbox/sandbox/template-catalog` | Template catalog metadata, one JSON per template name (artifacts live in the rootfs cache / snapshot catalog) | agent |
+| `/var/lib/arcbox/sandbox/jail` | Backing directory for Firecracker jailer chroots on the dev-allowing `@sandboxes` Btrfs subvolume (same `vfsmount` as `snapshots/`, enabling zero-copy hard links) | agent |
 | `/var/lib/arcbox/sandbox/rootfs.ext4` | Default sandbox rootfs (busybox + vm-agent, auto-built) | agent |
 | `/var/lib/arcbox/sandbox/rootfs-<layer>-<agent>.ext4` | Converted image rootfs cache, keyed on the source layer and the injected `vm-agent`; superseded entries are swept on the next conversion unless a snapshot still needs them as its dm-snapshot origin | agent |
-| `/var/jail` | Firecracker jailer chroots, on a dev-allowing tmpfs. Short on purpose: the jail's sockets carry the sandbox id in their absolute path, and every byte of the base is a byte AF_UNIX leaves the id | agent |
+| `/var/jail` | Symlink → `/var/lib/arcbox/sandbox/jail` on the dev-allowing `@sandboxes` Btrfs subvolume. Enables zero-copy hard links from `/var/lib/arcbox/sandbox/snapshots/` (avoiding cross-mount `EXDEV` copies) while keeping `AF_UNIX` `sun_path` within the 108-byte limit (short base preserves 52 bytes of `id_budget` for sandbox IDs) | agent |
 | `/run/arcbox/runtime/bin/{firecracker,jailer}` | Firecracker binaries in the active Btrfs runtime generation | agent |
 | `/run/arcbox/runtime/kernel/vmlinux` | Sandbox guest kernel in the active Btrfs runtime generation | agent |
 | `/arcbox/bin/vm-agent` | Sandbox init binary, staged next to `arcbox-agent` (via VirtioFS) | host daemon |
