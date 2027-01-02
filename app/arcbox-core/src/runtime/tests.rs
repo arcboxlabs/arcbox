@@ -805,6 +805,109 @@ async fn forwarding_refresh_does_not_trust_ownership_without_a_listener() {
     assert!(!runtime.inbound_rules.read().await.contains_key("web"));
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn partial_port_refresh_preserves_healthy_sibling_without_rebind() {
+    use arcbox_net::darwin::inbound_relay::{InboundListenerManager, InboundProtocol};
+
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
+    let (runtime, _tmp) = networking_test_runtime();
+    let localhost = std::net::Ipv4Addr::LOCALHOST;
+    let blocker = std::net::TcpListener::bind((localhost, 0)).unwrap();
+    let busy_port = blocker.local_addr().unwrap().port();
+
+    let (command_tx, _command_rx) = tokio::sync::mpsc::channel(4);
+    let mut manager = InboundListenerManager::new(command_tx);
+    // Ephemeral port 0 proves whether the listener survived untouched: a teardown
+    // + rebind would land on a different OS-assigned port.
+    let healthy_port = manager
+        .add_rule(localhost, 0, 81, InboundProtocol::Tcp)
+        .await
+        .unwrap();
+    runtime.adopt_test_manager("test-machine", manager).await;
+    runtime.inbound_rules.write().await.insert(
+        "partial".into(),
+        (
+            "test-machine".into(),
+            vec![(localhost, 0, 81, InboundProtocol::Tcp)],
+        ),
+    );
+
+    let bindings = [
+        (localhost.to_string(), busy_port, 80, "tcp".into()),
+        (localhost.to_string(), 0, 81, "tcp".into()),
+    ];
+    runtime
+        .start_test_port_forwarding("test-machine", "partial", &bindings)
+        .await
+        .expect("healthy sibling keeps multi-port publish alive");
+    assert!(
+        accepting(healthy_port).await,
+        "refreshing a partial-port container must not tear down its healthy listener"
+    );
+
+    drop(blocker);
+    runtime
+        .start_test_port_forwarding("test-machine", "partial", &bindings)
+        .await
+        .expect("freed sibling binds on the next refresh");
+    assert!(accepting(healthy_port).await);
+    assert!(accepting(busy_port).await);
+    runtime.stop_port_forwarding_by_id("partial").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refresh_removes_dead_listener_entry_before_rebinding() {
+    use arcbox_net::darwin::inbound_relay::{InboundListenerManager, InboundProtocol};
+
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
+    let (runtime, _tmp) = networking_test_runtime();
+    let localhost = std::net::Ipv4Addr::LOCALHOST;
+    let reservation = std::net::TcpListener::bind((localhost, 0)).unwrap();
+    let host_port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+
+    let (command_tx, command_rx) = tokio::sync::mpsc::channel(4);
+    runtime
+        .adopt_test_manager("test-machine", InboundListenerManager::new(command_tx))
+        .await;
+    let bindings = [(localhost.to_string(), host_port, 80, "tcp".into())];
+    runtime
+        .start_test_port_forwarding("test-machine", "web", &bindings)
+        .await
+        .unwrap();
+
+    // Closing the receiver makes the listener task exit on the next accepted
+    // connection while leaving its key in `InboundListenerManager::listeners`.
+    drop(command_rx);
+    let _ = tokio::net::TcpStream::connect((localhost, host_port)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !runtime.inbound_listeners.read().await["test-machine"]
+                .current
+                .has_rule(localhost, host_port, InboundProtocol::Tcp)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener task should exit once command channel closes");
+
+    runtime
+        .start_test_port_forwarding("test-machine", "web", &bindings)
+        .await
+        .expect("refresh must remove the dead listener key before calling add_rule");
+    assert!(
+        runtime.inbound_listeners.read().await["test-machine"]
+            .current
+            .has_rule(localhost, host_port, InboundProtocol::Tcp)
+    );
+    runtime.stop_port_forwarding_by_id("web").await;
+}
+
 /// A VM restart (resize, backend switch) hands the runtime a fresh listener
 /// manager. The previous incarnation's listeners must go with it: they
 /// inject into a datapath that is gone, and they hold the very host ports

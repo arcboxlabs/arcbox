@@ -1573,13 +1573,89 @@ impl Runtime {
                 return Ok(());
             }
         }
-        self.stop_inbound_rules(container_id, Some((machine_name, expected)))
-            .await?;
-        self.with_host_network_incarnation(machine_name, expected, || ())?;
 
-        let mut added_count = 0usize;
+        // Remove only rules that are obsolete, changed destination port, or have
+        // an exited listener task (which would otherwise keep its key in
+        // `InboundListenerManager` and collide with `add_rule`), while preserving
+        // already-healthy unchanged listeners untouched.
+        let stale_rules: Vec<(Ipv4Addr, u16, u16, InboundProtocol)> = {
+            let rules = self.inbound_rules.read().await;
+            let listeners = self.inbound_listeners.read().await;
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            if let Some((machine, installed)) = rules.get(container_id) {
+                if machine != machine_name
+                    || !listeners
+                        .get(machine_name)
+                        .is_some_and(|slot| slot.incarnation == *expected)
+                {
+                    return Err(CoreError::Machine(
+                        "inbound listener incarnation changed".into(),
+                    ));
+                }
+                let slot = &listeners[machine_name];
+                installed
+                    .iter()
+                    .copied()
+                    .filter(|rule @ (ip, host_port, _, protocol)| {
+                        !planned_rules.contains(rule)
+                            || !slot.current.has_rule(*ip, *host_port, *protocol)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        for stale @ (ip, host_port, _, protocol) in stale_rules {
+            let mut rules_guard = self.inbound_rules.write().await;
+            let mut listeners_guard = self.inbound_listeners.write().await;
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            let Some(slot) = listeners_guard.get_mut(machine_name) else {
+                return Err(CoreError::Machine(
+                    "inbound listener incarnation changed".into(),
+                ));
+            };
+            if slot.incarnation != *expected {
+                return Err(CoreError::Machine(
+                    "inbound listener incarnation changed".into(),
+                ));
+            }
+            slot.finish_retiring().await;
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+            slot.current.remove_rule(ip, host_port, protocol).await;
+            if let Some((_, installed)) = rules_guard.get_mut(container_id) {
+                installed.retain(|rule| rule != &stale);
+                if installed.is_empty() {
+                    rules_guard.remove(container_id);
+                }
+            }
+            self.with_host_network_incarnation(machine_name, expected, || ())?;
+        }
+
+        let mut active_count = 0usize;
         let mut bind_errors: Vec<String> = Vec::new();
-        for (host_ip, host_port, container_port, protocol) in planned_rules {
+        for rule @ (host_ip, host_port, container_port, protocol) in planned_rules {
+            {
+                let rules_guard = self.inbound_rules.read().await;
+                let listeners_guard = self.inbound_listeners.read().await;
+                self.with_host_network_incarnation(machine_name, expected, || ())?;
+                let already_live =
+                    rules_guard
+                        .get(container_id)
+                        .is_some_and(|(machine, installed)| {
+                            machine == machine_name
+                                && installed.contains(&rule)
+                                && listeners_guard.get(machine_name).is_some_and(|slot| {
+                                    slot.incarnation == *expected
+                                        && slot.current.has_rule(host_ip, host_port, protocol)
+                                })
+                        });
+                if already_live {
+                    active_count += 1;
+                    continue;
+                }
+            }
+
             // Hold the ownership map before the listener map. Once add_rule
             // returns there is no await before recording ownership, so
             // cancellation cannot leave a live listener undiscoverable.
@@ -1618,18 +1694,16 @@ impl Runtime {
                 .entry(container_id.to_owned())
                 .or_insert_with(|| (machine_name.to_owned(), Vec::new()));
             debug_assert_eq!(authority.0, machine_name);
-            authority
-                .1
-                .push((host_ip, host_port, container_port, protocol));
+            authority.1.push(rule);
             self.with_host_network_incarnation(machine_name, expected, || ())?;
-            added_count += 1;
+            active_count += 1;
         }
 
         // Surface a total bind failure instead of reporting success. A sandbox
         // expose is a single binding, so a swallowed port conflict would claim
         // "exposed on localhost" while nothing is actually listening. Docker
         // multi-port publish stays best-effort as long as one port binds.
-        if added_count == 0 && !bindings.is_empty() {
+        if active_count == 0 && !bindings.is_empty() {
             self.stop_inbound_rules(container_id, Some((machine_name, expected)))
                 .await?;
             return Err(CoreError::Machine(format!(
