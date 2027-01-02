@@ -386,4 +386,21 @@ impl Runtime {
         self.host_network.fixture = Some(fixture);
         self
     }
+
+    /// Installs an in-memory inbound listener manager for the System VM so
+    /// cross-crate tests can exercise real host port binds without booting a VMM.
+    #[cfg(target_os = "macos")]
+    pub async fn install_test_inbound_listener_manager(&self) {
+        let incarnation = self
+            .container_network_incarnation()
+            .expect("network fixture must be ready");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let manager = arcbox_net::darwin::inbound_relay::InboundListenerManager::new(tx);
+        self.adopt_inbound_listener_manager(self.default_machine_name(), || {
+            Ok(Some((incarnation, manager)))
+        })
+        .await
+        .expect("adopt test inbound listener manager");
+    }
 }

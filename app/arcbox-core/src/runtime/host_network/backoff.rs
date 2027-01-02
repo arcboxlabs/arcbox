@@ -216,3 +216,139 @@ impl BindBackoffTracker {
         (failed_bindings, next_retry_in)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(container_id: &str, ip: Ipv4Addr, port: u16, protocol: BindProtocol) -> BindKey {
+        BindKey {
+            container_id: container_id.to_owned(),
+            host_ip: ip,
+            host_port: port,
+            container_port: port,
+            protocol,
+        }
+    }
+
+    fn in_use() -> std::io::Error {
+        std::io::Error::new(ErrorKind::AddrInUse, "address already in use")
+    }
+
+    #[test]
+    fn exponential_schedule_caps_at_thirty_seconds() {
+        let expected = [2, 4, 8, 16, 30, 30, 30];
+        for (idx, secs) in expected.into_iter().enumerate() {
+            assert_eq!(
+                backoff_for_attempt(u32::try_from(idx + 1).unwrap()),
+                Duration::from_secs(secs)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn state_transition_warns_only_on_first_or_changed_error() {
+        let mut tracker = BindBackoffTracker::default();
+        let k = key("c1", Ipv4Addr::LOCALHOST, 5432, BindProtocol::Tcp);
+        let t0 = Instant::now();
+
+        let first = tracker.record_failure(k.clone(), &in_use(), t0);
+        assert!(first.should_warn);
+        assert_eq!(first.next_delay, Duration::from_secs(2));
+        assert!(
+            tracker
+                .deferred_until(&k, t0 + Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(
+            tracker
+                .deferred_until(&k, t0 + Duration::from_secs(2))
+                .is_none()
+        );
+
+        // Same error on retry demotes to DEBUG and doubles delay.
+        let second = tracker.record_failure(k.clone(), &in_use(), t0 + Duration::from_secs(2));
+        assert!(!second.should_warn);
+        assert_eq!(second.next_delay, Duration::from_secs(4));
+
+        // Different error kind warns again.
+        let perm = std::io::Error::new(ErrorKind::PermissionDenied, "permission denied");
+        let third = tracker.record_failure(k.clone(), &perm, t0 + Duration::from_secs(6));
+        assert!(third.should_warn);
+        assert_eq!(third.next_delay, Duration::from_secs(8));
+
+        assert!(tracker.record_success(&k));
+        assert!(!tracker.record_success(&k));
+        assert_eq!(tracker.summary(t0 + Duration::from_secs(6)), (0, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_tick_summary_counts_deferred_bindings_and_picks_earliest_deadline() {
+        let mut tracker = BindBackoffTracker::default();
+        let a = key("a", Ipv4Addr::LOCALHOST, 5432, BindProtocol::Tcp);
+        let b = key("b", Ipv4Addr::LOCALHOST, 5434, BindProtocol::Tcp);
+        let t0 = Instant::now();
+
+        // Advance A to a 16s backoff (attempt 4 at t0).
+        for _ in 0..4 {
+            tracker.record_failure(a.clone(), &in_use(), t0);
+        }
+        // Fail B once at t0 + 2s -> next_attempt_at = t0 + 4s (2s remaining).
+        let t1 = t0 + Duration::from_secs(2);
+        tracker.record_failure(b.clone(), &in_use(), t1);
+
+        // At t1, A is deferred (14s left) and B has 2s left: summary counts BOTH.
+        assert!(tracker.deferred_until(&a, t1).is_some());
+        assert_eq!(tracker.summary(t1), (2, Some(Duration::from_secs(2))));
+
+        // Once B succeeds at t0 + 4s, summary still tracks A's remaining 12s.
+        let t2 = t0 + Duration::from_secs(4);
+        assert!(tracker.record_success(&b));
+        assert_eq!(tracker.summary(t2), (1, Some(Duration::from_secs(12))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_ports_makes_matching_port_protocol_immediately_eligible_across_ips() {
+        let mut tracker = BindBackoffTracker::default();
+        let tcp_any = key("c1", Ipv4Addr::UNSPECIFIED, 8080, BindProtocol::Tcp);
+        let udp_same = key("c2", Ipv4Addr::LOCALHOST, 8080, BindProtocol::Udp);
+        let t0 = Instant::now();
+
+        for _ in 0..3 {
+            tracker.record_failure(tcp_any.clone(), &in_use(), t0);
+            tracker.record_failure(udp_same.clone(), &in_use(), t0);
+        }
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(tracker.deferred_until(&tcp_any, t1).is_some());
+        assert!(tracker.deferred_until(&udp_same, t1).is_some());
+
+        // Freeing TCP:8080 resets 0.0.0.0:8080/Tcp immediately, leaving UDP:8080 untouched.
+        tracker.reset_ports(&[(8080, BindProtocol::Tcp)], t1);
+        assert!(tracker.deferred_until(&tcp_any, t1).is_none());
+        assert!(tracker.deferred_until(&udp_same, t1).is_some());
+
+        // If an external process still occupies TCP:8080, retry restarts at 2s without re-WARNing.
+        let retry = tracker.record_failure(tcp_any, &in_use(), t1);
+        assert!(!retry.should_warn);
+        assert_eq!(retry.next_delay, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retain_keys_and_clear_container_prune_obsolete_entries() {
+        let mut tracker = BindBackoffTracker::default();
+        let k1 = key("c1", Ipv4Addr::LOCALHOST, 5432, BindProtocol::Tcp);
+        let k2 = key("c1", Ipv4Addr::LOCALHOST, 5433, BindProtocol::Tcp);
+        let k3 = key("c2", Ipv4Addr::LOCALHOST, 5434, BindProtocol::Tcp);
+        let t0 = Instant::now();
+
+        for k in [&k1, &k2, &k3] {
+            tracker.record_failure(k.clone(), &in_use(), t0);
+        }
+        tracker.retain_keys(&HashSet::from([k1, k3]));
+        assert_eq!(tracker.summary(t0).0, 2);
+        tracker.clear_container("c1");
+        assert_eq!(tracker.summary(t0).0, 1);
+        tracker.clear();
+        assert_eq!(tracker.summary(t0), (0, None));
+    }
+}
