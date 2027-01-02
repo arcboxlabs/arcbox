@@ -44,9 +44,13 @@ impl Runtime {
 impl HostNetworkSnapshot<'_> {
     /// Replaces Docker host state after a complete validated query.
     /// Returns false if a local mutation invalidated the query.
+    /// Per-binding host port bind failures (such as `EADDRINUSE`) are isolated with
+    /// exponential backoff so healthy containers, exited-container teardown, and
+    /// DNS/alias updates are never head-of-line blocked.
     ///
     /// # Errors
-    /// Returns an error if admission closes, the physical VM changes, or a port operation fails.
+    /// Returns an error if admission closes, the physical VM changes, or a fatal
+    /// listener-slot error occurs.
     pub async fn commit(self, containers: &[ContainerNetwork]) -> Result<bool> {
         let runtime = self.runtime;
         let mut commit = runtime.host_network.commit.lock().await;
@@ -69,6 +73,7 @@ impl HostNetworkSnapshot<'_> {
             .await?;
         let desired: HashSet<_> = containers.iter().map(|c| c.metadata.id.as_str()).collect();
         let registered = runtime.registered_container_ids().await;
+        let now = tokio::time::Instant::now();
         let result = async {
             for id in registered
                 .iter()
@@ -76,27 +81,34 @@ impl HostNetworkSnapshot<'_> {
             {
                 self.with_live_vm(|| ())?;
                 runtime.clear_container_ports(&self.vm, id).await?;
+                commit.bind_backoff.clear_container(id);
                 tracing::info!(
                     container_id = %id,
                     "reconciler tearing down host networking for a container no longer running"
                 );
             }
+            let mut desired_bind_keys = HashSet::new();
             for container in containers {
                 self.with_live_vm(|| ())?;
                 if container.bindings.is_empty() {
                     runtime
                         .clear_container_ports(&self.vm, &container.metadata.id)
                         .await?;
+                    commit.bind_backoff.clear_container(&container.metadata.id);
                 } else {
-                    runtime
-                        .update_container_ports(
+                    let keys = runtime
+                        .reconcile_container_ports(
                             &self.vm,
                             &container.metadata.id,
                             &container.bindings,
+                            &mut commit.bind_backoff,
+                            now,
                         )
                         .await?;
+                    desired_bind_keys.extend(keys);
                 }
             }
+            commit.bind_backoff.retain_keys(&desired_bind_keys);
             let mut aliases = runtime.container_aliases.write().await;
             self.with_live_vm(|| {
                 let mut registry = runtime

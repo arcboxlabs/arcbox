@@ -6,10 +6,7 @@ use std::sync::Arc;
 async fn runtime() -> (Runtime, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::with_vm_lifecycle_config(
-        Config {
-            data_dir: dir.path().into(),
-            ..Config::default()
-        },
+        Config::for_test(dir.path()),
         VmLifecycleConfig {
             skip_vm_check: true,
             ..VmLifecycleConfig::default()
@@ -249,6 +246,7 @@ async fn shared_writers_invalidate_snapshots_and_reject_closed_admission() {
 #[tokio::test]
 async fn stale_and_failed_snapshots_preserve_a_healthy_listener() {
     use arcbox_net::darwin::inbound_relay::{InboundCommand, InboundListenerManager};
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
     let (runtime, _dir) = runtime().await;
     let runtime = runtime.with_network_fixture(NetworkFixture::default());
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -295,7 +293,7 @@ async fn stale_and_failed_snapshots_preserve_a_healthy_listener() {
         bindings: vec![("127.0.0.1".into(), port, 81, "tcp".into())],
     };
     let snapshot = runtime.capture_container_snapshot().await.unwrap().unwrap();
-    assert!(snapshot.commit(&[failing, healthy]).await.is_err());
+    assert!(snapshot.commit(&[failing, healthy]).await.unwrap());
     let _stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .unwrap();
@@ -492,6 +490,7 @@ async fn canceled_retirement_retains_ownership_and_preserves_a_new_shared_listen
         future::Future,
         task::{Context, Waker},
     };
+    let _children = crate::test_support::CHILD_PROCESSES.read().await;
     let (runtime, _dir) = runtime().await;
     let fixture = NetworkFixture::default();
     let runtime = runtime.with_network_fixture(fixture.clone());

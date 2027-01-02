@@ -178,6 +178,19 @@ type InboundRulesMap =
 #[cfg(target_os = "macos")]
 type InboundListenerMap = Arc<TokioRwLock<HashMap<String, InboundListenerSlot>>>;
 
+#[cfg(target_os = "macos")]
+enum InboundSyncMode<'a> {
+    /// Strict callers (sandbox expose, direct start, Kubernetes LB) fail when
+    /// bindings were requested and zero listeners are live afterwards.
+    Strict,
+    /// Snapshot reconciliation isolates per-binding bind failures into `backoff`
+    /// and skips bindings that are still cooling down.
+    Reconcile {
+        backoff: &'a mut host_network::BindBackoffTracker,
+        now: tokio::time::Instant,
+    },
+}
+
 struct KubernetesHostEndpoint {
     port: u16,
     context_name: String,
@@ -1493,11 +1506,9 @@ impl Runtime {
     }
 
     #[cfg(target_os = "macos")]
-    async fn start_port_forwarding_with_incarnation(
+    async fn adopt_machine_inbound_manager(
         &self,
         machine_name: &str,
-        container_id: &str,
-        bindings: &[(String, u16, u16, String)],
         expected: &VmIncarnation,
     ) -> Result<()> {
         self.adopt_inbound_listener_manager(machine_name, || {
@@ -1511,7 +1522,19 @@ impl Runtime {
                 .take_inbound_listener_manager(machine_name, expected)?
                 .map(|manager| (expected.clone(), manager)))
         })
-        .await?;
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn start_port_forwarding_with_incarnation(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+    ) -> Result<()> {
+        self.adopt_machine_inbound_manager(machine_name, expected)
+            .await?;
         let result = self
             .start_port_forwarding_inbound(machine_name, container_id, bindings, expected)
             .await;
@@ -1527,6 +1550,28 @@ impl Runtime {
     }
 
     #[cfg(target_os = "macos")]
+    async fn reconcile_port_forwarding_with_incarnation(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+        backoff: &mut host_network::BindBackoffTracker,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<host_network::BindKey>> {
+        self.adopt_machine_inbound_manager(machine_name, expected)
+            .await?;
+        self.sync_port_forwarding_inbound(
+            machine_name,
+            container_id,
+            bindings,
+            expected,
+            InboundSyncMode::Reconcile { backoff, now },
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
     async fn start_port_forwarding_inbound(
         &self,
         machine_name: &str,
@@ -1534,6 +1579,26 @@ impl Runtime {
         bindings: &[(String, u16, u16, String)],
         expected: &VmIncarnation,
     ) -> Result<()> {
+        self.sync_port_forwarding_inbound(
+            machine_name,
+            container_id,
+            bindings,
+            expected,
+            InboundSyncMode::Strict,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn sync_port_forwarding_inbound(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+        mut mode: InboundSyncMode<'_>,
+    ) -> Result<Vec<host_network::BindKey>> {
         let unspecified = self.config.docker.default_publish_address();
         let mut planned_rules = Vec::new();
         for (host_ip_str, host_port, container_port, protocol) in bindings {
@@ -1555,6 +1620,18 @@ impl Runtime {
                 planned_rules.push(rule);
             }
         }
+        let desired_keys: Vec<_> = planned_rules
+            .iter()
+            .map(
+                |(host_ip, host_port, container_port, protocol)| host_network::BindKey {
+                    container_id: container_id.to_owned(),
+                    host_ip: *host_ip,
+                    host_port: *host_port,
+                    container_port: *container_port,
+                    protocol: (*protocol).into(),
+                },
+            )
+            .collect();
         {
             let rules = self.inbound_rules.read().await;
             let listeners = self.inbound_listeners.read().await;
@@ -1570,7 +1647,10 @@ impl Runtime {
                             })
                     })
             }) {
-                return Ok(());
+                if let InboundSyncMode::Reconcile { backoff, .. } = &mut mode {
+                    backoff.clear_container(container_id);
+                }
+                return Ok(desired_keys);
             }
         }
 
@@ -1634,7 +1714,8 @@ impl Runtime {
 
         let mut active_count = 0usize;
         let mut bind_errors: Vec<String> = Vec::new();
-        for rule @ (host_ip, host_port, container_port, protocol) in planned_rules {
+        for (rule, key) in planned_rules.into_iter().zip(desired_keys.iter().cloned()) {
+            let (host_ip, host_port, container_port, protocol) = rule;
             {
                 let rules_guard = self.inbound_rules.read().await;
                 let listeners_guard = self.inbound_listeners.read().await;
@@ -1651,9 +1732,18 @@ impl Runtime {
                                 })
                         });
                 if already_live {
+                    if let InboundSyncMode::Reconcile { backoff, .. } = &mut mode {
+                        backoff.record_success(&key);
+                    }
                     active_count += 1;
                     continue;
                 }
+            }
+
+            if let InboundSyncMode::Reconcile { backoff, now } = &mode
+                && backoff.deferred_until(&key, *now).is_some()
+            {
+                continue;
             }
 
             // Hold the ownership map before the listener map. Once add_rule
@@ -1674,36 +1764,48 @@ impl Runtime {
             }
             slot.finish_retiring().await;
             self.with_host_network_incarnation(machine_name, expected, || ())?;
-            if let Err(e) = slot
+            match slot
                 .current
                 .add_rule(host_ip, host_port, container_port, protocol)
                 .await
             {
-                self.with_host_network_incarnation(machine_name, expected, || ())?;
-                tracing::warn!(
-                    "Failed to bind inbound port {}:{}:{:?}: {}",
-                    host_ip,
-                    host_port,
-                    protocol,
-                    e,
-                );
-                bind_errors.push(format!("{host_ip}:{host_port}/{protocol:?}: {e}"));
-                continue;
+                Ok(_) => {
+                    let authority = rules_guard
+                        .entry(container_id.to_owned())
+                        .or_insert_with(|| (machine_name.to_owned(), Vec::new()));
+                    debug_assert_eq!(authority.0, machine_name);
+                    authority.1.push(rule);
+                    self.with_host_network_incarnation(machine_name, expected, || ())?;
+                    if let InboundSyncMode::Reconcile { backoff, .. } = &mut mode {
+                        backoff.record_and_log_recovery(&key);
+                    }
+                    active_count += 1;
+                }
+                Err(e) => {
+                    self.with_host_network_incarnation(machine_name, expected, || ())?;
+                    match &mut mode {
+                        InboundSyncMode::Strict => {
+                            tracing::warn!(
+                                "Failed to bind inbound port {}:{}:{:?}: {}",
+                                host_ip,
+                                host_port,
+                                protocol,
+                                e,
+                            );
+                            bind_errors.push(format!("{host_ip}:{host_port}/{protocol:?}: {e}"));
+                        }
+                        InboundSyncMode::Reconcile { backoff, now } => {
+                            backoff.record_and_log_failure(key, &e, *now);
+                        }
+                    }
+                }
             }
-            let authority = rules_guard
-                .entry(container_id.to_owned())
-                .or_insert_with(|| (machine_name.to_owned(), Vec::new()));
-            debug_assert_eq!(authority.0, machine_name);
-            authority.1.push(rule);
-            self.with_host_network_incarnation(machine_name, expected, || ())?;
-            active_count += 1;
         }
 
-        // Surface a total bind failure instead of reporting success. A sandbox
-        // expose is a single binding, so a swallowed port conflict would claim
-        // "exposed on localhost" while nothing is actually listening. Docker
-        // multi-port publish stays best-effort as long as one port binds.
-        if active_count == 0 && !bindings.is_empty() {
+        // Surface a total bind failure for strict callers (sandbox expose,
+        // direct container start, Kubernetes LB) instead of reporting success.
+        // Snapshot reconciliation isolates bind errors per binding with backoff.
+        if matches!(mode, InboundSyncMode::Strict) && active_count == 0 && !bindings.is_empty() {
             self.stop_inbound_rules(container_id, Some((machine_name, expected)))
                 .await?;
             return Err(CoreError::Machine(format!(
@@ -1712,7 +1814,7 @@ impl Runtime {
             )));
         }
 
-        Ok(())
+        Ok(desired_keys)
     }
 
     /// Non-macOS fallback: use PortForwarder with direct TCP/UDP connect.

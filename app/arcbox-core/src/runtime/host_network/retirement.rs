@@ -86,6 +86,7 @@ impl Runtime {
             registry.remove(&owner);
         }
         self.network_manager.replace_dns_projection(&registry);
+        state.bind_backoff.clear();
         state.incarnation = None;
     }
 
@@ -119,6 +120,7 @@ impl Runtime {
             registry.remove(&owner);
         }
         self.network_manager.replace_dns_projection(&registry);
+        state.bind_backoff.clear();
         state.incarnation = None;
     }
 }

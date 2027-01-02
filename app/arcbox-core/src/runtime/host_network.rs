@@ -6,10 +6,12 @@ use arcbox_engine::vm::VmIncarnation;
 use std::sync::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
+mod backoff;
 mod retirement;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+pub(super) use backoff::{BindBackoffTracker, BindKey};
 pub use snapshot::{ContainerNetwork, HostNetworkSnapshot};
 
 #[derive(Default)]
@@ -23,6 +25,7 @@ pub(super) struct HostNetwork {
 #[derive(Default)]
 pub(super) struct CommitState {
     incarnation: Option<VmIncarnation>,
+    pub(super) bind_backoff: BindBackoffTracker,
 }
 
 #[derive(Default)]
@@ -112,6 +115,7 @@ impl HostMutationLease<'_> {
                 })?;
             return Err(error);
         }
+        commit.bind_backoff.clear_container(id);
         Ok(())
     }
 
@@ -166,6 +170,28 @@ impl Runtime {
         #[cfg(not(target_os = "macos"))]
         self.start_port_forwarding_fallback(machine, id, bindings, vm)
             .await
+    }
+
+    pub(super) async fn reconcile_container_ports(
+        &self,
+        vm: &VmIncarnation,
+        id: &str,
+        bindings: &[(String, u16, u16, String)],
+        backoff: &mut BindBackoffTracker,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<BindKey>> {
+        let machine = self.default_machine_name();
+        #[cfg(target_os = "macos")]
+        return self
+            .reconcile_port_forwarding_with_incarnation(machine, id, bindings, vm, backoff, now)
+            .await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (backoff, now);
+            self.start_port_forwarding_fallback(machine, id, bindings, vm)
+                .await?;
+            Ok(Vec::new())
+        }
     }
 
     pub(super) async fn clear_container_ports(&self, vm: &VmIncarnation, id: &str) -> Result<()> {
