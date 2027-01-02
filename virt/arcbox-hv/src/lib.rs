@@ -6,6 +6,7 @@
 //! On unsupported platforms this crate compiles to an empty library.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod allocation;
 mod error;
 mod exit;
 pub mod ffi;
@@ -17,11 +18,14 @@ pub mod snapshot;
 mod vcpu;
 mod vm;
 
+pub use allocation::{
+    HV_RAM_CHUNK_SIZE, HvRamAllocation, aligned_2m_chunks, chunk_plan, replace_hv_chunk,
+};
 pub use error::{HvError, HvResult, check};
 pub use exit::{ExceptionClass, MmioInfo, VcpuExit};
 #[cfg(feature = "gic")]
 pub use gic::{Gic, GicConfig};
-pub use memory::MemoryPermission;
+pub use memory::{MemoryPermission, vm_allocate, vm_deallocate};
 pub use vcpu::HvVcpu;
 pub use vm::{HvVm, IpaGranule};
 

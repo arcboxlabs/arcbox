@@ -19,6 +19,10 @@ pub type hv_vcpu_t = u64;
 pub type hv_vcpu_exit_t = *const HvVcpuExitInfo;
 pub type hv_ipa_t = u64;
 pub type hv_memory_flags_t = u64;
+pub type hv_allocate_flags_t = u64;
+
+/// Default flags for [`hv_vm_allocate`] (`<Hypervisor/hv_vm_allocate.h>`).
+pub const HV_ALLOCATE_DEFAULT: hv_allocate_flags_t = 0;
 
 // ---------------------------------------------------------------------------
 // Memory permission flags
@@ -133,6 +137,12 @@ unsafe extern "C" {
     pub fn hv_vm_destroy() -> hv_return_t;
 
     // Guest physical memory management
+    pub fn hv_vm_allocate(
+        uvap: *mut *mut c_void,
+        size: usize,
+        flags: hv_allocate_flags_t,
+    ) -> hv_return_t;
+    pub fn hv_vm_deallocate(uva: *mut c_void, size: usize) -> hv_return_t;
     pub fn hv_vm_map(
         addr: *mut u8,
         ipa: hv_ipa_t,
