@@ -49,8 +49,9 @@ impl Restore {
         .map_err(|e| VmmError::Memory(format!("mapping mem.bin: {e}")))?;
         let region = GuestRegionMmap::new(region, GuestAddress(RAM_BASE_IPA))
             .ok_or_else(|| VmmError::Memory("mem.bin region overflows".into()))?;
-        HvGuestMem::from_regions(vec![region])
-            .map_err(|e| VmmError::Memory(format!("guest memory from mem.bin: {e}")))
+        let mem = vm_memory::GuestMemoryMmap::from_regions(vec![region])
+            .map_err(|e| VmmError::Memory(format!("guest memory from mem.bin: {e}")))?;
+        Ok(HvGuestMem::from_mmap(mem))
     }
 
     pub(in crate::vmm) fn cpu_on(&self) -> &[bool] {

@@ -52,31 +52,13 @@ impl HvMachine {
 
         let ram_size = self.config.memory_size as usize;
 
-        // --- 1. Allocate guest RAM via vm-memory's mmap abstraction ---
-        // This allocates anonymous memory and provides type-safe GPA access.
-        // A resumed checkpoint maps its RAM image copy-on-write instead, so
-        // only the pages the guest touches are read.
-        #[cfg(feature = "gic")]
-        let restored = self
-            .hv_restore
-            .as_ref()
-            .map(|r| r.guest_memory(ram_size))
-            .transpose()?;
-        #[cfg(not(feature = "gic"))]
-        let restored = None;
-        let guest_mem = match restored {
-            Some(mem) => mem,
-            None => {
-                GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(RAM_BASE_IPA), ram_size)])
-                    .map_err(|e| VmmError::Memory(format!("guest memory allocation failed: {e}")))?
-            }
-        };
-        tracing::debug!(
-            "Allocated {} MB guest RAM via vm-memory",
-            ram_size / (1024 * 1024)
-        );
+        // --- 1. Create Hypervisor.framework VM & allocate guest RAM ---
+        // Declare `guest_mem_slot` BEFORE `vm` so on any early error return
+        // inside `initialize_darwin_hv`, Rust drops `vm` (`hv_vm_destroy`)
+        // strictly BEFORE `guest_mem_slot` (`mach_vm_deallocate` / `munmap`),
+        // while still creating the HV VM before `hv_vm_allocate`.
+        let mut guest_mem_slot: Option<HvGuestMem> = None;
 
-        // --- 2. Create Hypervisor.framework VM ---
         // Use 40-bit IPA for up to ~1 TB guest physical address space,
         // which accommodates RAM + MMIO + GIC regions.
         //
@@ -102,6 +84,29 @@ impl HvMachine {
                 None => "framework default (macOS before 26)",
             },
             "hypervisor VM stage-2 granule"
+        );
+
+        // Cold boots allocate guest RAM via 2 MiB `hv_vm_allocate` chunks
+        // remapped into one contiguous host VA range, preventing XNU
+        // Stage-1 + Stage-2 `2.00x` `phys_footprint` accounting while keeping
+        // `Stage2Refresh` 100% reclaimable. A resumed checkpoint maps its RAM
+        // image copy-on-write instead, so only guest-touched pages are read.
+        #[cfg(feature = "gic")]
+        let restored = self
+            .hv_restore
+            .as_ref()
+            .map(|r| r.guest_memory(ram_size))
+            .transpose()?;
+        #[cfg(not(feature = "gic"))]
+        let restored = None;
+        let guest_mem = guest_mem_slot.insert(match restored {
+            Some(mem) => mem,
+            None => HvGuestMem::allocate_hv(ram_size)?,
+        });
+        tracing::debug!(
+            hv_allocated = guest_mem.hv_chunk_bounds().is_some(),
+            "Allocated {} MB guest RAM",
+            ram_size / (1024 * 1024)
         );
 
         // --- 3. Map guest RAM into HV IPA space ---
@@ -520,7 +525,7 @@ impl HvMachine {
         // `set_balloon_target` is the traditional inflate path on top.
         if self.config.balloon {
             let balloon_dev = arcbox_virtio::balloon::VirtioBalloon::with_releaser(Box::new(
-                page_release::Stage2Refresh,
+                page_release::Stage2Refresh::for_guest_mem(guest_mem),
             ));
             let (balloon_id, balloon_arc) = device_manager.register_virtio_device(
                 DeviceType::VirtioBalloon,
@@ -553,7 +558,7 @@ impl HvMachine {
         let (kernel_entry, fdt_addr) = if restoring {
             (0, 0)
         } else {
-            self.load_boot_image(&guest_mem, &device_manager)?
+            self.load_boot_image(guest_mem, &device_manager)?
         };
 
         // --- 11. Store managers ---
@@ -565,10 +570,10 @@ impl HvMachine {
         self.event_loop = Some(event_loop);
 
         // Store HV-specific state in the Vmm struct for lifecycle management.
-        // GuestMemoryMmap must outlive the HvVm since the mapped memory must
-        // remain valid for the entire VM lifetime.
+        // Guest memory must outlive `hv_vm` since the mapped memory must remain
+        // valid for the entire VM lifetime.
         self.hv_vm = Some(vm);
-        self.hv_guest_mem = Some(guest_mem);
+        self.hv_guest_mem = guest_mem_slot;
         #[cfg(feature = "gic")]
         {
             self.hv_gic = gic;

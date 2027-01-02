@@ -33,6 +33,7 @@ mod checkpoint;
 mod console;
 #[cfg(test)]
 mod guest_ram;
+mod hv_ram;
 mod hvc_blk;
 mod inline_sink;
 mod lifecycle;
@@ -46,6 +47,7 @@ mod setup;
 mod vcpu_loop;
 mod vsock;
 
+use hv_ram::HvGuestMem;
 pub(super) use hvc_blk::HvcBlkTable;
 pub use machine::HvMachine;
 pub(super) use pl011::Pl011;
@@ -112,10 +114,6 @@ const GIC_DIST_SIZE: u64 = 0x1_0000;
 const GIC_REDIST_ADDR: u64 = 0x080A_0000;
 /// GIC redistributor region size (32 MB, enough for max vCPUs).
 const GIC_REDIST_SIZE: u64 = 0x200_0000;
-
-/// Type alias for the guest memory backing used by [`HvMachine`]
-/// (HV backend). Now backed by `vm-memory`'s mmap abstraction.
-pub(super) type HvGuestMem = GuestMemoryMmap;
 
 #[cfg(test)]
 use guest_ram::GuestRam;

@@ -10,18 +10,22 @@
 //! pinned by the hypervisor; only the mapping's owner can let go of them.
 //!
 //! What does work is replacing the backing: unmap the range from stage-2,
-//! `mmap(MAP_FIXED)` a fresh anonymous mapping over the same host
-//! addresses, and map it into stage-2 again. The old pages are freed with
-//! the old mapping (footprint *and* resident size drop at once), the range
-//! reads back as zeros, and a later guest write faults a fresh page in and
-//! bills it honestly (the probe's `unmap+refresh` row: 513 MB touched → 0
-//! after release → 513 MB after the guest rewrote it; `MADV_FREE_REUSABLE`
-//! instead re-billed nothing and hid a 768 MB resident set). Measured cost
-//! is ~40 µs per 2 MiB range. `hv_vm_unmap` and `hv_vm_map` accept any
-//! 16 KiB-aligned sub-range of a live mapping when it is mapped back at
-//! the *same* host address, which is all this does; the DAX window's
-//! no-overlap trouble (`setup.rs`) is about mapping a *different* host
-//! range into a previously mapped IPA.
+//! install a fresh backing object over the same host addresses, and map it
+//! into stage-2 again. Cold-booted HV VMs allocate guest RAM in independent
+//! `2 MiB` `hv_vm_allocate` chunks (eliminating XNU's `2.00x` Stage-1 +
+//! Stage-2 dual-`pmap` `phys_footprint` accounting), so [`Stage2Refresh`]
+//! replaces whole `2 MiB` chunks via `hv_vm_allocate` +
+//! `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)` +
+//! `mach_vm_deallocate(tmp)` (measured ~55 µs per 2 MiB chunk). Checkpoint
+//! restores (`MAP_PRIVATE` `mem.bin`) use `mmap(MAP_FIXED)` instead (~40 µs
+//! per 2 MiB). In both modes, the old pages are freed with the old mapping
+//! (footprint *and* resident size drop at once), the range reads back as
+//! zeros, and a later guest write faults a fresh page in and bills it
+//! honestly. `hv_vm_unmap` and `hv_vm_map` accept any 16 KiB-aligned
+//! sub-range of a live mapping when it is mapped back at the *same* host
+//! address, which is all this does; the DAX window's no-overlap trouble
+//! (`setup.rs`) is about mapping a *different* host range into a previously
+//! mapped IPA.
 //!
 //! The guest promises not to touch a page while it is being released
 //! (balloon §5.5.1; reporting completes the buffer only afterwards), so
@@ -34,23 +38,95 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
-use arcbox_hv::MemoryPermission;
+use arcbox_hv::{HV_RAM_CHUNK_SIZE, MemoryPermission, aligned_2m_chunks, replace_hv_chunk};
 use arcbox_virtio::balloon::{PageReleaser, VirtioBalloon};
 use arcbox_virtio::{GuestMemWriter, QueueConfig, VirtioDevice};
 
+use super::hv_ram::HvGuestMem;
 use crate::device::fs_worker::QueueDoorbell;
 use crate::device::{IoCompletion, MAX_VIRTQUEUES, VirtioMmioState};
 
+/// How [`Stage2Refresh`] replaces backing pages between `hv_vm_unmap` and
+/// `hv_vm_map`.
+#[derive(Debug, Clone, Copy)]
+enum RefreshMode {
+    /// Guest RAM is backed by contiguous `2 MiB` `hv_vm_allocate` chunks
+    /// starting at `ram_base` through `ram_base + full_2m_end`. Only whole
+    /// `2 MiB` chunks relative to `ram_base` are replaced (allocating via
+    /// `hv_vm_allocate`, remapping with `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`,
+    /// and releasing the temporary alias with `mach_vm_deallocate`),
+    /// preserving `1.00x` `phys_footprint` accounting and avoiding
+    /// partial-object leaks.
+    HvAllocated { ram_base: usize, full_2m_end: usize },
+    /// Legacy `mmap(MAP_FIXED)` replacement for `MAP_PRIVATE` file-backed
+    /// checkpoint restores (`mem.bin`) and test mappings.
+    MmapFixed,
+}
+
 /// Releases guest pages by refreshing their stage-2 and host mappings.
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Stage2Refresh;
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Stage2Refresh {
+    mode: RefreshMode,
+}
 
-impl PageReleaser for Stage2Refresh {
-    fn release(&self, host: *mut u8, gpa: u64, len: usize) -> std::io::Result<()> {
-        // Guest RAM is mapped with every permission (setup.rs); the
-        // refreshed range must come back the same way.
-        let perms = MemoryPermission::READ_WRITE | MemoryPermission::EXEC;
+impl Stage2Refresh {
+    /// Selects the refresh mode matching `guest_mem`'s backing allocation.
+    pub(super) fn for_guest_mem(guest_mem: &HvGuestMem) -> Self {
+        match guest_mem.hv_chunk_bounds() {
+            Some((ram_base, full_2m_end)) => Self {
+                mode: RefreshMode::HvAllocated {
+                    ram_base,
+                    full_2m_end,
+                },
+            },
+            None => Self {
+                mode: RefreshMode::MmapFixed,
+            },
+        }
+    }
 
+    fn release_hv_chunk(
+        &self,
+        chunk_host: *mut u8,
+        chunk_gpa: u64,
+        perms: MemoryPermission,
+    ) -> std::io::Result<()> {
+        // SAFETY: `chunk_gpa..chunk_gpa+HV_RAM_CHUNK_SIZE` is a live,
+        // 2 MiB-chunk-aligned slice of the guest RAM stage-2 mapping.
+        arcbox_hv::check(unsafe { arcbox_hv::ffi::hv_vm_unmap(chunk_gpa, HV_RAM_CHUNK_SIZE) })
+            .map_err(|e| std::io::Error::other(format!("hv_vm_unmap: {e}")))?;
+
+        // `replace_hv_chunk` allocates the replacement object before calling
+        // `mach_vm_remap(VM_FLAGS_OVERWRITE)`, so if allocation fails the old
+        // backing remains intact and the remap below leaves no IPA hole.
+        // SAFETY: `chunk_host..+HV_RAM_CHUNK_SIZE` is one whole 2 MiB chunk of
+        // the live `HvRamAllocation` whose stage-2 mapping was just unmapped.
+        let replace_result = unsafe { replace_hv_chunk(chunk_host, HV_RAM_CHUNK_SIZE) };
+
+        // SAFETY: `chunk_host` holds either the fresh or intact old 2 MiB
+        // backing, and `chunk_gpa..+2 MiB` was unmapped above.
+        let remap = arcbox_hv::check(unsafe {
+            arcbox_hv::ffi::hv_vm_map(chunk_host, chunk_gpa, HV_RAM_CHUNK_SIZE, perms.bits())
+        });
+        if let Err(e) = remap {
+            tracing::error!(
+                gpa = format_args!("{chunk_gpa:#x}"),
+                len = format_args!("{HV_RAM_CHUNK_SIZE:#x}"),
+                error = %e,
+                "hv_vm_map failed to restore a released guest RAM chunk"
+            );
+            return Err(std::io::Error::other(format!("hv_vm_map: {e}")));
+        }
+        replace_result
+    }
+
+    fn release_mmap_fixed(
+        &self,
+        host: *mut u8,
+        gpa: u64,
+        len: usize,
+        perms: MemoryPermission,
+    ) -> std::io::Result<()> {
         // SAFETY: the caller guarantees `gpa..gpa+len` is a live,
         // host-page-aligned part of the guest RAM stage-2 mapping.
         arcbox_hv::check(unsafe { arcbox_hv::ffi::hv_vm_unmap(gpa, len) })
@@ -58,11 +134,9 @@ impl PageReleaser for Stage2Refresh {
 
         // Replace the backing. The old pages are freed with the old mapping.
         // SAFETY: `host..host+len` is inside the guest RAM mapping, which
-        // outlives the VM; MAP_FIXED over our own anonymous mapping only
-        // swaps its backing. Nothing reads the range while it is being
-        // replaced: the guest has no stage-2 mapping for it and promised
-        // the pages are free, and no device touches guest RAM outside a
-        // descriptor the guest handed it.
+        // outlives the VM; MAP_FIXED over our own mapping only swaps its
+        // backing. Nothing reads the range while it is being replaced: the
+        // guest has no stage-2 mapping for it and promised the pages are free.
         let fresh = unsafe {
             libc::mmap(
                 host.cast(),
@@ -98,6 +172,43 @@ impl PageReleaser for Stage2Refresh {
             return Err(std::io::Error::other(format!("hv_vm_map: {e}")));
         }
         mmap_result
+    }
+}
+
+impl PageReleaser for Stage2Refresh {
+    fn release(&self, host: *mut u8, gpa: u64, len: usize) -> std::io::Result<()> {
+        // Guest RAM is mapped with every permission (setup.rs); the
+        // refreshed range must come back the same way.
+        let perms = MemoryPermission::READ_WRITE | MemoryPermission::EXEC;
+
+        match self.mode {
+            RefreshMode::HvAllocated {
+                ram_base,
+                full_2m_end,
+            } => {
+                let host_addr = host as usize;
+                let Some(chunks) = aligned_2m_chunks(ram_base, full_2m_end, host_addr, len) else {
+                    // Sub-2 MiB or tail range: skip cleanly rather than
+                    // splitting a 2 MiB `hv_vm_allocate` Mach object.
+                    return Ok(());
+                };
+                let mut first_err = None;
+                for rel_off in chunks.step_by(HV_RAM_CHUNK_SIZE) {
+                    let delta = rel_off - (host_addr - ram_base);
+                    // SAFETY: `rel_off..rel_off+2 MiB` is contained within
+                    // `[host, host + len)` inside the live guest RAM reservation.
+                    let chunk_host = unsafe { host.add(delta) };
+                    let chunk_gpa = gpa + delta as u64;
+                    if let Err(e) = self.release_hv_chunk(chunk_host, chunk_gpa, perms)
+                        && first_err.is_none()
+                    {
+                        first_err = Some(e);
+                    }
+                }
+                first_err.map_or(Ok(()), Err)
+            }
+            RefreshMode::MmapFixed => self.release_mmap_fixed(host, gpa, len, perms),
+        }
     }
 }
 

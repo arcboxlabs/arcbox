@@ -198,27 +198,40 @@ arithmetic on every guest-programmed value, tests near `u64::MAX`). HV-specific
 coverage: the near-`u64::MAX` ring-address snapshot regression in
 `device/tests.rs` — keep it green.
 
-## Releasing guest RAM (`vmm/darwin_hv/page_release.rs`)
+## Releasing guest RAM (`vmm/darwin_hv/{hv_ram.rs,page_release.rs}`)
 
-Guest RAM is an anonymous mapping exposed to the guest through stage-2
-(`hv_vm_map`). Once the guest has dirtied a page through that mapping, **no
-`madvise` from the host releases it**: `MADV_DONTNEED` and `MADV_FREE_REUSABLE`
-both leave `phys_footprint` untouched, with or without an `hv_vm_unmap` first
-(measured 2026-09-25, macOS 26.4, with a probe that dirtied the range from a
-real vCPU — a host-side `memset` calibration says `MADV_FREE_REUSABLE` works,
-and is the wrong experiment). The one sequence that returns memory is
-`hv_vm_unmap` → `mmap(MAP_FIXED)` a fresh anonymous mapping over the same host
-address → `hv_vm_map` it back: footprint and resident size drop together, the
-range reads back zero, and a later guest write is billed honestly (~40 µs per
-2 MiB). `Stage2Refresh` is that sequence, installed as the balloon device's
-`PageReleaser` in `setup.rs`; the guest's free page reporting drives it with
-no host-side target. Two constraints: ranges are aligned *inward* to the
-16 KiB host page (XNU rounds a misaligned range outward, `hv_vm_unmap`
-refuses sub-page ranges — either would discard the guest's neighbouring 4 KiB
-pages), and `hv_vm_unmap`/`hv_vm_map` on a sub-range of a live mapping is
-fine only when the *same* host address is mapped back; the DAX window's
-no-overlap rule (`setup.rs`) is about mapping a different host range into a
-used IPA.
+Guest RAM on cold-boot HV VMs is backed by independent `2 MiB`
+`hv_vm_allocate` chunks remapped into one contiguous `mmap(PROT_NONE)` host VA
+reservation via `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)` +
+`mach_vm_deallocate(tmp)` (`hv_ram.rs`), wrapped in an `owned: false`
+`vm_memory::MmapRegion` so `HvGuestMem`'s drop guard releases the reservation
+strictly after `hv_vm_destroy`. Using `hv_vm_allocate` eliminates XNU's
+Stage-1 + Stage-2 `2.00x` `phys_footprint` double accounting when both host
+I/O workers (`blk_worker` `preadv`/`pwritev`) and guest vCPUs touch the same
+pages (measured 2027-01-02, macOS 27.2.1: `258 MiB -> 130 MiB` on 128 MiB dual
+writes; `31 ms` init for 16 GiB). Checkpoint-restored VMs keep `MAP_PRIVATE`
+`mem.bin` mappings.
+
+Once the guest has dirtied a page through stage-2, **no `madvise` from the host
+releases it** (on either plain `mmap` or `hv_vm_allocate`): `MADV_DONTNEED`,
+`MADV_FREE`, `MADV_FREE_REUSABLE`, `MADV_ZERO`, and `VM_BEHAVIOR_REUSABLE` all
+leave `phys_footprint` untouched, with or without `hv_vm_unmap` first. And
+**never overwrite a subrange of a single monolithic `hv_vm_allocate` with
+`mmap(MAP_FIXED)`** — the underlying Mach object stays billed until every page
+of that object is unmapped, leaking `100%` of the overwritten footprint
+(`130 MiB -> 386 MiB` on re-touch).
+
+What works is replacing whole `2 MiB` chunks (`page_reporting_order = 9`)
+aligned **inward relative to `ram_base`** (NOT raw host VA, because
+`mmap(PROT_NONE)` is 16 KiB aligned): `hv_vm_unmap` → fresh `2 MiB`
+`hv_vm_allocate` + `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)` +
+`mach_vm_deallocate(tmp)` → `hv_vm_map` (`~55 µs` per 2 MiB; drops
+`phys_footprint` and `rss` together, keeps `1.00x` on re-touch, and preserves
+`mincore` semantics for `checkpoint/save.rs`). Sub-2 MiB and odd-MiB tail
+ranges are skipped cleanly rather than splitting a Mach object. Checkpoint-
+restored `MAP_PRIVATE` VMs use `hv_vm_unmap` → `mmap(MAP_FIXED)` → `hv_vm_map`
+(`MmapFixed` mode, aligned inward to the 16 KiB host page). `Stage2Refresh`
+runs on the dedicated background `"hv-balloon"` thread off vCPU threads.
 
 ## Platform Gaps
 
