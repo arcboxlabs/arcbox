@@ -172,7 +172,7 @@ mod tests {
                 .revision,
             revision
         );
-        assert!(snapshot.commit(&[]).await.unwrap());
+        assert!(snapshot.commit(&[]).await.unwrap().is_committed());
         fixture.restart();
         assert!(
             runtime
@@ -207,7 +207,7 @@ mod tests {
             .unwrap();
         let snapshot = runtime.capture_container_snapshot().await.unwrap().unwrap();
         runtime.withdraw_web_index().await;
-        assert!(snapshot.commit(&[]).await.unwrap());
+        assert!(snapshot.commit(&[]).await.unwrap().is_committed());
         assert!(
             runtime
                 .dns_registry

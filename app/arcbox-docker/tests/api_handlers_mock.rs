@@ -331,6 +331,7 @@ async fn network_refresh_is_idempotent_and_rename_replaces_the_old_alias() {
             }])
             .await
             .unwrap()
+            .is_committed()
     );
     let captured = runtime
         .capture_web_guest(runtime.default_machine_name())

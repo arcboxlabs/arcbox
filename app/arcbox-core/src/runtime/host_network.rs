@@ -12,7 +12,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 pub(super) use backoff::{BindBackoffTracker, BindKey, BindProtocol};
-pub use snapshot::{ContainerNetwork, HostNetworkSnapshot};
+pub use snapshot::{ContainerNetwork, HostNetworkSnapshot, SnapshotCommit, SnapshotCommitSummary};
 
 #[derive(Default)]
 pub(super) struct HostNetwork {

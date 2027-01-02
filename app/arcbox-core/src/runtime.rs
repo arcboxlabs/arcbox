@@ -24,7 +24,10 @@ mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use host_network::NetworkFixture;
-pub use host_network::{ContainerChange, ContainerNetwork, HostMutationLease, HostNetworkSnapshot};
+pub use host_network::{
+    ContainerChange, ContainerNetwork, HostMutationLease, HostNetworkSnapshot, SnapshotCommit,
+    SnapshotCommitSummary,
+};
 #[cfg(target_os = "macos")]
 pub use machine_settings::MachineResources;
 pub use progress::InitProgress;

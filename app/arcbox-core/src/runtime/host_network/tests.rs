@@ -136,9 +136,9 @@ async fn snapshots_skip_active_mutations_and_reject_changed_generations_or_vms()
         .commit(ContainerChange::Publish(&metadata, &[]))
         .await
         .unwrap();
-    assert!(!during.commit(&[]).await.unwrap());
+    assert!(!during.commit(&[]).await.unwrap().is_committed());
     drop(mutation);
-    assert!(!before.commit(&[]).await.unwrap());
+    assert!(!before.commit(&[]).await.unwrap().is_committed());
     let replaced = runtime.capture_container_snapshot().await.unwrap().unwrap();
     let epoch = runtime.dns_registry.read().unwrap().epoch();
     fixture.restart();
@@ -166,6 +166,7 @@ async fn snapshots_skip_active_mutations_and_reject_changed_generations_or_vms()
             }])
             .await
             .unwrap()
+            .is_committed()
     );
     assert_eq!(runtime.resolve_registered_container("current").await, None);
     assert_eq!(
@@ -209,11 +210,11 @@ async fn shared_writers_invalidate_snapshots_and_reject_closed_admission() {
     assert!(runtime.dns_registry.read().unwrap().get("web").is_none());
     drop(commit);
     register.await.unwrap();
-    assert!(!snapshot.commit(&[]).await.unwrap());
+    assert!(!snapshot.commit(&[]).await.unwrap().is_committed());
     assert!(runtime.dns_registry.read().unwrap().get("web").is_some());
     let snapshot = runtime.capture_container_snapshot().await.unwrap().unwrap();
     runtime.stop_port_forwarding_all().await;
-    assert!(!snapshot.commit(&[]).await.unwrap());
+    assert!(!snapshot.commit(&[]).await.unwrap().is_committed());
     runtime.host_network.activity.lock().unwrap().closed = true;
     assert!(
         runtime
@@ -274,7 +275,7 @@ async fn stale_and_failed_snapshots_preserve_a_healthy_listener() {
         .await
         .unwrap();
     drop(mutation);
-    assert!(!snapshot.commit(&[]).await.unwrap());
+    assert!(!snapshot.commit(&[]).await.unwrap().is_committed());
     let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let failing = ContainerNetwork {
         metadata: ContainerMetadata::from_inspect(
@@ -293,7 +294,14 @@ async fn stale_and_failed_snapshots_preserve_a_healthy_listener() {
         bindings: vec![("127.0.0.1".into(), port, 81, "tcp".into())],
     };
     let snapshot = runtime.capture_container_snapshot().await.unwrap().unwrap();
-    assert!(snapshot.commit(&[failing, healthy]).await.unwrap());
+    let summary = snapshot
+        .commit(&[failing, healthy])
+        .await
+        .unwrap()
+        .summary()
+        .expect("port-conflict snapshot commits with degraded summary");
+    assert_eq!(summary.failed_bindings, 1);
+    assert!(summary.next_retry_in.is_some());
     let _stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .unwrap();
@@ -638,6 +646,7 @@ async fn underscore_container_names_demote_to_debug_and_unchanged_snapshots_do_n
             .commit(&[auto_named.clone(), bad_custom_domain.clone()])
             .await
             .unwrap()
+            .is_committed()
     );
 
     let first_output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
@@ -658,6 +667,7 @@ async fn underscore_container_names_demote_to_debug_and_unchanged_snapshots_do_n
             .commit(&[auto_named, bad_custom_domain])
             .await
             .unwrap()
+            .is_committed()
     );
     let second_output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert_eq!(

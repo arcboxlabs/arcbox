@@ -203,4 +203,16 @@ impl BindBackoffTracker {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Returns `(failed_bindings, earliest_remaining_retry_delay)` across all active
+    /// failure entries, including bindings that were deferred during the current pass.
+    pub fn summary(&self, now: Instant) -> (usize, Option<Duration>) {
+        let failed_bindings = self.entries.len();
+        let next_retry_in = self
+            .entries
+            .values()
+            .map(|entry| entry.next_attempt_at.saturating_duration_since(now))
+            .min();
+        (failed_bindings, next_retry_in)
+    }
 }
