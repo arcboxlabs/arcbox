@@ -94,16 +94,20 @@ pub struct SharedDirConfig {
     pub tag: String,
     /// Whether the share is read-only.
     pub read_only: bool,
+    /// Opt-in VirtioFS DAX window (HV backend only). Defaults to `false` so
+    /// host data shares never map host-executed Mach-O pages into Stage-2.
+    pub dax: bool,
 }
 
 impl SharedDirConfig {
-    /// Creates a new shared directory configuration.
+    /// Creates a new shared directory configuration with DAX disabled.
     #[must_use]
     pub fn new(host_path: impl Into<String>, tag: impl Into<String>) -> Self {
         Self {
             host_path: host_path.into(),
             tag: tag.into(),
             read_only: false,
+            dax: false,
         }
     }
 
@@ -111,6 +115,13 @@ impl SharedDirConfig {
     #[must_use]
     pub const fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Opts this share into the HV VirtioFS DAX window.
+    #[must_use]
+    pub const fn dax(mut self) -> Self {
+        self.dax = true;
         self
     }
 }

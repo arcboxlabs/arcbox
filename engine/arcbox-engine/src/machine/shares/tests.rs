@@ -101,6 +101,10 @@ fn distro_and_recovery_shares_exclude_users_and_private_and_mount_agent_read_onl
             .all(|s| s.tag != TAG_USERS && !s.tag.starts_with("private")),
         "DistroMachine must not receive /Users or /private shares"
     );
+    assert!(
+        distro.iter().all(|s| !s.dax),
+        "DistroMachine shares must never opt into HV DAX"
+    );
 
     let recovery = vm_shared_dirs_for_role_with_host_root(
         dir.path(),
@@ -117,6 +121,10 @@ fn distro_and_recovery_shares_exclude_users_and_private_and_mount_agent_read_onl
     assert!(
         recovery[0].read_only,
         "StorageRecovery /arcbox must be read-only"
+    );
+    assert!(
+        !recovery[0].dax,
+        "StorageRecovery /arcbox must not opt into HV DAX"
     );
 }
 
@@ -140,18 +148,18 @@ fn system_vm_shares_replace_monolithic_private_with_scoped_tiers_and_ro_etc() {
         GuestShareRole::SystemVm,
         &[],
     );
-    let summary: Vec<(&str, bool)> = shares
+    let summary: Vec<(&str, bool, bool)> = shares
         .iter()
-        .map(|s| (s.tag.as_str(), s.read_only))
+        .map(|s| (s.tag.as_str(), s.read_only, s.dax))
         .collect();
     assert_eq!(
         summary,
         vec![
-            (TAG_ARCBOX, false),
-            (TAG_USERS, false),
-            (TAG_PRIVATE_TMP, false),
-            (TAG_PRIVATE_VAR_FOLDERS, false),
-            (TAG_PRIVATE_ETC, true),
+            (TAG_ARCBOX, false, true),
+            (TAG_USERS, false, false),
+            (TAG_PRIVATE_TMP, false, false),
+            (TAG_PRIVATE_VAR_FOLDERS, false, false),
+            (TAG_PRIVATE_ETC, true, false),
         ]
     );
     assert!(

@@ -119,18 +119,18 @@ pub struct HvMachine {
     pub(super) hvc_blk_fds: HvcBlkTable,
     /// Per-VirtioFS-share DAX mappers (concrete type).
     ///
-    /// One `Arc<HvDaxMapper>` per configured shared directory, in the
-    /// same order as `config.shared_dirs`. The mapper itself is also
-    /// handed to the `FsServer` as a `dyn DaxMapper` trait object —
-    /// both Arcs point to the same underlying counters, so
-    /// `dax_stats(share_idx)` reports live values as the guest issues
-    /// `FUSE_SETUPMAPPING` / `FUSE_REMOVEMAPPING` requests.
+    /// One slot per configured shared directory, in the exact same order as
+    /// `config.shared_dirs`: `Some(mapper)` for shares with `dax == true` and
+    /// `None` for non-DAX shares. When present, the mapper is also handed to
+    /// `FsServer` as a `dyn DaxMapper` trait object so `dax_stats(share_idx)`
+    /// preserves 1:1 `config.shared_dirs` indexing and reports live values as
+    /// the guest issues `FUSE_SETUPMAPPING` / `FUSE_REMOVEMAPPING` requests.
     ///
     /// Declared before `hv_vm` so implicit Drop order is safe: any
     /// remaining `Arc<HvDaxMapper>` refs call `hv_vm_unmap` before
     /// `hv_vm_destroy` runs. `stop_darwin_hv` explicitly calls
     /// `drain_all` first, making implicit drop a no-op for the normal path.
-    pub(super) hv_dax_mappers: Vec<std::sync::Arc<crate::dax::HvDaxMapper>>,
+    pub(super) hv_dax_mappers: Vec<Option<std::sync::Arc<crate::dax::HvDaxMapper>>>,
     /// HV backend balloon device handle (ABX-363).
     ///
     /// `None` until `initialize_darwin_hv` registers the device (only
@@ -452,9 +452,13 @@ impl HvMachine {
         })
     }
 
-    /// DAX counters for VirtioFS share `share_idx`.
+    /// DAX counters for VirtioFS share `share_idx` (`None` when out of range or
+    /// when DAX is disabled on that share).
     pub(in crate::vmm) fn dax_stats(&self, share_idx: usize) -> Option<crate::dax::DaxStats> {
-        self.hv_dax_mappers.get(share_idx).map(|m| m.stats())
+        self.hv_dax_mappers
+            .get(share_idx)
+            .and_then(|m| m.as_ref())
+            .map(|m| m.stats())
     }
 
     /// Virtio MMIO device and queue state.

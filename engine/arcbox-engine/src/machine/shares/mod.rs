@@ -147,10 +147,17 @@ pub(crate) fn vm_shared_dirs_for_role_with_host_root(
             vec![arcbox]
         }
         GuestShareRole::SystemVm => {
-            let mut shared_dirs = vec![SharedDirConfig::new(
-                share_system_dir(data_dir).to_string_lossy().into_owned(),
-                TAG_ARCBOX,
-            )];
+            // Only the allowlisted Linux-only `share/system` root opts into
+            // HV VirtioFS DAX (ADR 0013). Host-data shares (`/Users`,
+            // `/private/*`) keep `dax: false` so host-executed Mach-O pages
+            // can never be mapped into guest Stage-2 page tables.
+            let mut shared_dirs = vec![
+                SharedDirConfig::new(
+                    share_system_dir(data_dir).to_string_lossy().into_owned(),
+                    TAG_ARCBOX,
+                )
+                .dax(),
+            ];
             for (mount_point, tag, read_only) in [
                 (MOUNT_USERS, TAG_USERS, false),
                 (MOUNT_PRIVATE_TMP, TAG_PRIVATE_TMP, false),

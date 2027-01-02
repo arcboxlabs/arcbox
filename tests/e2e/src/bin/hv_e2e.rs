@@ -97,7 +97,8 @@ fn run() -> Result<(), String> {
     // manually placed a cross-compiled `bin/arcbox-agent` there.
     let data_dir = resolve_data_dir()?;
     let system_share = arcbox_constants::paths::share_system_dir(&data_dir);
-    let share_dir = if system_share.join("bin/arcbox-agent").exists() {
+    let using_system_share = system_share.join("bin/arcbox-agent").exists();
+    let share_dir = if using_system_share {
         system_share
     } else {
         data_dir
@@ -153,6 +154,9 @@ fn run() -> Result<(), String> {
             host_path: share_dir,
             tag: "arcbox".to_string(),
             read_only: false,
+            // Only opt `arcbox` into DAX when backed by the isolated Linux-only
+            // `share/system` root, never when falling back to raw `<data_dir>`.
+            dax: using_system_share,
         },
         SharedDirConfig {
             // The fixture lives in its own ephemeral share so the guest
@@ -161,6 +165,7 @@ fn run() -> Result<(), String> {
             host_path: dax_fixture.host_dir.path().to_path_buf(),
             tag: "arcbox-dax".to_string(),
             read_only: false,
+            dax: true,
         },
     ];
     // Keep the extra shares' tempdirs alive for the VM's lifetime.
@@ -171,6 +176,7 @@ fn run() -> Result<(), String> {
             host_path: dir.path().to_path_buf(),
             tag: format!("extra{i}"),
             read_only: false,
+            dax: false,
         });
         extra_share_dirs.push(dir);
     }

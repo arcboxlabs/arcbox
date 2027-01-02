@@ -120,6 +120,7 @@ fn run() -> Result<Outcome, Failure> {
             host_path: share_dir,
             tag: "arcbox".to_string(),
             read_only: false,
+            dax: false,
         }],
         networking: false,
         vsock: true,

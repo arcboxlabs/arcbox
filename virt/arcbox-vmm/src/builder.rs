@@ -54,6 +54,8 @@ pub struct SharedDirConfig {
     pub tag: String,
     /// Whether read-only.
     pub read_only: bool,
+    /// Opt-in VirtioFS DAX window (HV backend only; defaults to `false`).
+    pub dax: bool,
 }
 
 /// Vsock configuration.
@@ -241,7 +243,7 @@ impl VmBuilder {
         self
     }
 
-    /// Adds a shared directory (virtio-fs).
+    /// Adds a shared directory (virtio-fs) with DAX disabled by default.
     #[must_use]
     pub fn shared_dir(
         mut self,
@@ -253,6 +255,7 @@ impl VmBuilder {
             host_path: host_path.into(),
             tag: tag.into(),
             read_only,
+            dax: false,
         });
         self
     }
@@ -297,6 +300,7 @@ impl VmBuilder {
                     host_path: cfg.host_path.clone(),
                     tag: cfg.tag.clone(),
                     read_only: cfg.read_only,
+                    dax: cfg.dax,
                 })
                 .collect(),
             networking: !self.network_devices.is_empty(),
@@ -422,6 +426,7 @@ impl VmBuilder {
                 let config = FsConfig {
                     tag: cfg.tag.clone(),
                     shared_dir: cfg.host_path.to_string_lossy().to_string(),
+                    dax: cfg.dax,
                     ..Default::default()
                 };
                 Arc::new(VirtioFs::new(config))

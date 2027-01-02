@@ -617,8 +617,8 @@ impl Vmm {
     /// Returns a snapshot of DAX counters for the given VirtioFS share
     /// index (0-based, in the order of `config.shared_dirs`). Only
     /// meaningful on the HV backend — the VZ path does not use
-    /// `HvDaxMapper`. Returns `None` if the index is out of range or
-    /// DAX mappers have not been initialized yet.
+    /// `HvDaxMapper`. Returns `None` if the index is out of range, DAX is
+    /// disabled on that share, or DAX mappers have not been initialized yet.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn dax_stats(&self, share_idx: usize) -> Option<crate::dax::DaxStats> {

@@ -561,6 +561,7 @@ mod tests {
             host_path: dir.path().to_path_buf(),
             tag: "rw".into(),
             read_only: false,
+            dax: false,
         });
         assert!(!rw_share.read_only);
         assert_eq!(rw_share.tag, "rw");
@@ -570,6 +571,7 @@ mod tests {
             host_path: dir.path().to_path_buf(),
             tag: "ro".into(),
             read_only: true,
+            dax: false,
         });
         assert!(ro_share.read_only);
         assert_eq!(ro_share.tag, "ro");

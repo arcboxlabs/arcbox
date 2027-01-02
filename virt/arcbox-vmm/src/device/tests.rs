@@ -306,3 +306,36 @@ fn clear_guest_memory_prevents_post_stop_debug_uaf() {
     assert!(manager.guest_ram_base_ptr().is_none());
     assert_eq!(manager.guest_ram_size(), 0);
 }
+
+/// VirtIO 1.2 §4.2.2: absent SHM regions must return all-ones (`0xFFFF_FFFF`)
+/// in `SHMLenLow`/`SHMLenHigh`/`SHMBaseLow`/`SHMBaseHigh` so Linux's
+/// `vm_get_shm_region` recognizes `len == ~(u64)0` and reports no cache window.
+#[test]
+fn shm_region_reads_return_u32_max_when_absent_and_exact_bounds_when_present() {
+    let mut state = VirtioMmioState::new(26, 0);
+
+    // No regions configured: region 0 must report all-ones across all 4 registers.
+    state.write(0x0ac, 0);
+    assert_eq!(state.read(0x0ac), 0);
+    assert_eq!(state.read(0x0b0), u32::MAX);
+    assert_eq!(state.read(0x0b4), u32::MAX);
+    assert_eq!(state.read(0x0b8), u32::MAX);
+    assert_eq!(state.read(0x0bc), u32::MAX);
+
+    // Configure region 0 above 4 GiB to exercise both low and high halves.
+    let base: u64 = 0x3_4000_0000;
+    let len: u64 = 0x0000_0001_0800_0000;
+    state.shm_regions.push((base, len));
+
+    assert_eq!(state.read(0x0b0), len as u32);
+    assert_eq!(state.read(0x0b4), (len >> 32) as u32);
+    assert_eq!(state.read(0x0b8), base as u32);
+    assert_eq!(state.read(0x0bc), (base >> 32) as u32);
+
+    // Out-of-range region ID 1 still reports all-ones.
+    state.write(0x0ac, 1);
+    assert_eq!(state.read(0x0b0), u32::MAX);
+    assert_eq!(state.read(0x0b4), u32::MAX);
+    assert_eq!(state.read(0x0b8), u32::MAX);
+    assert_eq!(state.read(0x0bc), u32::MAX);
+}

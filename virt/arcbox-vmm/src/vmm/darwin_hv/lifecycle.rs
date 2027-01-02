@@ -662,7 +662,7 @@ impl HvMachine {
         // + `munmap` for every active mapping and marks the mapper drained so
         // its `Drop` impl becomes a no-op. After this point it is safe to
         // call `hv_vm_destroy` (via `hv_vm.take()`).
-        for mapper in &self.hv_dax_mappers {
+        for mapper in self.hv_dax_mappers.iter().flatten() {
             mapper.drain_all();
         }
         self.hv_dax_mappers.clear();

@@ -200,31 +200,35 @@ impl VirtioMmioState {
             regs::INTERRUPT_STATUS => self.interrupt_status,
             regs::STATUS => u32::from(self.status),
             regs::CONFIG_GENERATION => self.config_generation,
-            // SHM registers for DAX window discovery (VirtIO 1.2+).
+            // SHM registers for DAX window discovery (VirtIO 1.2 §4.2.2).
+            // A non-existent region MUST report all-ones (`0xFFFF_FFFF` in both
+            // low and high halves, i.e. `~(u64)0`) so Linux `vm_get_shm_region`
+            // sees `len == -1ULL` and returns `false` instead of attempting to
+            // claim a bogus 0-byte region at physical address 0.
             0x0ac => self.shm_sel,
             0x0b0 => {
                 // SHMLenLow
                 self.shm_regions
                     .get(self.shm_sel as usize)
-                    .map_or(0, |r| r.1 as u32)
+                    .map_or(u32::MAX, |r| r.1 as u32)
             }
             0x0b4 => {
                 // SHMLenHigh
                 self.shm_regions
                     .get(self.shm_sel as usize)
-                    .map_or(0, |r| (r.1 >> 32) as u32)
+                    .map_or(u32::MAX, |r| (r.1 >> 32) as u32)
             }
             0x0b8 => {
                 // SHMBaseLow
                 self.shm_regions
                     .get(self.shm_sel as usize)
-                    .map_or(0, |r| r.0 as u32)
+                    .map_or(u32::MAX, |r| r.0 as u32)
             }
             0x0bc => {
                 // SHMBaseHigh
                 self.shm_regions
                     .get(self.shm_sel as usize)
-                    .map_or(0, |r| (r.0 >> 32) as u32)
+                    .map_or(u32::MAX, |r| (r.0 >> 32) as u32)
             }
             _ => {
                 tracing::trace!("VirtIO MMIO read unknown offset: {:#x}", offset);

@@ -11,6 +11,10 @@ pub struct SharedDirConfig {
     pub tag: String,
     /// Whether the share is read-only.
     pub read_only: bool,
+    /// Opt-in VirtioFS DAX window (`shm_region`, `HvDaxMapper`, and
+    /// `FUSE_MAP_ALIGNMENT`) on the HV backend. Must remain `false` for host
+    /// data directories that may contain host-executed Mach-O binaries.
+    pub dax: bool,
 }
 
 /// Block device configuration for `VirtIO` block devices.

@@ -145,14 +145,20 @@ impl HvMachine {
         // `HvDaxMapper::setup_mapping`. If the guest touches the window
         // before SETUPMAPPING lands it faults — which is the correct DAX
         // contract.
+        let dax_share_count = self.config.shared_dirs.iter().filter(|d| d.dax).count();
         let dax_base = crate::dax::dax_window_base(RAM_BASE_IPA, ram_size as u64);
-        let dax_size = crate::dax::dax_window_total(self.config.shared_dirs.len()) as usize;
-        tracing::info!(
-            "DAX window reserved: IPA {:#x}..{:#x} ({}MB, on-demand)",
-            dax_base,
-            dax_base + dax_size as u64,
-            dax_size / (1024 * 1024),
-        );
+        let dax_size = crate::dax::dax_window_total(dax_share_count) as usize;
+        if dax_size > 0 {
+            tracing::info!(
+                "DAX window reserved: IPA {:#x}..{:#x} ({}MB across {} share(s), on-demand)",
+                dax_base,
+                dax_base + dax_size as u64,
+                dax_size / (1024 * 1024),
+                dax_share_count,
+            );
+        } else {
+            tracing::info!("VirtioFS DAX disabled for all shares (0MB IPA reserved)");
+        }
 
         // --- 4. Initialize GIC (macOS 15+) ---
         #[cfg(feature = "gic")]
@@ -313,8 +319,10 @@ impl HvMachine {
         }
 
         // VirtioFS shared directories — create FsServer handler for each share.
-        // Each VirtioFS device gets its own DAX window slice so devm_request_mem_region
-        // doesn't collide. Total DAX space is split equally among shares.
+        // Only shares that explicitly opt in (`dir.dax == true`) receive a
+        // disjoint DAX window slice, `HvDaxMapper`, and `FUSE_MAP_ALIGNMENT`.
+        // Host-data shares (`/Users`, `/private/*`, Distro `-m`) keep DAX off
+        // so host-executed Mach-O pages can never be mapped into Stage-2.
         let per_share_dax = crate::dax::DAX_WINDOW_PER_SHARE;
         let mut dax_offset: u64 = 0;
 
@@ -324,7 +332,7 @@ impl HvMachine {
                 num_queues: 1,
                 queue_size: 1024,
                 shared_dir: dir.host_path.to_string_lossy().into_owned(),
-                dax: true,
+                dax: dir.dax,
             };
 
             let server_config = hv_fs_server_config(dir);
@@ -333,21 +341,24 @@ impl HvMachine {
                 .start()
                 .map_err(|e| VmmError::Device(format!("FsServer start failed: {e}")))?;
 
-            // Wire a per-share DAX mapper with the correct base IPA.
-            // Each share's DAX window is a disjoint slice of the global DAX
-            // region. Using a shared mapper would cause all shares to map
-            // into share 0's window, corrupting guest page tables.
-            //
-            // Keep a concrete `Arc<HvDaxMapper>` on `Vmm` alongside the
-            // trait-object form handed to `FsServer`, so observability code
-            // (ABX-362) and integration tests can read the per-share
-            // `DaxStats` counters directly.
-            let this_dax_base = dax_base + dax_offset;
-            let concrete_mapper =
-                std::sync::Arc::new(crate::dax::HvDaxMapper::new(this_dax_base, per_share_dax));
-            let share_mapper: std::sync::Arc<dyn arcbox_fs::DaxMapper> = concrete_mapper.clone();
-            server.set_dax_mapper(share_mapper);
-            self.hv_dax_mappers.push(concrete_mapper);
+            let dax_slice = if dir.dax {
+                // Wire a per-share DAX mapper with a disjoint base IPA.
+                // Keep a concrete `Arc<HvDaxMapper>` at the share's exact
+                // `config.shared_dirs` slot so `dax_stats(share_idx)` keeps
+                // 1:1 indexing across mixed DAX / non-DAX share lists.
+                let this_dax_base = dax_base + dax_offset;
+                let concrete_mapper =
+                    std::sync::Arc::new(crate::dax::HvDaxMapper::new(this_dax_base, per_share_dax));
+                let share_mapper: std::sync::Arc<dyn arcbox_fs::DaxMapper> =
+                    concrete_mapper.clone();
+                server.set_dax_mapper(share_mapper);
+                self.hv_dax_mappers.push(Some(concrete_mapper));
+                dax_offset += per_share_dax;
+                Some((this_dax_base, per_share_dax))
+            } else {
+                self.hv_dax_mappers.push(None);
+                None
+            };
 
             let handler: std::sync::Arc<dyn arcbox_virtio::fs::FuseRequestHandler> =
                 std::sync::Arc::new(server);
@@ -364,21 +375,27 @@ impl HvMachine {
             self.hv_fs_devices
                 .push((fs_device_id, dir.tag.clone(), fs_arc));
 
-            // Configure per-device SHM region (non-overlapping DAX window slice).
-            if let Some(dev) = device_manager.get_registered_device(fs_device_id) {
-                if let Some(ref mmio_arc) = dev.mmio_state {
-                    if let Ok(mut state) = mmio_arc.write() {
-                        state.shm_regions.push((this_dax_base, per_share_dax));
-                        tracing::info!(
-                            "VirtioFS '{}': DAX window at IPA {:#x}, size {}MB",
-                            dir.tag,
-                            this_dax_base,
-                            per_share_dax / (1024 * 1024),
-                        );
+            if let Some((this_dax_base, slice_len)) = dax_slice {
+                // Configure per-device SHM region (non-overlapping DAX window slice).
+                if let Some(dev) = device_manager.get_registered_device(fs_device_id) {
+                    if let Some(ref mmio_arc) = dev.mmio_state {
+                        if let Ok(mut state) = mmio_arc.write() {
+                            state.shm_regions.push((this_dax_base, slice_len));
+                            tracing::info!(
+                                "VirtioFS '{}': DAX window at IPA {:#x}, size {}MB",
+                                dir.tag,
+                                this_dax_base,
+                                slice_len / (1024 * 1024),
+                            );
+                        }
                     }
                 }
+            } else {
+                tracing::info!(
+                    "VirtioFS '{}': DAX disabled (FUSE_READ/WRITE only)",
+                    dir.tag,
+                );
             }
-            dax_offset += per_share_dax;
         }
 
         // Block devices — capture raw_fd for async I/O worker.
@@ -852,6 +869,7 @@ mod tests {
             host_path: dir.path().to_path_buf(),
             tag: "rw".into(),
             read_only: false,
+            dax: false,
         });
         assert!(!rw_cfg.read_only);
 
@@ -859,6 +877,7 @@ mod tests {
             host_path: dir.path().to_path_buf(),
             tag: "ro".into(),
             read_only: true,
+            dax: false,
         });
         assert!(ro_cfg.read_only);
         assert_eq!(ro_cfg.tag, "ro");
@@ -913,5 +932,83 @@ mod tests {
             "read-only HV VirtioFS share must reject mutations with EROFS"
         );
         assert!(!dir.path().join("denied").exists());
+    }
+
+    #[test]
+    fn non_dax_hv_share_omits_map_alignment_and_rejects_setup_mapping_with_enosys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data.txt"), b"hello").unwrap();
+
+        let cfg = hv_fs_server_config(&SharedDirConfig {
+            host_path: dir.path().to_path_buf(),
+            tag: "users".into(),
+            read_only: false,
+            dax: false,
+        });
+        let mut server = arcbox_fs::FsServer::new(cfg);
+        server.start().unwrap();
+        // Deliberately do NOT attach a DaxMapper (mirrors `dir.dax == false`).
+        let handler: Arc<dyn arcbox_virtio::fs::FuseRequestHandler> = Arc::new(server);
+        let mut fs = arcbox_virtio::fs::VirtioFs::with_handler(
+            arcbox_virtio::fs::FsConfig {
+                tag: "users".into(),
+                num_queues: 1,
+                queue_size: 1024,
+                shared_dir: dir.path().to_string_lossy().into_owned(),
+                dax: false,
+            },
+            handler,
+        );
+
+        // FUSE_INIT advertising FUSE_MAP_ALIGNMENT from the guest must NOT enable DAX.
+        let mut init = Vec::new();
+        for v in [56u32, 26] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        init.extend_from_slice(&1u64.to_le_bytes());
+        init.resize(40, 0);
+        for v in [
+            7u32,
+            38,
+            128 << 10,
+            arcbox_virtio::fs::FUSE_MAP_ALIGNMENT | 1,
+        ] {
+            init.extend_from_slice(&v.to_le_bytes());
+        }
+        let init_reply = fs.process_request(&init).unwrap();
+        assert_eq!(i32::from_le_bytes(init_reply[4..8].try_into().unwrap()), 0);
+        let out_flags = u32::from_le_bytes(init_reply[28..32].try_into().unwrap());
+        let map_alignment = u16::from_le_bytes(init_reply[46..48].try_into().unwrap());
+        assert_eq!(out_flags & arcbox_virtio::fs::FUSE_MAP_ALIGNMENT, 0);
+        assert_eq!(map_alignment, 0);
+
+        // An unsolicited FUSE_SETUPMAPPING (opcode 48) must fail with Linux -ENOSYS.
+        let setup_in = arcbox_fs::fuse::FuseSetupMappingIn {
+            fh: arcbox_fs::fuse::FUSE_NO_FH,
+            foffset: 0,
+            len: 4096,
+            flags: arcbox_fs::fuse::FUSE_SETUPMAPPING_FLAG_READ,
+            moffset: 0,
+        };
+        let len = (40 + std::mem::size_of::<arcbox_fs::fuse::FuseSetupMappingIn>()) as u32;
+        let mut req = Vec::with_capacity(len as usize);
+        req.extend_from_slice(&len.to_le_bytes());
+        req.extend_from_slice(&(arcbox_fs::fuse::FuseOpcode::SetupMapping as u32).to_le_bytes());
+        req.extend_from_slice(&2u64.to_le_bytes());
+        req.extend_from_slice(&1u64.to_le_bytes());
+        req.resize(40, 0);
+        // SAFETY: `FuseSetupMappingIn` is a repr(C) POD struct.
+        req.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&raw const setup_in).cast::<u8>(),
+                std::mem::size_of::<arcbox_fs::fuse::FuseSetupMappingIn>(),
+            )
+        });
+        let reply = fs.process_request(&req).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(reply[4..8].try_into().unwrap()),
+            -arcbox_virtio::fs::linux_errno(libc::ENOSYS),
+            "non-DAX HV share must reject unsolicited FUSE_SETUPMAPPING with ENOSYS"
+        );
     }
 }
