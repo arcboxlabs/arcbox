@@ -11,7 +11,7 @@ mod retirement;
 mod snapshot;
 #[cfg(test)]
 mod tests;
-pub(super) use backoff::{BindBackoffTracker, BindKey};
+pub(super) use backoff::{BindBackoffTracker, BindKey, BindProtocol};
 pub use snapshot::{ContainerNetwork, HostNetworkSnapshot};
 
 #[derive(Default)]
@@ -84,6 +84,7 @@ impl HostMutationLease<'_> {
             ContainerChange::Publish(container, _) => container.id.as_str(),
             ContainerChange::Remove(id) => id,
         };
+        let before_ports = runtime.container_bound_ports(id).await;
         let result = async {
             match change {
                 ContainerChange::Publish(_, bindings) if !bindings.is_empty() => {
@@ -115,7 +116,14 @@ impl HostMutationLease<'_> {
                 })?;
             return Err(error);
         }
+        let now = tokio::time::Instant::now();
         commit.bind_backoff.clear_container(id);
+        let after_ports = runtime.container_bound_ports(id).await;
+        let freed: Vec<_> = before_ports
+            .into_iter()
+            .filter(|port| !after_ports.contains(port))
+            .collect();
+        commit.bind_backoff.reset_ports(&freed, now);
         Ok(())
     }
 
@@ -186,11 +194,37 @@ impl Runtime {
             .reconcile_port_forwarding_with_incarnation(machine, id, bindings, vm, backoff, now)
             .await;
         #[cfg(not(target_os = "macos"))]
+        self.reconcile_port_forwarding_fallback(machine, id, bindings, vm, backoff, now)
+            .await
+    }
+
+    pub(super) async fn container_bound_ports(&self, id: &str) -> Vec<(u16, BindProtocol)> {
+        #[cfg(target_os = "macos")]
         {
-            let _ = (backoff, now);
-            self.start_port_forwarding_fallback(machine, id, bindings, vm)
-                .await?;
-            Ok(Vec::new())
+            self.inbound_rules
+                .read()
+                .await
+                .get(id)
+                .map(|(_, rules)| {
+                    rules
+                        .iter()
+                        .map(|(_, host_port, _, protocol)| (*host_port, (*protocol).into()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let forwarders = self.port_forwarders.read().await;
+            let Some(forwarder) = forwarders.get(id) else {
+                return Vec::new();
+            };
+            forwarder
+                .bound_ports()
+                .await
+                .into_iter()
+                .map(|(port, proto)| (port, proto.into()))
+                .collect()
         }
     }
 

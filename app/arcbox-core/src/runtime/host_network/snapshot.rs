@@ -80,8 +80,10 @@ impl HostNetworkSnapshot<'_> {
                 .filter(|id| !desired.contains(id.as_str()))
             {
                 self.with_live_vm(|| ())?;
+                let freed = runtime.container_bound_ports(id).await;
                 runtime.clear_container_ports(&self.vm, id).await?;
                 commit.bind_backoff.clear_container(id);
+                commit.bind_backoff.reset_ports(&freed, now);
                 tracing::info!(
                     container_id = %id,
                     "reconciler tearing down host networking for a container no longer running"
@@ -91,10 +93,12 @@ impl HostNetworkSnapshot<'_> {
             for container in containers {
                 self.with_live_vm(|| ())?;
                 if container.bindings.is_empty() {
+                    let freed = runtime.container_bound_ports(&container.metadata.id).await;
                     runtime
                         .clear_container_ports(&self.vm, &container.metadata.id)
                         .await?;
                     commit.bind_backoff.clear_container(&container.metadata.id);
+                    commit.bind_backoff.reset_ports(&freed, now);
                 } else {
                     let keys = runtime
                         .reconcile_container_ports(

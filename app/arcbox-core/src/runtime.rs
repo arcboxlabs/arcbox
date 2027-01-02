@@ -1686,6 +1686,7 @@ impl Runtime {
             }
         };
 
+        let mut freed_ports = Vec::new();
         for stale @ (ip, host_port, _, protocol) in stale_rules {
             let mut rules_guard = self.inbound_rules.write().await;
             let mut listeners_guard = self.inbound_listeners.write().await;
@@ -1710,6 +1711,10 @@ impl Runtime {
                 }
             }
             self.with_host_network_incarnation(machine_name, expected, || ())?;
+            freed_ports.push((host_port, protocol.into()));
+        }
+        if let InboundSyncMode::Reconcile { backoff, now } = &mut mode {
+            backoff.reset_ports(&freed_ports, *now);
         }
 
         let mut active_count = 0usize;
@@ -1814,6 +1819,112 @@ impl Runtime {
             )));
         }
 
+        Ok(desired_keys)
+    }
+
+    /// Non-macOS fallback reconciliation: differentially syncs rules on `PortForwarder`,
+    /// isolating per-binding bind failures into `backoff`.
+    #[cfg(not(target_os = "macos"))]
+    async fn reconcile_port_forwarding_fallback(
+        &self,
+        machine_name: &str,
+        container_id: &str,
+        bindings: &[(String, u16, u16, String)],
+        expected: &VmIncarnation,
+        backoff: &mut host_network::BindBackoffTracker,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<host_network::BindKey>> {
+        let guest_ip = self.guest_ip_for_machine(machine_name);
+        let unspecified = self.config.docker.default_publish_address();
+        let mut desired_rules = Vec::new();
+        let mut desired_keys = Vec::new();
+        for (host_ip_str, host_port, container_port, protocol) in bindings {
+            let Some(host_ip) = resolve_bind_ip(host_ip_str, unspecified) else {
+                tracing::warn!(
+                    "Skipping port forward rule: invalid HostIp '{}' for port {}:{}",
+                    host_ip_str,
+                    host_port,
+                    protocol,
+                );
+                continue;
+            };
+            let host_addr = SocketAddr::V4(SocketAddrV4::new(host_ip, *host_port));
+            let guest_addr = SocketAddr::V4(SocketAddrV4::new(guest_ip, *container_port));
+            let rule = match protocol.to_lowercase().as_str() {
+                "udp" => PortForwardRule::udp(host_addr, guest_addr),
+                _ => PortForwardRule::tcp(host_addr, guest_addr),
+            };
+            if !desired_rules.contains(&rule) {
+                desired_keys.push(host_network::BindKey {
+                    container_id: container_id.to_owned(),
+                    host_ip,
+                    host_port: *host_port,
+                    container_port: *container_port,
+                    protocol: rule.protocol.into(),
+                });
+                desired_rules.push(rule);
+            }
+        }
+
+        let mut forwarders = self.port_forwarders.write().await;
+        self.with_host_network_incarnation(machine_name, expected, || ())?;
+        let before_ports: Vec<(u16, host_network::BindProtocol)> =
+            if let Some(existing) = forwarders.get(container_id) {
+                existing
+                    .bound_ports()
+                    .await
+                    .into_iter()
+                    .map(|(port, proto)| (port, proto.into()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let forwarder = forwarders.entry(container_id.to_owned()).or_default();
+        let key_for = |rule: &PortForwardRule| -> host_network::BindKey {
+            let host_ip = match rule.host_addr {
+                SocketAddr::V4(v4) => *v4.ip(),
+                SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+            };
+            host_network::BindKey {
+                container_id: container_id.to_owned(),
+                host_ip,
+                host_port: rule.host_addr.port(),
+                container_port: rule.guest_addr.port(),
+                protocol: rule.protocol.into(),
+            }
+        };
+        let outcome = forwarder
+            .reconcile_rules(desired_rules, |rule| {
+                backoff.deferred_until(&key_for(rule), now).is_some()
+            })
+            .await;
+        if let Err(error) = self.with_host_network_incarnation(machine_name, expected, || ()) {
+            forwarder.stop().await;
+            forwarders.remove(container_id);
+            return Err(error);
+        }
+        let after_ports: Vec<(u16, host_network::BindProtocol)> = forwarder
+            .bound_ports()
+            .await
+            .into_iter()
+            .map(|(port, proto)| (port, proto.into()))
+            .collect();
+        if forwarder.active_count().await == 0 {
+            forwarders.remove(container_id);
+        }
+        drop(forwarders);
+
+        let freed: Vec<_> = before_ports
+            .into_iter()
+            .filter(|port| !after_ports.contains(port))
+            .collect();
+        backoff.reset_ports(&freed, now);
+        for rule in &outcome.active_rules {
+            backoff.record_and_log_recovery(&key_for(rule));
+        }
+        for (rule, error) in &outcome.failed_rules {
+            backoff.record_and_log_failure(key_for(rule), error, now);
+        }
         Ok(desired_keys)
     }
 

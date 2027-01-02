@@ -30,6 +30,16 @@ impl From<arcbox_net::darwin::inbound_relay::InboundProtocol> for BindProtocol {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+impl From<arcbox_net::port_forward::Protocol> for BindProtocol {
+    fn from(protocol: arcbox_net::port_forward::Protocol) -> Self {
+        match protocol {
+            arcbox_net::port_forward::Protocol::Tcp => Self::Tcp,
+            arcbox_net::port_forward::Protocol::Udp => Self::Udp,
+        }
+    }
+}
+
 /// Identifies one requested host-to-container port binding for retry/backoff tracking.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BindKey {
@@ -165,6 +175,23 @@ impl BindBackoffTracker {
     pub fn clear_container(&mut self, container_id: &str) {
         self.entries
             .retain(|key, _| key.container_id != container_id);
+    }
+
+    /// Marks backed-off bindings on a freed `(host_port, protocol)` immediately eligible
+    /// across all bind IPs while preserving last-seen error state for log dedup.
+    pub fn reset_ports(&mut self, freed: &[(u16, BindProtocol)], now: Instant) {
+        if freed.is_empty() {
+            return;
+        }
+        for (key, entry) in &mut self.entries {
+            if freed
+                .iter()
+                .any(|(port, proto)| *port == key.host_port && *proto == key.protocol)
+            {
+                entry.attempts = 0;
+                entry.next_attempt_at = now;
+            }
+        }
     }
 
     /// Drops any tracked failure entries no longer in `desired`.
